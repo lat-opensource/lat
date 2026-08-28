@@ -19,6 +19,7 @@
 
 #include "library_private.h"
 #include "qemu/osdep.h"
+#include "auto-config.h"
 #include "latx-version.h"
 #include "qemu-common.h"
 #include "qemu/units.h"
@@ -76,6 +77,9 @@ int mydebug = 1;
 #include "elfloader_private.h"
 #include "khash.h"
 #include "elfload_dump.h"
+#include "latc-bundle-loader.h"
+#include "latc-build-id.h"
+#include "latc-aot-v2-runner.h"
 #include "librarian.h"
 #include "wrapper.h"
 #if defined(CONFIG_LATX_KZT)
@@ -117,7 +121,10 @@ int box64_tcmalloc_minimal = 0;
 #endif
 
 char *exec_path;
-char *latx_host_argv0;
+#if defined(CONFIG_LATX_AOT) || defined(TARGET_X86_64)
+static bool explicit_legacy_aot;
+static int requested_legacy_aot;
+#endif
 char *real_path;
 #ifdef CONFIG_LATX_AOT
 char *aot_file_path;
@@ -225,6 +232,7 @@ void fork_start(void)
     latx_syscall_fs_fork_start();
 #endif
     start_exclusive();
+    latc_aot_v2_fork_start();
     mmap_fork_start();
     sigact_fork_start();
     path_fork_start();
@@ -241,6 +249,7 @@ void fork_end(int child)
 #ifdef CONFIG_LATX
     latx_syscall_fs_fork_end(child);
 #endif
+    latc_aot_v2_fork_end(thread_cpu, child != 0);
     if (child) {
         CPUState *cpu, *next_cpu;
         /* Child processes created by fork() only have a single thread.
@@ -967,10 +976,17 @@ static void handle_arg_latx_fork_unlink(const char *arg)
 #ifdef CONFIG_LATX_AOT
 static void handle_arg_latx_aot(const char *arg)
 {
+    explicit_legacy_aot = true;
     option_aot = strtol(arg, NULL, 0);
-    if (option_softfpu || option_mem_test || option_masked_memory) {
+    requested_legacy_aot = option_aot;
+    if (option_softfpu || option_mem_test) {
         option_aot = 0;
     }
+}
+
+static void handle_arg_latx_aot_v2(const char *arg)
+{
+    lat_aot_config_option("LATX_AOT_V2", arg);
 }
 
 static void handle_arg_latx_aot_generate(const char *arg)
@@ -1123,6 +1139,8 @@ static const struct qemu_argument arg_table[] = {
 #ifdef CONFIG_LATX_AOT
     {"latx-aot",    "LATX_AOT",     true,  handle_arg_latx_aot,
     "",           "enable aot"},
+    {"latx-aot-v2", NULL, true, handle_arg_latx_aot_v2,
+    "0|1", "select AOT v2"},
     {"latx-aot-generate", "LATX_AOT_GENERATE", true,
     handle_arg_latx_aot_generate, "",
     "AOT generation: auto (-1), off (0), or force (1)"},
@@ -1318,6 +1336,7 @@ void find_option(const char* key, const char* val)
     if (runtime_info_requested && strcmp(key, "LAT_LD_PREFIX")) {
         return;
     }
+    if (lat_aot_config_option(key, val)) return;
 
 #define ENVFUN(NAME, name) \
     else if (!strcmp(key, #NAME)) { \
@@ -1342,6 +1361,7 @@ static void options_set(char **target_argv)
 {
     /* set latx.conf */
     conf_init(target_argv);
+    if (!runtime_info_requested) lat_aot_config_environment();
 
     const char *r;
     const struct qemu_argument *arginfo;
@@ -1493,6 +1513,88 @@ int main(int argc, char **argv, char **envp)
     int log_mask;
     unsigned long max_reserved_va;
     bool preserve_argv0;
+
+    if (argc == 2 && !strcmp(argv[1], "--latc-build-id")) {
+        puts(LATC_BUILD_ID);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--latc-print-x86-env-offsets")) {
+#ifdef TARGET_X86_64
+#define LATC_ENV_OFFSET(name, member) \
+        printf("#define LATC_X86_ENV_%s_OFFSET %zu\n", name, \
+               offsetof(CPUX86State, member))
+        puts("#ifndef LATC_X86_ENV_OFFSETS_H");
+        puts("#define LATC_X86_ENV_OFFSETS_H");
+        printf("#define LATC_X86_ENV_BUILD_ID \"%s\"\n", LATC_BUILD_ID);
+        LATC_ENV_OFFSET("EXCEPTION_NEXT_EIP", exception_next_eip);
+        LATC_ENV_OFFSET("RAX", regs[R_EAX]);
+        LATC_ENV_OFFSET("RCX", regs[R_ECX]);
+        LATC_ENV_OFFSET("RDX", regs[R_EDX]);
+        LATC_ENV_OFFSET("RBX", regs[R_EBX]);
+        LATC_ENV_OFFSET("RSP", regs[R_ESP]);
+        LATC_ENV_OFFSET("RBP", regs[R_EBP]);
+        LATC_ENV_OFFSET("RSI", regs[R_ESI]);
+        LATC_ENV_OFFSET("RDI", regs[R_EDI]);
+        LATC_ENV_OFFSET("R8", regs[R_R8]);
+        LATC_ENV_OFFSET("R9", regs[R_R9]);
+        LATC_ENV_OFFSET("R10", regs[R_R10]);
+        LATC_ENV_OFFSET("R11", regs[R_R11]);
+        LATC_ENV_OFFSET("R12", regs[R_R12]);
+        LATC_ENV_OFFSET("R13", regs[R_R13]);
+        LATC_ENV_OFFSET("R14", regs[R_R14]);
+        LATC_ENV_OFFSET("R15", regs[R_R15]);
+        LATC_ENV_OFFSET("EFLAGS", eflags);
+        LATC_ENV_OFFSET("FS_BASE", segs[R_FS].base);
+        LATC_ENV_OFFSET("GS_BASE", segs[R_GS].base);
+        LATC_ENV_OFFSET("TB_JMP_CACHE_PTR", tb_jmp_cache_ptr);
+        LATC_ENV_OFFSET("FPREG0", fpregs[0]);
+        LATC_ENV_OFFSET("FPREG1", fpregs[1]);
+        LATC_ENV_OFFSET("FPREG2", fpregs[2]);
+        LATC_ENV_OFFSET("FPREG3", fpregs[3]);
+        LATC_ENV_OFFSET("FPREG4", fpregs[4]);
+        LATC_ENV_OFFSET("FPREG5", fpregs[5]);
+        LATC_ENV_OFFSET("FPREG6", fpregs[6]);
+        LATC_ENV_OFFSET("FPREG7", fpregs[7]);
+        LATC_ENV_OFFSET("XMM0", xmm_regs[0]);
+        LATC_ENV_OFFSET("XMM1", xmm_regs[1]);
+        LATC_ENV_OFFSET("XMM2", xmm_regs[2]);
+        LATC_ENV_OFFSET("XMM3", xmm_regs[3]);
+        LATC_ENV_OFFSET("XMM4", xmm_regs[4]);
+        LATC_ENV_OFFSET("XMM5", xmm_regs[5]);
+        LATC_ENV_OFFSET("XMM6", xmm_regs[6]);
+        LATC_ENV_OFFSET("XMM7", xmm_regs[7]);
+        LATC_ENV_OFFSET("XMM8", xmm_regs[8]);
+        LATC_ENV_OFFSET("XMM9", xmm_regs[9]);
+        LATC_ENV_OFFSET("XMM10", xmm_regs[10]);
+        LATC_ENV_OFFSET("XMM11", xmm_regs[11]);
+        LATC_ENV_OFFSET("XMM12", xmm_regs[12]);
+        LATC_ENV_OFFSET("XMM13", xmm_regs[13]);
+        LATC_ENV_OFFSET("XMM14", xmm_regs[14]);
+        LATC_ENV_OFFSET("XMM15", xmm_regs[15]);
+        puts("#endif");
+#undef LATC_ENV_OFFSET
+        return 0;
+#else
+        fprintf(stderr, "latc: AOT v2 environment offsets require x86_64\n");
+        return EXIT_FAILURE;
+#endif
+    }
+
+#ifdef CONFIG_LATX
+    latc_aot_v2_consume_environment();
+#endif
+    int latc_bundle = latc_bundle_inject_argv(&argc, &argv);
+    if (latc_bundle < 0) {
+        fprintf(stderr, "latc: invalid embedded guest: %s\n", strerror(errno));
+        return EXIT_FAILURE;
+    }
+    if (latc_bundle > 0) {
+        argv0 = strdup(argv[0]);
+        if (!argv0) {
+            fprintf(stderr, "latc: cannot preserve guest argv[0]\n");
+            return EXIT_FAILURE;
+        }
+    }
 #ifdef TARGET_I386
     int initial_guest_exe_fd = -1;
     unsigned int inherited_guest_mdwe = 0;
@@ -1538,6 +1640,21 @@ int main(int argc, char **argv, char **envp)
     for (wrk = environ; *wrk != NULL; wrk++) {
         (void) envlist_setenv(envlist, *wrk);
     }
+
+#ifdef CONFIG_LATX
+    static const char *const lat_internal_environment[] = {
+        "LATC_COMPILE_TIMING", "LATC_DEBUG_CFG",
+        "LATC_DISABLE_PRETRANSLATE", "LATC_EMIT_AOT",
+        "LATC_NAMED_GUEST", "LATC_PROFILE_OUT", "LATC_STATS_OUT",
+        "LATX_AOT_V2_SOURCE", "LATX_AOT_V2_TEST_HWCAP",
+        "LATX_AOT_V2_TEST_LIFECYCLE_ROUNDS",
+        "LATX_AOT_V2_TEST_SIGNAL_INVALIDATION_RACE",
+        "LATX_AOT_V2_TRACE_MISSES", "LATX_AOT_V2_PRECOMPILE", NULL,
+    };
+    for (i = 0; lat_internal_environment[i]; i++) {
+        (void)envlist_unsetenv(envlist, lat_internal_environment[i]);
+    }
+#endif
 
 #ifdef TARGET_I386
     {
@@ -1660,6 +1777,17 @@ int main(int argc, char **argv, char **envp)
         print_runtime_info();
         return EXIT_SUCCESS;
     }
+#ifdef TARGET_X86_64
+    char aot_config_error[256];
+    int aot_selection = explicit_legacy_aot ? requested_legacy_aot : option_aot;
+    if (lat_aot_config_init(&aot_selection, explicit_legacy_aot,
+                            CONFIG_BINDIR, CONFIG_LATC_LIBDIR,
+                            aot_config_error, sizeof(aot_config_error))) {
+        error_report("%s", aot_config_error);
+        return EXIT_FAILURE;
+    }
+    if (!aot_selection) option_aot = 0;
+#endif
 
     /* Scan interp_prefix dir for replacement files. */
     init_paths(interp_prefix);
@@ -1741,6 +1869,14 @@ int main(int argc, char **argv, char **envp)
     cpu = cpu_create(cpu_type);
     env = cpu->env_ptr;
     cpu_reset(cpu);
+
+#ifdef CONFIG_LATX
+    /* AOT v2 stores only the thread-safe CF_PARALLEL translation.  Keep JIT
+     * fallback and AOT execution on that same CPU mode from process start. */
+    if (latc_aot_v2_mapping_enabled()) {
+        cpu->tcg_cflags |= CF_PARALLEL;
+    }
+#endif
 
 #ifdef TARGET_I386
     if (inherited_guest_tsc_disabled) {
@@ -1860,8 +1996,6 @@ int main(int argc, char **argv, char **envp)
 
 #ifdef CONFIG_LATX_AOT
     GChecksum *ctx = g_checksum_new(G_CHECKSUM_SHA1);
-    unsigned char hash[20];
-    gsize hash_len = sizeof(hash);
     char *buf;
     char real[PATH_MAX], *temp;
     char *aot_dir;
@@ -1905,12 +2039,10 @@ int main(int argc, char **argv, char **envp)
             g_checksum_update(ctx, (const guchar *)target_argv[i], arglen);
         }
     }
-    g_checksum_get_digest(ctx, hash, &hash_len);
+    const char *hash = g_checksum_get_string(ctx);
+    strcpy(buf, hash);
+    buf += strlen(hash);
     g_checksum_free(ctx);
-    for (i = 0; i < hash_len; i++) {
-        sprintf(buf, "%02x", hash[i] & 0xff);
-        buf += 2;
-    }
     aot_file_lock = malloc(PATH_MAX);
     strcpy(aot_file_lock, aot_file_path);
     strcat(aot_file_lock, ".lock");
@@ -2030,6 +2162,22 @@ int main(int argc, char **argv, char **envp)
 #endif
 
     target_cpu_copy_regs(env, regs);
+
+#ifdef CONFIG_LATX
+    if (latc_aot_v2_prepare(env) && latc_aot_v2_strict_enabled()) {
+        exit(EXIT_FAILURE);
+    }
+#endif
+
+    /* Prewarm every statically discovered TB before entering the CPU loop. */
+    latc_bundle_pretranslate(cpu, info->exec_entry);
+
+#ifdef CONFIG_LATX_AOT
+    if (getenv("LATC_EMIT_AOT")) {
+        aot_generate(cpu);
+        _exit(EXIT_SUCCESS);
+    }
+#endif
 
     if (gdbstub) {
         if (gdbserver_start(gdbstub) < 0) {

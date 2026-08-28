@@ -27,6 +27,7 @@
 #include "aot_merge.h"
 #include "aot_recover_tb.h"
 #include "aot_smc.h"
+#include "latc_native_export.h"
 #include "aot_page.h"
 #include "../translator/tr-vpaes.h"
 #include "crypto/aes.h"
@@ -244,6 +245,22 @@ static void get_tb(void)
         return;
     }
     qsort(tb_vector, tb_num, sizeof(TranslationBlock *), tb_cmp);
+    const char *debug_pc_text = getenv("LATC_DEBUG_PC");
+    if (debug_pc_text && *debug_pc_text) {
+        target_ulong debug_pc = strtoull(debug_pc_text, NULL, 0);
+        int matches = 0;
+        for (int i = 0; i < tb_num; i++) {
+            if (tb_vector[i]->pc == debug_pc) {
+                fprintf(stderr, "latc-aot: candidate pc=0x%lx cflags=0x%x size=%u icount=%u invalid=%u\n",
+                        (unsigned long)debug_pc, tb_vector[i]->cflags,
+                        tb_vector[i]->size, tb_vector[i]->icount,
+                        !!(tb_vector[i]->cflags & CF_INVALID));
+                matches++;
+            }
+        }
+        fprintf(stderr, "latc-aot: candidate matches pc=0x%lx count=%d total=%d\n",
+                (unsigned long)debug_pc, matches, tb_num);
+    }
 }
 
 /* Prepare segment infomation. */ 
@@ -630,6 +647,61 @@ static void fill_rel_table(aot_header *p_header)
     table_end_addr = (uintptr_t)(p_aot_rel + total_rel_entry_num);
 }
 
+static void latc_write_relocation_stats(const aot_header *p_header,
+        const aot_tb *p_aot_tbs, uintptr_t tb_table_end,
+        unsigned long total_code_cache_size)
+{
+    const char *path = getenv("LATC_AOT_RELOC_STATS");
+    if (!path || !*path) {
+        return;
+    }
+
+    int max_kind = -1;
+    for (uint32_t i = 0; i < p_header->rel_entry_num; i++) {
+        if ((int)rel_table[i].kind > max_kind) {
+            max_kind = rel_table[i].kind;
+        }
+    }
+    uint64_t *counts = max_kind >= 0 ?
+        calloc((size_t)max_kind + 1, sizeof(*counts)) : NULL;
+    if (max_kind >= 0 && !counts) {
+        fprintf(stderr, "latc: cannot allocate AOT relocation statistics\n");
+        return;
+    }
+    for (uint32_t i = 0; i < p_header->rel_entry_num; i++) {
+        counts[rel_table[i].kind]++;
+    }
+
+    FILE *fp = fopen(path, "w");
+    if (!fp) {
+        fprintf(stderr, "latc: cannot write AOT relocation statistics %s: %s\n",
+                path, strerror(errno));
+        free(counts);
+        return;
+    }
+    uint64_t tb_count = ((uintptr_t)p_aot_tbs <= tb_table_end) ?
+        (tb_table_end - (uintptr_t)p_aot_tbs) / sizeof(*p_aot_tbs) : 0;
+    fprintf(fp, "{\"tb_count\":%llu,\"code_size\":%lu,"
+            "\"relocation_count\":%u,\"kinds\":{",
+            (unsigned long long)tb_count, total_code_cache_size,
+            p_header->rel_entry_num);
+    bool first = true;
+    for (int kind = 0; kind <= max_kind; kind++) {
+        if (!counts[kind]) {
+            continue;
+        }
+        fprintf(fp, "%s\"%d\":%llu", first ? "" : ",", kind,
+                (unsigned long long)counts[kind]);
+        first = false;
+    }
+    fprintf(fp, "}}\n");
+    if (fclose(fp)) {
+        fprintf(stderr, "latc: cannot close AOT relocation statistics %s\n",
+                path);
+    }
+    free(counts);
+}
+
 /* we now write tranlsation code cache to memory. First we use
  * another buffer to store code cache, and fixup all @tb_cache_offset of
  * Tbs. Then we write aot_buffer and insn_buffer into aot file. */
@@ -840,6 +912,18 @@ int do_generate_aot(int first_seg_in_lib, int end_seg_in_lib)
     uint32_t *p_insn = (uint32_t *)ROUND_UP(table_end_addr, 8);
     uint32_t *insn_buffer = fill_ins_buff((void *)p_insn - (void *)p_header,
             p_aot_tbs, tb_table_end, total_code_cache_size);
+
+    latc_write_relocation_stats(p_header, p_aot_tbs, tb_table_end,
+            total_code_cache_size);
+    const char *native_output = getenv("LATC_NATIVE_IMAGE_OUT");
+    if (native_output && *native_output &&
+        latc_native_export(native_output, curr_lib_name, p_header, p_segments,
+                p_aot_tbs, tb_table_end, insn_buffer, total_code_cache_size,
+                (uintptr_t)p_insn - (uintptr_t)p_header)) {
+        free(insn_buffer);
+        free(p_header);
+        return false;
+    }
 
     /* fill ir1 buffer */
     table_end_addr = (uintptr_t)p_insn + total_code_cache_size;
@@ -1504,6 +1588,15 @@ static aot_segment *get_segment(seg_info *seg, char *lib_name,
                                   sizeof(aot_file_name)) < 0) {
         return NULL;
     }
+    const char *debug_pc_text = getenv("LATC_DEBUG_PC");
+    bool debug_segment = debug_pc_text && *debug_pc_text &&
+        strtoull(debug_pc_text, NULL, 0) >= (target_ulong)start &&
+        strtoull(debug_pc_text, NULL, 0) < (target_ulong)end;
+    if (debug_segment) {
+        fprintf(stderr, "latc-aot: segment file=%s aot=%s offset=0x%lx start=0x%lx end=0x%lx\n",
+                lib_name, aot_file_name, (unsigned long)aot_offset,
+                (unsigned long)start, (unsigned long)end);
+    }
     lib = lib_tree_lookup(aot_file_name);
     if (lib == NULL) {
         *curr_aot_buffer = NULL;
@@ -1516,9 +1609,17 @@ static aot_segment *get_segment(seg_info *seg, char *lib_name,
         return NULL;
     }
     if (*curr_aot_buffer == NULL) {
+        if (debug_segment) {
+            fprintf(stderr, "latc-aot: segment aot_load failed file=%s aot=%s\n",
+                    lib_name, aot_file_name);
+        }
         return NULL;
     }
     p_segment = aot_find_segment(lib_name, aot_offset, *curr_aot_buffer);
+    if (debug_segment) {
+        fprintf(stderr, "latc-aot: segment buffer=%p record=%p\n",
+                *curr_aot_buffer, p_segment);
+    }
     if (p_segment == NULL) {
         if (seg->aot_file_type & (PE_AOT_FILE | CACHE_AOT_FILE)) {
             lib_tree_remove(aot_file_name);
@@ -1605,6 +1706,15 @@ void recover_aot_tb(char *lib_name, uint64_t aot_offset, abi_long start,
         return;
     }
     seg = segment_tree_lookup2(start, start + len);
+    const char *debug_pc_text = getenv("LATC_DEBUG_PC");
+    bool debug_segment = debug_pc_text && *debug_pc_text &&
+        strtoull(debug_pc_text, NULL, 0) >= (target_ulong)start &&
+        strtoull(debug_pc_text, NULL, 0) < (target_ulong)(start + len);
+    if (debug_segment) {
+        fprintf(stderr, "latc-aot: recover file=%s offset=0x%lx start=0x%lx len=0x%lx seg=%p\n",
+                lib_name, (unsigned long)aot_offset, (unsigned long)start,
+                (unsigned long)len, seg);
+    }
     if (!seg) {
         return;
     }
@@ -1619,6 +1729,10 @@ void recover_aot_tb(char *lib_name, uint64_t aot_offset, abi_long start,
     /* First, we should identify whether this segment is in aot. */
     p_segment = get_segment(seg, lib_name, aot_offset, start, start + len,
                             &curr_aot_buffer);
+    if (debug_segment) {
+        fprintf(stderr, "latc-aot: recover buffer=%p record=%p\n",
+                curr_aot_buffer, p_segment);
+    }
 
     if (p_segment == NULL) {
         return;
