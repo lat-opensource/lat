@@ -15,6 +15,7 @@ if host_machine.cpu_family() == 'loongarch64'
   subdir('registrations/seccomp')
   subdir('registrations/hbr')
   subdir('registrations/signal-df')
+  subdir('registrations/xlat')
 endif
 
 subdir('registrations')
