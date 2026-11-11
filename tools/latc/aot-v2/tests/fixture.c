@@ -24,6 +24,20 @@
 #define LAT_AOT_FIXTURE_STACK_DELTA 0
 #endif
 
+#ifndef LAT_AOT_FIXTURE_COMPACT_PC_MAP
+#define LAT_AOT_FIXTURE_COMPACT_PC_MAP 0
+#endif
+
+#ifndef LAT_AOT_FIXTURE_COMPACT_BAD_PC_MAP
+#define LAT_AOT_FIXTURE_COMPACT_BAD_PC_MAP 0
+#endif
+
+#if LAT_AOT_FIXTURE_COMPACT_PC_MAP
+#define LAT_AOT_FIXTURE_COMPACT_MODULE_FLAG LAT_AOT_MODULE_COMPACT_PC_MAP
+#else
+#define LAT_AOT_FIXTURE_COMPACT_MODULE_FLAG 0
+#endif
+
 extern uint64_t lat_aot_fixture_entry(void);
 extern const uint8_t lat_aot_fixture_text_end[];
 
@@ -48,6 +62,7 @@ static const LatAotElfNoteFixtureV2 fixture_note = {
         .module_flags = LAT_AOT_MODULE_PARTIAL |
                         LAT_AOT_MODULE_READONLY_TEXT |
                         LAT_AOT_MODULE_PRECISE_PC_MAP |
+                        LAT_AOT_FIXTURE_COMPACT_MODULE_FLAG |
                         LAT_AOT_MODULE_SYNTHETIC_FIXTURE,
         .required_features = LAT_AOT_V2_REQUIRED_BASE_FEATURES,
         .source_sha256 = BYTE_32(0x11),
@@ -56,6 +71,21 @@ static const LatAotElfNoteFixtureV2 fixture_note = {
     },
 };
 
+#if LAT_AOT_FIXTURE_COMPACT_PC_MAP
+__attribute__((section(".rodata.lat.map"), used))
+static const LatAotPcMapCompactV1 fixture_pc_maps[] = {
+    {
+        .guest_rva = 0x1000,
+        .host_offset_begin = 0,
+        .host_size = LAT_AOT_FIXTURE_COMPACT_BAD_PC_MAP ? 0 : 28,
+        .stack_pointer_delta = LAT_AOT_FIXTURE_STACK_DELTA ? -8 : 0,
+    },
+};
+#define LAT_AOT_FIXTURE_PC_MAP_BEGIN \
+    ((const LatAotPcMapV2 *)fixture_pc_maps)
+#define LAT_AOT_FIXTURE_PC_MAP_END \
+    ((const LatAotPcMapV2 *)(fixture_pc_maps + 1))
+#else
 __attribute__((section(".rodata.lat.map"), used))
 static const LatAotPcMapV2 fixture_pc_maps[] = {
     {
@@ -69,6 +99,9 @@ static const LatAotPcMapV2 fixture_pc_maps[] = {
              LAT_AOT_PC_MAP_STACK_POINTER_DELTA : 0),
     },
 };
+#define LAT_AOT_FIXTURE_PC_MAP_BEGIN fixture_pc_maps
+#define LAT_AOT_FIXTURE_PC_MAP_END (fixture_pc_maps + 1)
+#endif
 
 __attribute__((section(".rodata.lat.tb"), used))
 static const LatAotTbV2 fixture_tbs[] = {
@@ -88,6 +121,7 @@ const LatAotModuleV2 lat_aot_module_v2 = {
     .module_flags = LAT_AOT_MODULE_PARTIAL |
                     LAT_AOT_MODULE_READONLY_TEXT |
                     LAT_AOT_MODULE_PRECISE_PC_MAP |
+                    LAT_AOT_FIXTURE_COMPACT_MODULE_FLAG |
                     LAT_AOT_MODULE_SYNTHETIC_FIXTURE,
     .required_features = LAT_AOT_V2_REQUIRED_BASE_FEATURES,
     .source_sha256 = BYTE_32(LAT_AOT_FIXTURE_DESCRIPTOR_SOURCE_BYTE),
@@ -97,6 +131,6 @@ const LatAotModuleV2 lat_aot_module_v2 = {
     .text_end = lat_aot_fixture_text_end,
     .tb_begin = fixture_tbs,
     .tb_end = fixture_tbs + 1,
-    .pc_map_begin = fixture_pc_maps,
-    .pc_map_end = fixture_pc_maps + 1,
+    .pc_map_begin = LAT_AOT_FIXTURE_PC_MAP_BEGIN,
+    .pc_map_end = LAT_AOT_FIXTURE_PC_MAP_END,
 };

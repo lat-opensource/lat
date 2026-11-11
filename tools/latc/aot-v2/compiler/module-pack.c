@@ -51,6 +51,7 @@ typedef struct ModulePack {
     bool profiled_layout;
     bool dense_profile;
     bool compact_layout;
+    bool compact_pc_map;
     bool preserve_native_layout;
     bool local_dispatch_sentinel;
     GArray *code_order;
@@ -204,6 +205,24 @@ static int pc_map_range_valid(const ModulePack *pack,
 {
     return map->host_offset_begin < map->host_offset_end &&
            map->host_offset_end <= pack->header->code_size;
+}
+
+static int pc_map_compact_eligible(const LatNativePcMapV2 *map)
+{
+    const uint32_t known_flags = LAT_NATIVE_PC_MAP_DYNAMIC_STATE |
+        LAT_NATIVE_PC_MAP_STACK_POINTER_DELTA;
+    const int has_stack_delta = map->flags &
+        LAT_NATIVE_PC_MAP_STACK_POINTER_DELTA;
+    const int32_t state = (int32_t)map->state_record_offset;
+    uint64_t host_size = map->host_offset_end - map->host_offset_begin;
+
+    return (map->flags == LAT_NATIVE_PC_MAP_DYNAMIC_STATE ||
+            map->flags == known_flags) &&
+        map->host_offset_begin <= UINT32_MAX &&
+        host_size && host_size <= UINT16_MAX &&
+        (has_stack_delta ?
+            state >= INT16_MIN && state <= INT16_MAX && state != 0 :
+            state == 0);
 }
 
 static size_t selected_pc_map_count(const ModulePack *pack)
@@ -1947,6 +1966,8 @@ static int emit_metadata(const char *path, const ModulePack *pack,
     const char *relocatable_flag =
         pack->header->flags & LAT_NATIVE_IMAGE_PIE ?
         "LAT_AOT_MODULE_RELOCATABLE_GUEST|" : "";
+    const char *compact_pc_map_flag = pack->compact_pc_map ?
+        "LAT_AOT_MODULE_COMPACT_PC_MAP|" : "";
     fprintf(file,
         "#include \"lat-aot-v2.h\"\n#include <elf.h>\n"
         "#define MAGIC { 'L','A','T','A','O','T','2',0 }\n"
@@ -1957,9 +1978,9 @@ static int emit_metadata(const char *path, const ModulePack *pack,
         "static const Note note = { {4,sizeof(LatAotNoteV2),0x4c415432},"
         "\"LAT\", { MAGIC,2,sizeof(LatAotNoteV2),"
         "LAT_AOT_MODULE_PARTIAL|LAT_AOT_MODULE_READONLY_TEXT|"
-        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s,"
+        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s%s,"
         "LAT_AOT_V2_REQUIRED_BASE_FEATURES|LAT_AOT_FEATURE_LASX,{ ",
-        relocatable_flag, guest_slot_flag);
+        relocatable_flag, compact_pc_map_flag, guest_slot_flag);
     print_bytes(file, pack->header->guest_sha256);
     fprintf(file, " },{ ");
     print_bytes(file, codegen);
@@ -1977,9 +1998,9 @@ static int emit_metadata(const char *path, const ModulePack *pack,
         "const LatAotModuleV2 lat_aot_module_v2 = {"
         "MAGIC,2,sizeof(LatAotModuleV2),"
         "LAT_AOT_MODULE_PARTIAL|LAT_AOT_MODULE_READONLY_TEXT|"
-        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s,"
+        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s%s,"
         "LAT_AOT_V2_REQUIRED_BASE_FEATURES|LAT_AOT_FEATURE_LASX,{ ",
-        relocatable_flag, guest_slot_flag);
+        relocatable_flag, compact_pc_map_flag, guest_slot_flag);
     print_bytes(file, pack->header->guest_sha256);
     fprintf(file, " },{ ");
     print_bytes(file, codegen);
@@ -2013,7 +2034,7 @@ static int emit_metadata(const char *path, const ModulePack *pack,
     return result;
 }
 
-static int emit_tables(const char *directory, const ModulePack *pack,
+static int emit_tables(const char *directory, ModulePack *pack,
                        char *error, size_t error_size)
 {
     char *tb_path = g_build_filename(directory, "tbs.bin", NULL);
@@ -2063,20 +2084,48 @@ static int emit_tables(const char *directory, const ModulePack *pack,
     if (pack->profiled_layout) {
         g_array_sort(map_order, compare_pc_map_code);
     }
+    pack->compact_pc_map = true;
+    for (guint i = 0; i < map_order->len; i++) {
+        const LatNativePcMapV2 *map = g_array_index(
+            map_order, const LatNativePcMapV2 *, i);
+        if (!pc_map_compact_eligible(map)) {
+            pack->compact_pc_map = false;
+            break;
+        }
+    }
     for (guint i = 0; i < map_order->len; i++) {
         const LatNativePcMapV2 *native_map = g_array_index(
             map_order, const LatNativePcMapV2 *, i);
-        LatAotPcMapV2 map = {
-            .guest_rva = native_map->guest_pc -
-                         pack->header->preferred_guest_base,
-            .host_offset_begin = native_map->host_offset_begin,
-            .host_offset_end = native_map->host_offset_end,
-            .state_record_offset = native_map->state_record_offset,
-            .flags = native_map->flags,
-        };
-        if (fwrite(&map, sizeof(map), 1, map_file) != 1) {
-            result = fail(error, error_size, "cannot write binary PC map");
-            goto out;
+        if (pack->compact_pc_map) {
+            LatAotPcMapCompactV1 map = {
+                .guest_rva = native_map->guest_pc -
+                             pack->header->preferred_guest_base,
+                .host_offset_begin = native_map->host_offset_begin,
+                .host_size = native_map->host_offset_end -
+                             native_map->host_offset_begin,
+                .stack_pointer_delta = native_map->flags &
+                    LAT_NATIVE_PC_MAP_STACK_POINTER_DELTA ?
+                    (int16_t)(int32_t)native_map->state_record_offset : 0,
+            };
+            if (fwrite(&map, sizeof(map), 1, map_file) != 1) {
+                result = fail(error, error_size,
+                              "cannot write compact binary PC map");
+                goto out;
+            }
+        } else {
+            LatAotPcMapV2 map = {
+                .guest_rva = native_map->guest_pc -
+                             pack->header->preferred_guest_base,
+                .host_offset_begin = native_map->host_offset_begin,
+                .host_offset_end = native_map->host_offset_end,
+                .state_record_offset = native_map->state_record_offset,
+                .flags = native_map->flags,
+            };
+            if (fwrite(&map, sizeof(map), 1, map_file) != 1) {
+                result = fail(error, error_size,
+                              "cannot write binary PC map");
+                goto out;
+            }
         }
     }
     for (guint i = 0; i < pack->guest_rvas->len; i++) {

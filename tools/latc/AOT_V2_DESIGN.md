@@ -107,6 +107,13 @@ The exact C layout must be moved into a small standalone ABI header and covered
 by size, offset, endianness, and malformed-file tests before code generation is
 connected.
 
+Modules may encode `.rodata.lat.map` as either the original 32-byte
+`LatAotPcMapV2` records or 16-byte `LatAotPcMapCompactV1` records selected by
+`LAT_AOT_MODULE_COMPACT_PC_MAP`. The compact form stores a 64-bit guest RVA,
+32-bit host offset, 16-bit host size and signed 16-bit stack delta. If any
+selected map exceeds those widths, the compiler emits the complete legacy table
+for that module. The loader and signal lookup accept both forms.
+
 ## 4. Address model and relocation
 
 All guest addresses in an artifact are module-relative virtual addresses

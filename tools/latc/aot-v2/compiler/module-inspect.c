@@ -81,9 +81,12 @@ static int module_inspect_memory(const unsigned char *file, size_t size,
         names_section->sh_size, ".rodata.lat.map");
     const Elf64_Shdr *slots = find_section(file, header, names,
         names_section->sh_size, ".rodata.lat.guest");
+    const size_t pc_map_size = info->note.module_flags &
+        LAT_AOT_MODULE_COMPACT_PC_MAP ?
+        sizeof(LatAotPcMapCompactV1) : sizeof(LatAotPcMapV2);
     if (!text || !text->sh_size || !tbs || !tbs->sh_size ||
         tbs->sh_size % sizeof(LatAotTbV2) || !maps ||
-        maps->sh_size % sizeof(LatAotPcMapV2) || !slots ||
+        maps->sh_size % pc_map_size || !slots ||
         slots->sh_size % sizeof(LatAotGuestSlotV2) ||
         text->sh_offset > size || text->sh_size > size - text->sh_offset ||
         tbs->sh_offset > size || tbs->sh_size > size - tbs->sh_offset ||
@@ -95,7 +98,7 @@ static int module_inspect_memory(const unsigned char *file, size_t size,
     }
     info->text_size = text->sh_size;
     info->tb_count = tbs->sh_size / sizeof(LatAotTbV2);
-    info->pc_map_count = maps->sh_size / sizeof(LatAotPcMapV2);
+    info->pc_map_count = maps->sh_size / pc_map_size;
     info->guest_slot_records = slots->sh_size / sizeof(LatAotGuestSlotV2);
     return 0;
 }

@@ -69,9 +69,13 @@ static int descriptor_matches_note(const LatAotModuleV2 *descriptor,
     uintptr_t pc_end = (uintptr_t)descriptor->pc_map_end;
     uintptr_t slot_begin = (uintptr_t)descriptor->guest_slot_begin;
     uintptr_t slot_end = (uintptr_t)descriptor->guest_slot_end;
+    const int compact_pc_map = descriptor->module_flags &
+        LAT_AOT_MODULE_COMPACT_PC_MAP;
+    const size_t pc_entry_size = compact_pc_map ?
+        sizeof(LatAotPcMapCompactV1) : sizeof(LatAotPcMapV2);
     if (!text_begin || text_end <= text_begin || !tb_begin || tb_end < tb_begin ||
         (tb_end - tb_begin) % sizeof(LatAotTbV2) || pc_end < pc_begin ||
-        (pc_end - pc_begin) % sizeof(LatAotPcMapV2) || slot_end < slot_begin ||
+        (pc_end - pc_begin) % pc_entry_size || slot_end < slot_begin ||
         (slot_end - slot_begin) % sizeof(LatAotGuestSlotV2)) {
         return fail(error, error_size, "AOT descriptor ranges are invalid");
     }
@@ -110,23 +114,40 @@ static int descriptor_matches_note(const LatAotModuleV2 *descriptor,
                     "AOT descriptor points outside permitted segments");
     }
     uint64_t text_size = text_end - text_begin;
-    size_t pc_count = (pc_end - pc_begin) / sizeof(LatAotPcMapV2);
-    for (size_t i = 0; i < pc_count; i++) {
-        const LatAotPcMapV2 *map = &descriptor->pc_map_begin[i];
-        const uint32_t known_flags = LAT_AOT_PC_MAP_DYNAMIC_STATE |
-            LAT_AOT_PC_MAP_STACK_POINTER_DELTA;
-        const int has_stack_delta = map->flags &
-            LAT_AOT_PC_MAP_STACK_POINTER_DELTA;
-        if (!map->guest_rva ||
-            map->host_offset_begin >= map->host_offset_end ||
-            map->host_offset_end > text_size ||
-            !(map->flags & LAT_AOT_PC_MAP_DYNAMIC_STATE) ||
-            (map->flags & ~known_flags) ||
-            (!!map->state_record_offset != !!has_stack_delta) ||
-            (i && descriptor->pc_map_begin[i - 1].host_offset_end >
-                  map->host_offset_begin)) {
-            return fail(error, error_size,
-                        "AOT PC map entry %zu is invalid", i);
+    size_t pc_count = (pc_end - pc_begin) / pc_entry_size;
+    if (compact_pc_map) {
+        const LatAotPcMapCompactV1 *maps =
+            (const LatAotPcMapCompactV1 *)pc_begin;
+        for (size_t i = 0; i < pc_count; i++) {
+            const LatAotPcMapCompactV1 *map = &maps[i];
+            uint64_t host_end = (uint64_t)map->host_offset_begin +
+                                map->host_size;
+            if (!map->guest_rva || !map->host_size || host_end > text_size ||
+                (i && maps[i - 1].host_offset_begin +
+                      (uint64_t)maps[i - 1].host_size >
+                      map->host_offset_begin)) {
+                return fail(error, error_size,
+                            "AOT compact PC map entry %zu is invalid", i);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < pc_count; i++) {
+            const LatAotPcMapV2 *map = &descriptor->pc_map_begin[i];
+            const uint32_t known_flags = LAT_AOT_PC_MAP_DYNAMIC_STATE |
+                LAT_AOT_PC_MAP_STACK_POINTER_DELTA;
+            const int has_stack_delta = map->flags &
+                LAT_AOT_PC_MAP_STACK_POINTER_DELTA;
+            if (!map->guest_rva ||
+                map->host_offset_begin >= map->host_offset_end ||
+                map->host_offset_end > text_size ||
+                !(map->flags & LAT_AOT_PC_MAP_DYNAMIC_STATE) ||
+                (map->flags & ~known_flags) ||
+                (!!map->state_record_offset != !!has_stack_delta) ||
+                (i && descriptor->pc_map_begin[i - 1].host_offset_end >
+                      map->host_offset_begin)) {
+                return fail(error, error_size,
+                            "AOT PC map entry %zu is invalid", i);
+            }
         }
     }
     size_t slot_count = (slot_end - slot_begin) / sizeof(LatAotGuestSlotV2);

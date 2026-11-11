@@ -5772,47 +5772,89 @@ bool latc_aot_v2_diagnose_host_pc(CPUState *cpu, uintptr_t host_pc,
     const LatAotModuleV2 *module = runtime_module->loaded.descriptor;
     uintptr_t text_begin = (uintptr_t)module->text_begin;
     uint64_t host_offset = searched_pc - text_begin;
-    size_t count = (size_t)(module->pc_map_end - module->pc_map_begin);
-    size_t left = 0;
-    size_t right = count;
-    while (left < right) {
-        size_t middle = left + (right - left) / 2;
-        if (module->pc_map_begin[middle].host_offset_begin <= host_offset) {
-            left = middle + 1;
-        } else {
-            right = middle;
+    uint64_t map_guest_rva;
+    uint64_t map_host_end;
+    uint32_t map_flags;
+    int32_t map_stack_delta;
+    if (module->module_flags & LAT_AOT_MODULE_COMPACT_PC_MAP) {
+        const LatAotPcMapCompactV1 *maps =
+            (const LatAotPcMapCompactV1 *)module->pc_map_begin;
+        size_t count = ((uintptr_t)module->pc_map_end -
+                        (uintptr_t)module->pc_map_begin) /
+                       sizeof(*maps);
+        size_t left = 0;
+        size_t right = count;
+        while (left < right) {
+            size_t middle = left + (right - left) / 2;
+            if (maps[middle].host_offset_begin <= host_offset) {
+                left = middle + 1;
+            } else {
+                right = middle;
+            }
+        }
+        if (!left) {
+            miss_reason = "pc-map-before-first";
+            goto miss;
+        }
+        const LatAotPcMapCompactV1 *map = &maps[left - 1];
+        map_guest_rva = map->guest_rva;
+        map_host_end = (uint64_t)map->host_offset_begin + map->host_size;
+        map_stack_delta = map->stack_pointer_delta;
+        map_flags = LAT_AOT_PC_MAP_DYNAMIC_STATE |
+            (map_stack_delta ? LAT_AOT_PC_MAP_STACK_POINTER_DELTA : 0);
+    } else {
+        size_t count = (size_t)(module->pc_map_end - module->pc_map_begin);
+        size_t left = 0;
+        size_t right = count;
+        while (left < right) {
+            size_t middle = left + (right - left) / 2;
+            if (module->pc_map_begin[middle].host_offset_begin <=
+                host_offset) {
+                left = middle + 1;
+            } else {
+                right = middle;
+            }
+        }
+        if (!left) {
+            miss_reason = "pc-map-before-first";
+            goto miss;
+        }
+        const LatAotPcMapV2 *map = &module->pc_map_begin[left - 1];
+        map_guest_rva = map->guest_rva;
+        map_host_end = map->host_offset_end;
+        map_flags = map->flags;
+        map_stack_delta = (int32_t)map->state_record_offset;
+        if (map_flags & ~(LAT_AOT_PC_MAP_DYNAMIC_STATE |
+                          LAT_AOT_PC_MAP_STACK_POINTER_DELTA)) {
+            miss_reason = "pc-map-unknown-flags";
+            goto miss;
         }
     }
-    if (!left) {
-        miss_reason = "pc-map-before-first";
-        goto miss;
-    }
-    const LatAotPcMapV2 *map = &module->pc_map_begin[left - 1];
     const uint32_t known_map_flags = LAT_AOT_PC_MAP_DYNAMIC_STATE |
         LAT_AOT_PC_MAP_STACK_POINTER_DELTA;
-    const bool has_stack_delta = map->flags &
-        LAT_AOT_PC_MAP_STACK_POINTER_DELTA;
-    if (host_offset >= map->host_offset_end) {
+    const bool has_stack_delta = map_stack_delta != 0;
+    if (host_offset >= map_host_end) {
         miss_reason = "pc-map-host-range";
         goto miss;
     }
-    if (!(map->flags & LAT_AOT_PC_MAP_DYNAMIC_STATE)) {
+    if (!(map_flags & LAT_AOT_PC_MAP_DYNAMIC_STATE)) {
         miss_reason = "pc-map-missing-dynamic-state";
         goto miss;
     }
-    if (map->flags & ~known_map_flags) {
+    if (map_flags & ~known_map_flags) {
         miss_reason = "pc-map-unknown-flags";
         goto miss;
     }
-    if (!!map->state_record_offset != has_stack_delta) {
+    if (!!(map_flags & LAT_AOT_PC_MAP_STACK_POINTER_DELTA) !=
+        has_stack_delta) {
         miss_reason = "pc-map-stack-state-mismatch";
         goto miss;
     }
-    if (map->guest_rva > UINT64_MAX - instance->guest_load_bias) {
+    if (map_guest_rva > UINT64_MAX - instance->guest_load_bias) {
         miss_reason = "guest-rva-overflow";
         goto miss;
     }
-    target_ulong guest_pc = instance->guest_load_bias + map->guest_rva;
+    target_ulong guest_pc = instance->guest_load_bias + map_guest_rva;
     if (!execution_generation) {
         miss_reason = "generation-zero";
         goto miss;
@@ -5828,8 +5870,7 @@ bool latc_aot_v2_diagnose_host_pc(CPUState *cpu, uintptr_t host_pc,
     diagnostic->generation = execution_generation;
     diagnostic->guest_begin = instance->guest_begin;
     diagnostic->guest_end = instance->guest_end;
-    diagnostic->stack_pointer_delta = has_stack_delta ?
-        (int32_t)map->state_record_offset : 0;
+    diagnostic->stack_pointer_delta = has_stack_delta ? map_stack_delta : 0;
     atomic_store(&signal_last_guest_pc, guest_pc);
     atomic_store(&signal_last_generation, execution_generation);
     atomic_store(&signal_last_guest_begin, instance->guest_begin);

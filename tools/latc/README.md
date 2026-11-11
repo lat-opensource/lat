@@ -583,6 +583,11 @@ addresses in LAT's fast indirect jump cache after the first lookup. It does not
 create compatibility `TranslationBlock` objects. M2 also discovers dynamic
 main, loader, and libc mappings by source SHA-256 and actual load bias.
 
+New modules use 16-byte compact PC-map records when every selected host range
+and stack delta fits the compact widths; otherwise the complete module falls
+back to the legacy 32-byte records. The runner and module validator accept both
+encodings based on `LAT_AOT_MODULE_COMPACT_PC_MAP`.
+
 Run all twelve official SPECint2000 train workloads on LoongArch with:
 
 ```sh

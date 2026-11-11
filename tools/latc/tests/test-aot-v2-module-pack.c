@@ -343,6 +343,55 @@ static void test_pe_config(const char *directory, const char *path)
     g_assert_nonnull(strstr(error, "replay is not authorized"));
 }
 
+static int test_pc_map_compact_fallback(const char *directory)
+{
+    g_autofree char *image_path = g_build_filename(
+        directory, "pc-map-outlier.native", NULL);
+    g_autofree char *maps_path = g_build_filename(
+        directory, "pc-maps.bin", NULL);
+    g_autofree char *metadata_path = g_build_filename(
+        directory, "module.c", NULL);
+    gchar *image = NULL;
+    gchar *maps = NULL;
+    gchar *metadata = NULL;
+    gsize image_size = 0;
+    gsize maps_size = 0;
+    char error[256] = {0};
+    int failed = write_fixture(image_path, 0, 0, 0, 0) ||
+        !g_file_get_contents(image_path, &image, &image_size, NULL);
+    if (!failed) {
+        LatNativeImageHeaderV2 *header = (void *)image;
+        LatNativePcMapV2 *native_maps =
+            (void *)(image + header->pc_map_offset);
+        native_maps[0].state_record_offset = 40000;
+        native_maps[0].flags = LAT_NATIVE_PC_MAP_DYNAMIC_STATE |
+            LAT_NATIVE_PC_MAP_STACK_POINTER_DELTA;
+        failed = !g_file_set_contents(image_path, image, image_size, NULL) ||
+            lat_aot_v2_emit_module_sources(
+                image_path, directory, error, sizeof(error));
+    }
+    if (!failed) {
+        failed = !g_file_get_contents(maps_path, &maps, &maps_size, NULL) ||
+            !g_file_get_contents(metadata_path, &metadata, NULL, NULL) ||
+            maps_size != 2 * sizeof(LatAotPcMapV2) ||
+            strstr(metadata, "LAT_AOT_MODULE_COMPACT_PC_MAP") ||
+            ((const LatAotPcMapV2 *)maps)[0].state_record_offset != 40000 ||
+            ((const LatAotPcMapV2 *)maps)[0].flags !=
+                (LAT_AOT_PC_MAP_DYNAMIC_STATE |
+                 LAT_AOT_PC_MAP_STACK_POINTER_DELTA);
+    }
+    if (failed) {
+        fprintf(stderr, "PC map compact fallback failed: %s\n",
+                error[0] ? error : "invalid output");
+    }
+    g_free(metadata);
+    metadata = NULL;
+    g_free(maps);
+    g_free(image);
+    g_remove(image_path);
+    return failed ? -1 : 0;
+}
+
 static int test_unrelated_physical_target(const char *directory)
 {
     char *path = g_build_filename(directory, "unrelated-physical.native", NULL);
@@ -1155,7 +1204,7 @@ static int test_profiled_layout(const char *directory)
         !g_file_get_contents(tbs_path, &tb_data, &tb_size, NULL) ||
         !g_file_get_contents(maps_path, &map_data, &map_size, NULL);
     const LatAotTbV2 *output_tbs = (const void *)tb_data;
-    const LatAotPcMapV2 *output_maps = (const void *)map_data;
+    const LatAotPcMapCompactV1 *output_maps = (const void *)map_data;
     const uint64_t expected_tb_offsets[] = {20, 64, 96, 32};
     const uint64_t expected_map_rvas[] = {0x1000, 0x4000, 0x2000, 0x3000};
     const uint64_t expected_map_offsets[] = {20, 32, 64, 96};
@@ -1725,6 +1774,7 @@ int main(void)
         return 1;
     }
     if (test_unrelated_physical_target(directory) ||
+        test_pc_map_compact_fallback(directory) ||
         test_primary_tb_aliases(directory)) {
         g_free(image_path);
         return 1;
@@ -1755,11 +1805,10 @@ int main(void)
     gchar *maps = NULL;
     gsize maps_size = 0;
     if (!g_file_get_contents(maps_path, &maps, &maps_size, NULL) ||
-        maps_size != 2 * sizeof(LatAotPcMapV2) ||
-        (int32_t)((LatAotPcMapV2 *)maps)[0].state_record_offset != -8 ||
-        ((LatAotPcMapV2 *)maps)[0].flags !=
-            (LAT_AOT_PC_MAP_DYNAMIC_STATE |
-             LAT_AOT_PC_MAP_STACK_POINTER_DELTA)) {
+        maps_size != 2 * sizeof(LatAotPcMapCompactV1) ||
+        ((LatAotPcMapCompactV1 *)maps)[0].stack_pointer_delta != -8 ||
+        ((LatAotPcMapCompactV1 *)maps)[0].host_size != 24 ||
+        ((LatAotPcMapCompactV1 *)maps)[1].stack_pointer_delta != 0) {
         fprintf(stderr, "stack delta PC map was not preserved\n");
         g_free(maps);
         g_free(text);
@@ -1768,6 +1817,16 @@ int main(void)
         g_free(image_path);
         return 1;
     }
+    gchar *metadata = NULL;
+    if (!g_file_get_contents(metadata_path, &metadata, NULL, NULL) ||
+        !strstr(metadata, "LAT_AOT_MODULE_COMPACT_PC_MAP")) {
+        fprintf(stderr, "compact PC map module flag was not emitted\n");
+        g_free(metadata);
+        g_free(maps);
+        g_free(text);
+        return 1;
+    }
+    g_free(metadata);
     g_free(maps);
     char *assembly_path = g_build_filename(directory, "module.S", NULL);
     for (int variant = 1; variant <= 3; variant++) {
@@ -1865,7 +1924,6 @@ int main(void)
         g_free(image_path);
         return 1;
     }
-    gchar *metadata = NULL;
     gchar *slots = NULL;
     gsize slots_size = 0;
     if (!g_file_get_contents(metadata_path, &metadata, NULL, NULL) ||
