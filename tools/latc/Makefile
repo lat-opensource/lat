@@ -340,6 +340,7 @@ $(BUILD)/tests/test-native-migration-v12 \
 	$(BUILD)/tests/test-latcd-client \
 	$(BUILD)/tests/test-precompile \
 	$(BUILD)/tests/test-aot-v2-guest-elf-map \
+	$(BUILD)/tests/test-aot-v2-guest-pe-map \
 	$(BUILD)/tests/test-x86-linux-user \
 	$(BUILD)/tests/x86-exit42 $(BUILD)/tests/x86-pie-exit42 \
 	$(BUILD)/tests/x86-exit-add42 \
@@ -458,6 +459,7 @@ $(BUILD)/tests/test-native-migration-v12 \
 	$(BUILD)/tests/test-aot-v2-guest-elf-map \
 	  $(BUILD)/tests/x86-pie-exit42 $(BUILD)/tests/x86-pie-exit42 \
 	  $(BUILD)/tests/x86-exit42
+	$(BUILD)/tests/test-aot-v2-guest-pe-map
 	$(BUILD)/tests/test-x86-linux-user
 	$(BUILD)/latc analyze --json $(BUILD)/tests/x86-exit42 | \
 	  python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["functions"] == 1; assert d["tbs"] == 2'
@@ -1224,6 +1226,12 @@ $(BUILD)/tests/test-aot-v2-guest-elf-map: \
 		aot-v2/runtime/guest-elf-map.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(BUILD)/tests/test-aot-v2-guest-pe-map: \
+		aot-v2/tests/test-guest-pe-map.c \
+		aot-v2/runtime/guest-pe-map.c aot-v2/runtime/guest-pe-map.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 $(BUILD)/tests/test-x86-linux-user: tests/test-x86-linux-user.c \
 		native/runtime/x86-linux-user.c

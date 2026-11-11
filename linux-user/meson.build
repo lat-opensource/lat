@@ -9,6 +9,7 @@ linux_user_ss.add(files(
   'main.c',
   'latc-bundle-loader.c',
   'guest-elf-map.c',
+  'guest-pe-map.c',
   'latcd-client.c',
   'auto-config.c',
   'latcd-protocol.c',

@@ -28,6 +28,11 @@ void latc_aot_v2_note_mmap(int fd, uint64_t guest_start,
     close(fd);
 }
 
+void latc_aot_v2_note_pe_mmap(int fd, uint64_t guest_start,
+                              uint64_t mapping_size, uint64_t file_offset)
+{
+}
+
 void latc_aot_v2_drain_mmaps(void)
 {
 }

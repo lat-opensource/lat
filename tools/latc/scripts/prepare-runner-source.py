@@ -66,6 +66,9 @@ def main() -> None:
                      "  'latcd-client.c',\n"
                      "  'latc-aot-v2-runner.c',\n")
     replace_once(source / "linux-user/meson.build",
+                 "  'guest-elf-map.c',\n",
+                 "  'guest-elf-map.c',\n  'guest-pe-map.c',\n")
+    replace_once(source / "linux-user/meson.build",
                  "  'latcd-client.c',\n",
                  "  'latcd-client.c',\n  'auto-config.c',\n")
     replace_once(source / "linux-user/meson.build",

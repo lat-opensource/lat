@@ -794,14 +794,19 @@ static int create_shadow_file(int fd, uint64 offset, abi_ulong start, abi_ulong 
 extern int latx_wine;
 void kzt_wine_bridge(abi_ulong start, int fd);
 
-static bool latc_aot_v2_x86_elf_fd(int fd)
+static void latc_aot_v2_probe_mapping_fd(int fd, bool writable, bool private,
+                                         int *elf_fd, int *pe_fd)
 {
     unsigned char ident[EI_NIDENT];
+    ssize_t size = pread(fd, ident, sizeof(ident), 0);
 
-    return pread(fd, ident, sizeof(ident), 0) == sizeof(ident) &&
-           !memcmp(ident, ELFMAG, SELFMAG) &&
-           ident[EI_CLASS] == ELFCLASS64 &&
-           ident[EI_DATA] == ELFDATA2LSB;
+    if (!writable && size == sizeof(ident) &&
+        !memcmp(ident, ELFMAG, SELFMAG) &&
+        ident[EI_CLASS] == ELFCLASS64 && ident[EI_DATA] == ELFDATA2LSB) {
+        *elf_fd = dup(fd);
+    } else if (private && size >= 2 && ident[0] == 'M' && ident[1] == 'Z') {
+        *pe_fd = dup(fd);
+    }
 }
 #endif
 abi_ulong option_mmap_fixed;
@@ -814,12 +819,15 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
     int shadow_fd = -1;
 #if defined(CONFIG_LATX) && defined(TARGET_X86_64)
     int aot_v2_fd = -1;
+    int aot_v2_pe_fd = -1;
     uint64_t aot_v2_offset = offset;
     uint64_t aot_v2_size = len;
     if (fd >= 0 && !(flags & MAP_ANONYMOUS) &&
-        !(target_prot & PROT_WRITE) && latc_aot_v2_mapping_enabled() &&
-        latc_aot_v2_x86_elf_fd(fd)) {
-        aot_v2_fd = dup(fd);
+        (!(target_prot & PROT_WRITE) || (flags & MAP_TYPE) == MAP_PRIVATE) &&
+        latc_aot_v2_mapping_enabled()) {
+        latc_aot_v2_probe_mapping_fd(fd, target_prot & PROT_WRITE,
+                                      (flags & MAP_TYPE) == MAP_PRIVATE,
+                                      &aot_v2_fd, &aot_v2_pe_fd);
     }
 #endif
 
@@ -1261,6 +1269,13 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
     if (shadow_fd != -1) {
         close(shadow_fd);
     }
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    if (aot_v2_pe_fd >= 0) {
+        latc_aot_v2_note_pe_mmap(aot_v2_pe_fd, start, aot_v2_size,
+                                 aot_v2_offset);
+        close(aot_v2_pe_fd);
+    }
+#endif
     mmap_unlock();
 #if defined(CONFIG_LATX) && defined(TARGET_X86_64)
     if (aot_v2_fd >= 0) {
@@ -1280,6 +1295,9 @@ fail:
 #if defined(CONFIG_LATX) && defined(TARGET_X86_64)
     if (aot_v2_fd >= 0) {
         close(aot_v2_fd);
+    }
+    if (aot_v2_pe_fd >= 0) {
+        close(aot_v2_pe_fd);
     }
 #endif
     mmap_unlock();

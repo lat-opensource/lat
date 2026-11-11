@@ -18,6 +18,7 @@
 #include "lat-translation-config.h"
 #include "latx-config.h"
 #include "guest-elf-map.h"
+#include "guest-pe-map.h"
 #include "module-loader.h"
 #include "qemu-def.h"
 #include "translate.h"
@@ -26,6 +27,7 @@
 #include <glib.h>
 #include <math.h>
 #include <sched.h>
+#include <sys/uio.h>
 
 /* Loongnix 20 predates the public LoongArch HWCAP names. */
 #ifndef HWCAP_LOONGARCH_LSX
@@ -130,6 +132,7 @@ static const char tracked_nonfile_miss;
 static bool registry_initialized;
 static bool runtime_bound;
 static LatGuestElfTrackerV2 *elf_tracker;
+static _Atomic(LatGuestPeTrackerV2 *) pe_tracker;
 static pthread_mutex_t elf_tracker_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t tbset_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t submission_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -173,6 +176,7 @@ static void trace_lookup_reject(const char *stage, target_ulong guest_pc,
                                 const LatAotTargetV2 *target);
 static _Atomic uint64_t file_dispatch_misses;
 static _Atomic uint64_t nonfile_dispatch_misses;
+static _Atomic uint64_t pe_dispatch_misses;
 static _Atomic uint64_t traced_dispatch_misses;
 static _Atomic int dispatch_miss_tracking = -1;
 static _Atomic uint64_t compiler_submissions;
@@ -812,7 +816,8 @@ void latc_aot_v2_report_stats(void)
             "signal_invalidation_overlaps=%llu "
             "instance_live=%zu instance_retired=%zu instance_free=%zu "
             "instance_allocated=%zu registry_retired=%zu "
-            "host_index_retired=%zu module_stats=%zu host_features=0x%llx\n",
+            "host_index_retired=%zu module_stats=%zu host_features=0x%llx "
+            "pe_dispatch_misses=%llu\n",
             (unsigned long long)atomic_load(&direct_targets),
             (unsigned long long)atomic_load(&file_dispatch_misses),
             (unsigned long long)atomic_load(&nonfile_dispatch_misses),
@@ -852,7 +857,8 @@ void latc_aot_v2_report_stats(void)
                                  memory_order_acquire),
             atomic_load_explicit(&module_stats_count,
                                  memory_order_acquire),
-            (unsigned long long)available_aot_features());
+            (unsigned long long)available_aot_features(),
+            (unsigned long long)atomic_load(&pe_dispatch_misses));
     if (atomic_load_explicit(&signal_last_generation,
                              memory_order_acquire)) {
         char source[65];
@@ -1134,9 +1140,29 @@ static bool dispatch_miss_tracking_enabled(void)
     return enabled;
 }
 
+static bool pe_source_for_pc(target_ulong pc, LatGuestPeSourceV2 *source)
+{
+    LatGuestPeTrackerV2 *tracker = atomic_load_explicit(&pe_tracker,
+                                                       memory_order_acquire);
+    if (!tracker) {
+        return false;
+    }
+
+    /* page_get_flags() may take mmap_lock, so do not call it under the
+     * tracker lock. PAGE_WRITE_ORG also covers temporarily write-trapped TBs.
+     */
+    if ((page_get_flags(pc) & (PAGE_EXEC | PAGE_WRITE_ORG)) != PAGE_EXEC) {
+        return false;
+    }
+    pthread_mutex_lock(&elf_tracker_lock);
+    bool found = lat_guest_pe_tracker_lookup_v2(tracker, pc, source);
+    pthread_mutex_unlock(&elf_tracker_lock);
+    return found;
+}
+
 bool latc_aot_v2_is_file_pc(target_ulong guest_pc)
 {
-    return module_stats_for_pc(guest_pc) != NULL;
+    return module_stats_for_pc(guest_pc) || pe_source_for_pc(guest_pc, NULL);
 }
 
 void latc_aot_v2_key_scope_enter(CPUState *cpu, uint32_t cflags, bool atomic_step)
@@ -1237,6 +1263,8 @@ static void note_dispatch_miss(LatAotV2ModuleStats *stats,
                     semantic_flags,
                     (unsigned long long)guest_pc);
         }
+    } else if (pe_source_for_pc(guest_pc, NULL)) {
+        atomic_fetch_add(&pe_dispatch_misses, 1);
     } else {
         atomic_fetch_add(&nonfile_dispatch_misses, 1);
     }
@@ -1775,6 +1803,56 @@ void latc_aot_v2_drain_mmaps(void)
     drain_mappings();
 }
 
+static bool read_mapped_pe_header(uint64_t addr, void *buffer, size_t len)
+{
+    if (!guest_range_valid_untagged(addr, len) ||
+        !page_check_range(addr, len, PAGE_READ)) {
+        return false;
+    }
+    struct iovec local = { buffer, len };
+    struct iovec remote = { g2h_untagged(addr), len };
+
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == len;
+}
+
+void latc_aot_v2_note_pe_mmap(int fd, uint64_t guest_start,
+                              uint64_t mapping_size, uint64_t file_offset)
+{
+    LatGuestPeInfoV2 info;
+    uint8_t dos[64], nt[84];
+
+    assert(have_mmap_lock());
+    if (lat_guest_pe_inspect_mapping_v2(fd, guest_start, mapping_size,
+                                        file_offset, &info, NULL, 0)) {
+        return;
+    }
+
+    /* The section-to-file mapping gives a candidate base. Confirm a live
+     * image at that base, not a raw section mapped at an unrelated address.
+     * Do not compare ImageBase: Wine can rewrite it during relocation.
+     */
+    if (!read_mapped_pe_header(info.guest_base, dos, sizeof(dos)) ||
+        memcmp(dos, "MZ", 2) || ldl_le_p(dos + 0x3c) != info.nt_offset ||
+        !read_mapped_pe_header(info.guest_base + info.nt_offset, nt,
+                               sizeof(nt)) ||
+        memcmp(nt, "PE\0\0", 4) || lduw_le_p(nt + 4) != 0x8664 ||
+        lduw_le_p(nt + 24) != 0x20b ||
+        ldl_le_p(nt + 40) != info.entry_rva ||
+        ldl_le_p(nt + 80) != info.image_size) {
+        return;
+    }
+
+    pthread_mutex_lock(&elf_tracker_lock);
+    LatGuestPeTrackerV2 *tracker = atomic_load_explicit(&pe_tracker,
+                                                       memory_order_relaxed);
+    if (!tracker) {
+        tracker = lat_guest_pe_tracker_new_v2();
+        atomic_store_explicit(&pe_tracker, tracker, memory_order_release);
+    }
+    lat_guest_pe_tracker_note_v2(tracker, &info);
+    pthread_mutex_unlock(&elf_tracker_lock);
+}
+
 void latc_aot_v2_note_mmap(int fd, uint64_t guest_start,
                            uint64_t mapping_size, uint64_t file_offset)
 {
@@ -1863,6 +1941,15 @@ bool latc_aot_v2_invalidate_range(CPUState *cpu, uint64_t guest_start,
     uint64_t guest_end = guest_start + mapping_size;
     bool current_invalidated = false;
     pthread_mutex_lock(&elf_tracker_lock);
+    LatGuestPeTrackerV2 *tracker = atomic_load_explicit(&pe_tracker,
+                                                       memory_order_relaxed);
+    /* PE tracks provenance only. Wine can change protection while applying
+     * relocations; the lookup checks current permissions before reporting it.
+     */
+    if (tracker && reason != LATC_AOT_V2_INVALIDATE_PROTECTION) {
+        lat_guest_pe_tracker_remove_range_v2(tracker, guest_start,
+                                             mapping_size);
+    }
     if (elf_tracker && reason != LATC_AOT_V2_INVALIDATE_CODE_WRITE &&
         reason != LATC_AOT_V2_INVALIDATE_PROTECTION) {
         lat_guest_elf_tracker_remove_range_v2(elf_tracker, guest_start,
@@ -3835,10 +3922,28 @@ static void trace_lookup_reject(const char *stage, target_ulong guest_pc,
             trace_limit = parsed;
         }
     }
-    if (!latc_aot_v2_is_file_pc(guest_pc) ||
-        !getenv("LATX_AOT_V2_TRACE_LOOKUP") ||
+    if (!getenv("LATX_AOT_V2_TRACE_LOOKUP")) {
+        return;
+    }
+    LatGuestPeSourceV2 pe;
+    bool is_elf = module_stats_for_pc(guest_pc) != NULL;
+    bool is_pe = !is_elf && pe_source_for_pc(guest_pc, &pe);
+    if ((!is_elf && !is_pe) ||
         (trace_limit &&
          atomic_fetch_add(&traced_lookup_rejects, 1) >= trace_limit)) {
+        return;
+    }
+    if (is_pe) {
+        char source[65];
+        digest_hex(pe.sha256, source);
+        fprintf(stderr,
+                "latx: AOT v2 PE lookup trace stage=%s pid=%d pc=0x%llx "
+                "base=0x%llx source=%s rva=0x%x cflags=0x%x "
+                "registry_state=%s\n",
+                stage, getpid(), (unsigned long long)guest_pc,
+                (unsigned long long)pe.guest_base, source, pe.rva, cflags,
+                registry_lookup_state_name(target ? target->lookup_state :
+                                           LAT_AOT_REGISTRY_NO_INSTANCE));
         return;
     }
     LatAotModuleInstanceV2 *target_instance = target ? target->instance : NULL;

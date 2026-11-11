@@ -48,6 +48,8 @@ def main() -> int:
         for relative in (
             "linux-user/main.c",
             "linux-user/latc-aot-v2-runner.c",
+            "linux-user/guest-pe-map.c",
+            "linux-user/guest-pe-map.h",
             "util/rcu.c",
             "include/qemu/rcu.h",
             "accel/tcg/cpu-exec.c",
@@ -69,10 +71,14 @@ def main() -> int:
         assert build_text.count("  'latx-translation-config.c',\n") == 1
         assert (staging / "linux-user/meson.build").read_text().count(
             "  'key-journal.c',\n") == 1
+        assert (staging / "linux-user/meson.build").read_text().count(
+            "  'guest-pe-map.c',\n") == 1
         assert prepare(script, staging).returncode == 0
         assert (staging / "target/i386/latx/meson.build").read_text() == build_text
         assert (staging / "linux-user/meson.build").read_text().count(
             "  'translation-config.c',\n") == 1
+        assert (staging / "linux-user/meson.build").read_text().count(
+            "  'guest-pe-map.c',\n") == 1
 
         without = create_staging(Path(temp) / "source-without-aot-v2")
         completed = prepare(script, without, "--without-aot-v2")
@@ -81,6 +87,8 @@ def main() -> int:
             repository /
             "tools/latc/lat/linux-user/latc-aot-v2-runner-stub.c"
         ).read_bytes()
+        assert (without / "linux-user/meson.build").read_text().count(
+            "  'guest-pe-map.c',\n") == 1
 
     print("test-prepare-runner-source: PASS")
     return 0
