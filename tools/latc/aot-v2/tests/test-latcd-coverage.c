@@ -305,6 +305,239 @@ static void cleanup_during_digest(int fd)
     pthread_mutex_unlock(&cache_lock);
 }
 
+static void test_compressed_native_storage(void)
+{
+    char *directory = g_dir_make_tmp("latcd-zstd-native-XXXXXX", NULL);
+    g_assert_nonnull(directory);
+    char *temporary = g_build_filename(directory, ".tmp", NULL);
+    g_assert_cmpint(g_mkdir(temporary, 0700), ==, 0);
+    char error[256] = {0};
+    uint8_t digest[32];
+    memset(digest, 0x11, sizeof(digest));
+    char hex[65];
+    digest_hex(digest, hex);
+    char *module_name = g_strdup_printf("%s-compressed.so", hex);
+    char *module_path = g_build_filename(directory, module_name, NULL);
+    LatAotTbV2 keys[] = {{.guest_rva = 0x100, .flags = 3},
+                         {.guest_rva = 0x200, .flags = 3}};
+    daemon_fixture(module_path, keys, G_N_ELEMENTS(keys));
+    LatAotModuleInfoV2 info;
+    g_assert_cmpint(lat_aot_v2_module_inspect_file(module_path, &info,
+        error, sizeof(error)), ==, 0);
+
+    size_t size = 256 * 1024 + 17;
+    uint8_t *bytes = g_malloc(size);
+    for (size_t i = 0; i < size; i++) bytes[i] = (uint8_t)(i * 13);
+    char *raw_name = g_strdup_printf("%s-compressed.native", hex);
+    char *raw_path = g_build_filename(directory, raw_name, NULL);
+    g_assert_true(g_file_set_contents(raw_path, (const char *)bytes, size, NULL));
+    g_assert_cmpint(g_chmod(raw_path, 0444), ==, 0);
+    int raw_fd = open(raw_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    g_assert_cmpint(raw_fd, >=, 0);
+    LatcdNativeIdentity identity;
+    char *compressed_temp = NULL;
+    g_assert_cmpint(compress_native_fd(raw_fd, UINT64_MAX, temporary,
+        &compressed_temp, &identity, error, sizeof(error)), ==, 0);
+    close(raw_fd);
+    g_assert_nonnull(compressed_temp);
+    g_assert_cmpuint(identity.raw_size, ==, size);
+    g_assert_cmpuint(identity.file_size, >, sizeof(LatcdNativeZstdHeader));
+    g_assert_cmpuint(identity.file_size, <, size);
+
+    char *compressed_name = g_strdup_printf("%s-compressed.native.zst", hex);
+    char *compressed_path = g_build_filename(directory, compressed_name, NULL);
+    g_assert_cmpint(link(compressed_temp, compressed_path), ==, 0);
+    g_assert_cmpint(g_unlink(compressed_temp), ==, 0);
+    g_free(compressed_temp);
+    LatcdConfig config = {.cache_dir = directory, .compress_native = true,
+        .file_size_limit = UINT64_MAX};
+    pthread_mutex_lock(&cache_lock);
+    g_assert_cmpint(publish_current_index(&config, hex, module_name,
+        compressed_name, "", &info, 1, true, error, sizeof(error)), ==, 0);
+    pthread_mutex_unlock(&cache_lock);
+    LatcdCurrentManifest manifest = {0};
+    g_assert_cmpint(current_manifest_read(&config, hex, &manifest), ==, 0);
+    g_assert_cmpuint(manifest.version, ==, 3);
+    g_assert_cmpint(manifest.native_storage, ==, LATCD_NATIVE_STORAGE_ZSTD);
+    g_assert_cmpstr(manifest.native, ==, compressed_name);
+    g_assert_cmpuint(manifest.native_size, ==, size);
+    g_assert_cmpuint(manifest.native_file_size, ==, identity.file_size);
+    g_assert_cmpstr(manifest.native_sha256, ==, identity.raw_sha256);
+    g_assert_cmpstr(manifest.native_file_sha256, ==, identity.file_sha256);
+    g_assert_cmpint(native_manifest_valid(&config, &manifest, error,
+        sizeof(error)), ==, 0);
+    char *snapshot_native = NULL, *snapshot_module = NULL;
+    pthread_mutex_lock(&cache_lock);
+    int snapshot_result = snapshot_current_pair(&config, &manifest, digest,
+        temporary, &snapshot_native, &snapshot_module, error,
+        sizeof(error));
+    pthread_mutex_unlock(&cache_lock);
+    if (snapshot_result)
+        g_printerr("compressed snapshot failed: %s\n", error);
+    g_assert_cmpint(snapshot_result, ==, 0);
+    g_assert_nonnull(snapshot_native);
+    g_assert_nonnull(snapshot_module);
+    gchar *roundtrip = NULL;
+    gsize roundtrip_size = 0;
+    g_assert_true(g_file_get_contents(snapshot_native, &roundtrip,
+                                     &roundtrip_size, NULL));
+    g_assert_cmpuint(roundtrip_size, ==, size);
+    g_assert_cmpmem(roundtrip, roundtrip_size, bytes, size);
+    g_free(roundtrip);
+    g_assert_cmpint(g_unlink(snapshot_native), ==, 0);
+    g_assert_cmpint(g_unlink(snapshot_module), ==, 0);
+    g_free(snapshot_native);
+    g_free(snapshot_module);
+
+    gchar *compressed_data = NULL;
+    gsize compressed_size = 0;
+    g_assert_true(g_file_get_contents(compressed_path, &compressed_data,
+                                     &compressed_size, NULL));
+    char *truncated_path = g_build_filename(directory, "truncated.native.zst",
+                                             NULL);
+    g_assert_true(g_file_set_contents(truncated_path, compressed_data,
+                                     compressed_size - 16, NULL));
+    g_assert_cmpint(g_chmod(truncated_path, 0444), ==, 0);
+    int truncated_fd = open(truncated_path,
+                            O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    g_assert_cmpint(truncated_fd, >=, 0);
+    char truncated_error[256] = {0};
+    snapshot_native = NULL;
+    g_assert_cmpint(snapshot_zstd_native_fd(truncated_fd, size,
+        manifest.native_sha256, UINT64_MAX, temporary, &snapshot_native,
+        truncated_error, sizeof(truncated_error)), ==, -1);
+    g_assert_null(snapshot_native);
+    close(truncated_fd);
+    g_assert_cmpint(g_unlink(truncated_path), ==, 0);
+    g_free(truncated_path);
+    g_free(compressed_data);
+    current_manifest_clear(&manifest);
+
+    g_assert_cmpint(g_chmod(compressed_path, 0600), ==, 0);
+    int corrupt_fd = open(compressed_path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+    g_assert_cmpint(corrupt_fd, >=, 0);
+    g_assert_cmpint(pwrite(corrupt_fd, "X", 1,
+        sizeof(LatcdNativeZstdHeader) + 8), ==, 1);
+    close(corrupt_fd);
+    g_assert_cmpint(g_chmod(compressed_path, 0444), ==, 0);
+    g_assert_cmpint(current_manifest_read(&config, hex, &manifest), ==, 0);
+    g_assert_cmpint(native_manifest_valid(&config, &manifest, error,
+        sizeof(error)), ==, -1);
+    current_manifest_clear(&manifest);
+
+    char *raw_current_name = g_strdup_printf("%s-raw-current.native", hex);
+    char *raw_current_path = g_build_filename(directory, raw_current_name, NULL);
+    g_assert_true(g_file_set_contents(raw_current_path, (const char *)bytes,
+                                     size, NULL));
+    g_assert_cmpint(g_chmod(raw_current_path, 0444), ==, 0);
+    pthread_mutex_lock(&cache_lock);
+    g_assert_cmpint(publish_current_index(&config, hex, module_name,
+        raw_current_name, "", &info, 2, true, error, sizeof(error)), ==, 0);
+    pthread_mutex_unlock(&cache_lock);
+    g_assert_cmpint(current_manifest_read(&config, hex, &manifest), ==, 0);
+    g_assert_cmpuint(manifest.version, ==, 2);
+    g_assert_cmpint(manifest.native_storage, ==, LATCD_NATIVE_STORAGE_RAW);
+    current_manifest_clear(&manifest);
+    pthread_mutex_lock(&cache_lock);
+    int migration = migrate_current_native(&config, hex, digest,
+                                           temporary, error, sizeof(error));
+    pthread_mutex_unlock(&cache_lock);
+    g_assert_cmpint(migration, ==, 1);
+    g_assert_cmpint(current_manifest_read(&config, hex, &manifest), ==, 0);
+    g_assert_cmpstr(manifest.module, ==, module_name);
+    g_assert_cmpuint(manifest.version, ==, 3);
+    g_assert_cmpint(manifest.native_storage, ==, LATCD_NATIVE_STORAGE_ZSTD);
+    g_assert_true(g_str_has_suffix(manifest.native,
+                                  LATCD_NATIVE_ZSTD_SUFFIX));
+    g_assert_cmpint(native_manifest_valid(&config, &manifest, error,
+        sizeof(error)), ==, 0);
+    current_manifest_clear(&manifest);
+
+    g_free(raw_current_path);
+    g_free(raw_current_name);
+    g_free(compressed_path);
+    g_free(compressed_name);
+    g_free(raw_path);
+    g_free(raw_name);
+    g_free(module_path);
+    g_free(module_name);
+    g_free(bytes);
+    remove_fixture_tree(directory);
+    g_free(temporary);
+    g_free(directory);
+}
+
+static void test_publish_snapshot_compression(const char *compiler)
+{
+    char *directory = g_dir_make_tmp("latcd-zstd-publish-XXXXXX", NULL);
+    g_assert_nonnull(directory);
+    char *temporary = g_build_filename(directory, ".tmp", NULL);
+    g_assert_cmpint(g_mkdir(temporary, 0700), ==, 0);
+    uint8_t digest[32];
+    memset(digest, 0x11, sizeof(digest));
+    char hex[65];
+    digest_hex(digest, hex);
+    char *module_name = g_strdup_printf("%s-publish.so", hex);
+    char *module = g_build_filename(directory, module_name, NULL);
+    LatAotTbV2 keys[] = {{.guest_rva = 0x100, .flags = 3},
+                         {.guest_rva = 0x200, .flags = 3}};
+    daemon_fixture(module, keys, G_N_ELEMENTS(keys));
+    LatcdConfig config = {
+        .cache_dir = directory,
+        .compiler = compiler,
+        .runner = compiler,
+        .runtime_dir = directory,
+        .max_input = UINT64_C(1 << 20),
+        .address_space_limit = RLIM_INFINITY,
+        .file_size_limit = UINT64_MAX,
+        .max_queue_bytes = UINT64_C(1 << 20),
+        .max_cache_bytes = UINT64_C(1 << 28),
+        .max_jobs = 1,
+        .workers = 1,
+        .max_negative = 8,
+        .negative_ms = 1,
+        .cpu_seconds = 20,
+        .open_files = 128,
+        .compress_native = true,
+    };
+    setenv("LATCD_COMPILE_TMPDIR", temporary, 1);
+    LatcdResponseV2 response = {0};
+    g_assert_cmpint(publish_snapshot(&config, 0, module, NULL, NULL,
+        false, digest, 1, &response), ==, 0);
+    LatcdCurrentManifest manifest = {0};
+    g_assert_cmpint(current_manifest_read(&config, hex, &manifest), ==, 0);
+    g_assert_cmpuint(manifest.version, ==, 3);
+    g_assert_cmpint(manifest.native_storage, ==, LATCD_NATIVE_STORAGE_ZSTD);
+    g_assert_true(g_str_has_suffix(manifest.native, LATCD_NATIVE_ZSTD_SUFFIX));
+    char *compressed = g_build_filename(directory, manifest.native, NULL);
+    g_assert_true(g_file_test(compressed, G_FILE_TEST_IS_REGULAR));
+    char *snapshot_native = NULL, *snapshot_module = NULL;
+    char error[256] = {0};
+    pthread_mutex_lock(&cache_lock);
+    g_assert_cmpint(snapshot_current_pair(&config, &manifest, digest,
+        temporary, &snapshot_native, &snapshot_module, error,
+        sizeof(error)), ==, 0);
+    pthread_mutex_unlock(&cache_lock);
+    gchar *native_data = NULL;
+    gsize native_size = 0;
+    g_assert_true(g_file_get_contents(snapshot_native, &native_data,
+                                     &native_size, NULL));
+    g_assert_cmpmem(native_data, native_size, "native", 6);
+    g_free(native_data);
+    g_assert_cmpint(g_unlink(snapshot_native), ==, 0);
+    g_assert_cmpint(g_unlink(snapshot_module), ==, 0);
+    g_free(snapshot_native);
+    g_free(snapshot_module);
+    current_manifest_clear(&manifest);
+    g_free(compressed);
+    g_free(module);
+    g_free(module_name);
+    remove_fixture_tree(directory);
+    g_free(temporary);
+    g_free(directory);
+    unsetenv("LATCD_COMPILE_TMPDIR");
+}
+
 static void test_publication_cleanup(void)
 {
     char *directory = g_dir_make_tmp("latcd-publish-pins-XXXXXX", NULL);
@@ -535,6 +768,40 @@ int main(int argc, char **argv)
         puts(LATC_BUILD_ID);
         return 0;
     }
+    if (argc == 5 && !strcmp(argv[1], "compress-native")) {
+        char error[256] = {0};
+        int input = open(argv[2], O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        g_assert_cmpint(input, >=, 0);
+        char *staged = NULL;
+        LatcdNativeIdentity identity;
+        g_assert_cmpint(compress_native_fd(input, UINT64_MAX, argv[3],
+            &staged, &identity, error, sizeof(error)), ==, 0);
+        close(input);
+        g_assert_cmpint(rename(staged, argv[4]), ==, 0);
+        printf("raw=%" PRIu64 " file=%" PRIu64 " raw_sha=%s file_sha=%s\n",
+               identity.raw_size, identity.file_size, identity.raw_sha256,
+               identity.file_sha256);
+        g_free(staged);
+        return 0;
+    }
+    if (argc == 5 && !strcmp(argv[1], "decompress-native")) {
+        char error[256] = {0};
+        int input = open(argv[2], O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        g_assert_cmpint(input, >=, 0);
+        LatcdNativeZstdHeader header;
+        g_assert_cmpint(native_zstd_header_read(input, &header, error,
+            sizeof(error)), ==, 0);
+        char digest[65];
+        digest_hex(header.raw_sha256, digest);
+        char *snapshot = NULL;
+        g_assert_cmpint(snapshot_zstd_native_fd(input, header.raw_size, digest,
+            UINT64_MAX, argv[3], &snapshot, error, sizeof(error)), ==, 0);
+        close(input);
+        g_assert_cmpint(rename(snapshot, argv[4]), ==, 0);
+        printf("raw=%" PRIu64 " raw_sha=%s\n", header.raw_size, digest);
+        g_free(snapshot);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "compile-module")) {
         char *marker = g_strconcat(argv[2], ".mode", NULL);
         char *partial = NULL;
@@ -584,6 +851,8 @@ int main(int argc, char **argv)
         return 0;
     }
     test_pe_snapshots();
+    test_compressed_native_storage();
+    test_publish_snapshot_compression(argv[0]);
     test_publication_cleanup();
     char error[256] = {0}, hex[65];
     uint8_t digest[32];
@@ -780,6 +1049,8 @@ int main(int argc, char **argv)
     memset(&response, 0, sizeof(response));
     g_assert_cmpint(publish_snapshot(&config, 0, new_path, NULL, NULL,
         false, digest, 3, &response), ==, -1);
+    if (!strstr(response.message, "injected failure"))
+        g_printerr("unexpected publish failure: %s\n", response.message);
     g_assert_nonnull(strstr(response.message, "injected failure"));
     g_assert_true(g_file_get_contents(manifest, &after, NULL, NULL));
     g_assert_cmpstr(before, ==, after);

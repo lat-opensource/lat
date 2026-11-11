@@ -123,15 +123,14 @@ test "$(find "$cache" -maxdepth 1 -name '*.current' | wc -l)" -eq 1
 stop_daemon
 
 static_source_sha=$(sha256sum "$static_guest" | cut -d ' ' -f 1)
-static_tbset="$cache/.tbsets/$static_source_sha.tbset"
-static_tbset_sha=$(sha256sum "$static_tbset" | cut -d ' ' -f 1)
-python3 - "$cache/$static_source_sha.current" \
-  "$static_source_sha-$static_tbset_sha.so" <<'PY'
+python3 - "$cache/$static_source_sha.current" "$static_source_sha" <<'PY'
 import json
 import sys
 current = json.load(open(sys.argv[1]))
-assert current["version"] == 2, current
-assert current["module"] == sys.argv[2], current
+source_sha = sys.argv[2]
+assert current["version"] == 3, current
+assert current["module"].startswith(source_sha + "-"), current
+assert current["module"].endswith(".so"), current
 PY
 chmod 0644 "$cache/$static_source_sha.current"
 printf '{broken current index\n' >"$cache/$static_source_sha.current"

@@ -32,6 +32,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <zstd.h>
 
 static long superseded_grace_seconds(void);
 #include <sys/types.h>
@@ -60,6 +61,11 @@ static long superseded_grace_seconds(void);
 #define LATCD_BATCH_QUIET_US (INT64_C(100) * 1000)
 #define LATCD_BATCH_MAX_US (INT64_C(500) * 1000)
 #define LATCD_SUPERSEDED_DIRNAME ".superseded"
+#define LATCD_NATIVE_ZSTD_SUFFIX ".native.zst"
+#define LATCD_NATIVE_ZSTD_VERSION 1u
+#define LATCD_NATIVE_ZSTD_LEVEL 3
+#define LATCD_NATIVE_ZSTD_THREADS 4
+#define LATCD_NATIVE_ZSTD_MAGIC "LATNZ01"
 #define LATCD_MAX_CHANNELS 128u
 #define LATCD_MAX_FLUSHES 128u
 
@@ -83,17 +89,48 @@ typedef struct LatcdConfig {
     uint32_t cpu_seconds;
     uint32_t open_files;
     bool flush_only;
+    bool compress_native;
     uint32_t idle_seconds;
 } LatcdConfig;
 
+typedef enum LatcdNativeStorage {
+    LATCD_NATIVE_STORAGE_RAW,
+    LATCD_NATIVE_STORAGE_ZSTD,
+} LatcdNativeStorage;
+
 typedef struct LatcdCurrentManifest {
+    unsigned version;
     char *module;
     char *native;
     char *tbset;
     char *module_sha256;
     char *native_sha256;
+    char *native_file_sha256;
+    LatcdNativeStorage native_storage;
+    uint64_t native_size;
+    uint64_t native_file_size;
     uint64_t published_sequence;
 } LatcdCurrentManifest;
+
+typedef struct LatcdNativeIdentity {
+    LatcdNativeStorage storage;
+    char raw_sha256[65];
+    char file_sha256[65];
+    uint64_t raw_size;
+    uint64_t file_size;
+} LatcdNativeIdentity;
+
+typedef struct LatcdNativeZstdHeader {
+    uint8_t magic[8];
+    uint32_t version;
+    uint32_t header_size;
+    uint64_t raw_size;
+    uint8_t raw_sha256[32];
+    uint8_t reserved[8];
+} LatcdNativeZstdHeader;
+
+_Static_assert(sizeof(LatcdNativeZstdHeader) == 64,
+               "compressed native header size changed");
 
 static void current_manifest_clear(LatcdCurrentManifest *manifest);
 static int current_manifest_read(const LatcdConfig *config, const char *hex,
@@ -103,6 +140,11 @@ static int persisted_manifest_valid(const LatcdConfig *config,
                                     const uint8_t digest[32]);
 static int cached_module_inspect(const char *path, const uint8_t digest[32],
                                  LatAotModuleInfoV2 *info);
+static void remove_superseded_generation(const LatcdConfig *config,
+                                         const char *source_hex,
+                                         const char *module_name,
+                                         const char *native_name,
+                                         const char *tbset_name);
 static _Atomic unsigned int active_precompiles;
 
 static uint32_t default_worker_count(void)
@@ -1437,6 +1479,417 @@ static char *cached_file_digest(const char *path)
     return digest;
 }
 
+static int write_fd_all(int fd, const void *data, size_t size,
+                        char *error, size_t error_size)
+{
+    const uint8_t *bytes = data;
+    size_t position = 0;
+    while (position < size) {
+        ssize_t written = write(fd, bytes + position, size - position);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) {
+            return fail(error, error_size, "cannot write file: %s",
+                        strerror(written < 0 ? errno : EIO));
+        }
+        position += written;
+    }
+    return 0;
+}
+
+static const char *native_storage_name(LatcdNativeStorage storage)
+{
+    return storage == LATCD_NATIVE_STORAGE_ZSTD ? "zstd" : "raw";
+}
+
+static LatcdNativeStorage native_storage_from_name(const char *name)
+{
+    return name && g_str_has_suffix(name, LATCD_NATIVE_ZSTD_SUFFIX) ?
+        LATCD_NATIVE_STORAGE_ZSTD : LATCD_NATIVE_STORAGE_RAW;
+}
+
+static int native_zstd_header_read(int fd, LatcdNativeZstdHeader *header,
+                                   char *error, size_t error_size)
+{
+    static const uint8_t zeroes[sizeof(header->reserved)] = {0};
+    if (pread(fd, header, sizeof(*header), 0) != sizeof(*header) ||
+        memcmp(header->magic, LATCD_NATIVE_ZSTD_MAGIC,
+               sizeof(header->magic)) ||
+        header->version != LATCD_NATIVE_ZSTD_VERSION ||
+        header->header_size != sizeof(*header) || !header->raw_size ||
+        memcmp(header->reserved, zeroes, sizeof(zeroes))) {
+        return fail(error, error_size, "invalid compressed native header");
+    }
+    return 0;
+}
+
+static int native_identity_from_fd(int fd, const char *name,
+                                   LatcdNativeIdentity *identity,
+                                   char *error, size_t error_size)
+{
+    struct stat status;
+    memset(identity, 0, sizeof(*identity));
+    if (fstat(fd, &status) || !S_ISREG(status.st_mode) ||
+        status.st_uid != geteuid() || status.st_nlink != 1 ||
+        (status.st_mode & 0222) || status.st_size <= 0) {
+        return fail(error, error_size,
+                    "cannot inspect canonical native image: %s",
+                    strerror(errno ? errno : ENOEXEC));
+    }
+    char *file_sha256 = cached_fd_digest(fd);
+    if (!file_sha256) {
+        return fail(error, error_size, "cannot hash canonical native image");
+    }
+    g_strlcpy(identity->file_sha256, file_sha256,
+              sizeof(identity->file_sha256));
+    g_free(file_sha256);
+    identity->file_size = status.st_size;
+    identity->storage = native_storage_from_name(name);
+    if (identity->storage == LATCD_NATIVE_STORAGE_ZSTD) {
+        LatcdNativeZstdHeader header;
+        if (native_zstd_header_read(fd, &header, error, error_size)) return -1;
+        digest_hex(header.raw_sha256, identity->raw_sha256);
+        identity->raw_size = header.raw_size;
+    } else {
+        g_strlcpy(identity->raw_sha256, identity->file_sha256,
+                  sizeof(identity->raw_sha256));
+        identity->raw_size = status.st_size;
+    }
+    return 0;
+}
+
+static int native_manifest_valid(const LatcdConfig *config,
+                                 const LatcdCurrentManifest *manifest,
+                                 char *error, size_t error_size)
+{
+    char *path = g_build_filename(config->cache_dir, manifest->native, NULL);
+    int fd = open_cached_file(path, UINT64_MAX, error, error_size);
+    g_free(path);
+    if (fd < 0) return -1;
+    LatcdNativeIdentity identity;
+    int result = native_identity_from_fd(fd, manifest->native, &identity,
+                                         error, error_size);
+    close(fd);
+    if (result) return -1;
+    if (identity.storage != manifest->native_storage ||
+        !manifest->native_sha256 ||
+        strcmp(identity.raw_sha256, manifest->native_sha256) ||
+        (manifest->native_size &&
+         identity.raw_size != manifest->native_size) ||
+        (manifest->native_file_sha256 &&
+         strcmp(identity.file_sha256, manifest->native_file_sha256)) ||
+        (manifest->native_file_size &&
+         identity.file_size != manifest->native_file_size)) {
+        return fail(error, error_size, "current native identity mismatch");
+    }
+    return 0;
+}
+
+static int compress_native_fd(int input, uint64_t max_raw_size,
+                              const char *temporary_dir, char **compressed,
+                              LatcdNativeIdentity *identity,
+                              char *error, size_t error_size)
+{
+    struct stat before, after;
+    *compressed = NULL;
+    memset(identity, 0, sizeof(*identity));
+    if (fstat(input, &before) || !S_ISREG(before.st_mode) ||
+        before.st_uid != geteuid() || before.st_nlink != 1 ||
+        (before.st_mode & 0222) || before.st_size <= 0 ||
+        (uint64_t)before.st_size > max_raw_size) {
+        return fail(error, error_size, "invalid raw native input: %s",
+                    strerror(errno ? errno : ENOEXEC));
+    }
+    char *path = g_build_filename(temporary_dir, "native-zstd-XXXXXX", NULL);
+    int output = g_mkstemp_full(path, O_RDWR | O_CLOEXEC, 0600);
+    if (output < 0) {
+        g_free(path);
+        return fail(error, error_size, "cannot create compressed native: %s",
+                    strerror(errno));
+    }
+    LatcdNativeZstdHeader placeholder = {0};
+    int result = write_fd_all(output, &placeholder, sizeof(placeholder),
+                              error, error_size);
+    ZSTD_CCtx *zstd = ZSTD_createCCtx();
+    GChecksum *raw_checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    if (result || !zstd || !raw_checksum) {
+        if (!result) result = fail(error, error_size,
+                                   "cannot initialize zstd compression");
+        goto out;
+    }
+    size_t parameter = ZSTD_CCtx_setParameter(zstd, ZSTD_c_compressionLevel,
+                                               LATCD_NATIVE_ZSTD_LEVEL);
+    if (ZSTD_isError(parameter)) {
+        result = fail(error, error_size, "cannot set zstd compression level: %s",
+                      ZSTD_getErrorName(parameter));
+        goto out;
+    }
+    parameter = ZSTD_CCtx_setParameter(zstd, ZSTD_c_checksumFlag, 1);
+    if (ZSTD_isError(parameter)) {
+        result = fail(error, error_size, "cannot enable zstd checksum: %s",
+                      ZSTD_getErrorName(parameter));
+        goto out;
+    }
+    parameter = ZSTD_CCtx_setParameter(zstd, ZSTD_c_nbWorkers,
+                                        LATCD_NATIVE_ZSTD_THREADS);
+    if (ZSTD_isError(parameter)) {
+        parameter = ZSTD_CCtx_setParameter(zstd, ZSTD_c_nbWorkers, 0);
+        if (ZSTD_isError(parameter)) {
+            result = fail(error, error_size,
+                          "cannot configure zstd compression workers: %s",
+                          ZSTD_getErrorName(parameter));
+            goto out;
+        }
+    }
+    size_t input_capacity = 128 * 1024;
+    size_t output_capacity = ZSTD_CStreamOutSize();
+    uint8_t *input_buffer = g_malloc(input_capacity);
+    uint8_t *output_buffer = g_malloc(output_capacity);
+    off_t position = 0;
+    while (position < before.st_size) {
+        size_t wanted = MIN(input_capacity, (uint64_t)(before.st_size - position));
+        ssize_t count = pread(input, input_buffer, wanted, position);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            result = fail(error, error_size, "cannot read raw native input: %s",
+                          strerror(count < 0 ? errno : EIO));
+            break;
+        }
+        position += count;
+        g_checksum_update(raw_checksum, input_buffer, count);
+        ZSTD_inBuffer source = {.src = input_buffer, .size = count};
+        while (source.pos < source.size) {
+            ZSTD_outBuffer target = {.dst = output_buffer,
+                                     .size = output_capacity};
+            size_t zresult = ZSTD_compressStream2(zstd, &target, &source,
+                                                  ZSTD_e_continue);
+            if (ZSTD_isError(zresult)) {
+                result = fail(error, error_size, "zstd compression failed: %s",
+                              ZSTD_getErrorName(zresult));
+                break;
+            }
+            if (target.pos && (result = write_fd_all(output, output_buffer,
+                    target.pos, error, error_size))) {
+                break;
+            }
+        }
+        if (result) break;
+    }
+    size_t remaining = 1;
+    ZSTD_inBuffer finish = {0};
+    while (!result && remaining) {
+        ZSTD_outBuffer target = {.dst = output_buffer, .size = output_capacity};
+        remaining = ZSTD_compressStream2(zstd, &target, &finish, ZSTD_e_end);
+        if (ZSTD_isError(remaining)) {
+            result = fail(error, error_size,
+                          "zstd compression finalization failed: %s",
+                          ZSTD_getErrorName(remaining));
+            break;
+        }
+        if (target.pos && (result = write_fd_all(output, output_buffer,
+                target.pos, error, error_size))) {
+            break;
+        }
+    }
+    g_free(output_buffer);
+    g_free(input_buffer);
+    if (result) goto out;
+    if (position != before.st_size) {
+        result = fail(error, error_size, "raw native input was truncated");
+        goto out;
+    }
+    LatcdNativeZstdHeader header = {0};
+    memcpy(header.magic, LATCD_NATIVE_ZSTD_MAGIC, sizeof(header.magic));
+    header.version = LATCD_NATIVE_ZSTD_VERSION;
+    header.header_size = sizeof(header);
+    header.raw_size = before.st_size;
+    const char *raw_hex = g_checksum_get_string(raw_checksum);
+    for (size_t i = 0; i < 32; i++) {
+        int high = g_ascii_xdigit_value(raw_hex[i * 2]);
+        int low = g_ascii_xdigit_value(raw_hex[i * 2 + 1]);
+        header.raw_sha256[i] = (high << 4) | low;
+    }
+    if (pwrite(output, &header, sizeof(header), 0) != sizeof(header)) {
+        result = fail(error, error_size, "cannot finalize compressed native: %s",
+                      strerror(errno));
+        goto out;
+    }
+    if (fchmod(output, 0444) || fsync(output)) {
+        result = fail(error, error_size, "cannot protect compressed native: %s",
+                      strerror(errno));
+        goto out;
+    }
+    if (fstat(input, &after) ||
+        before.st_dev != after.st_dev || before.st_ino != after.st_ino ||
+        before.st_size != after.st_size || before.st_mode != after.st_mode ||
+        before.st_mtim.tv_sec != after.st_mtim.tv_sec ||
+        before.st_mtim.tv_nsec != after.st_mtim.tv_nsec) {
+        result = fail(error, error_size, "raw native input changed while compressing");
+        goto out;
+    }
+    if (close(output)) {
+        output = -1;
+        result = fail(error, error_size, "cannot close compressed native: %s",
+                      strerror(errno));
+        goto out;
+    }
+    output = -1;
+    char *file_sha256 = cached_file_digest(path);
+    struct stat status;
+    if (!file_sha256 || lstat(path, &status) || !S_ISREG(status.st_mode)) {
+        g_free(file_sha256);
+        result = fail(error, error_size, "cannot inspect compressed native");
+        goto out;
+    }
+    identity->storage = LATCD_NATIVE_STORAGE_ZSTD;
+    g_strlcpy(identity->raw_sha256, raw_hex,
+              sizeof(identity->raw_sha256));
+    g_strlcpy(identity->file_sha256, file_sha256,
+              sizeof(identity->file_sha256));
+    identity->raw_size = before.st_size;
+    identity->file_size = status.st_size;
+    g_free(file_sha256);
+    *compressed = path;
+    path = NULL;
+out:
+    if (raw_checksum) g_checksum_free(raw_checksum);
+    if (zstd) ZSTD_freeCCtx(zstd);
+    if (output >= 0) close(output);
+    if (path) {
+        unlink(path);
+        g_free(path);
+    }
+    return result;
+}
+
+static int snapshot_zstd_native_fd(int input, uint64_t expected_size,
+                                   const char *expected_sha256,
+                                   uint64_t max_size, const char *temporary_dir,
+                                   char **snapshot, char *error, size_t error_size)
+{
+    struct stat before, after;
+    *snapshot = NULL;
+    LatcdNativeZstdHeader header;
+    if (!expected_size || expected_size > max_size) {
+        return fail(error, error_size, "invalid expected native size");
+    }
+    if (native_zstd_header_read(input, &header, error, error_size) ||
+        header.raw_size != expected_size || fstat(input, &before)) {
+        return -1;
+    }
+    char *path = g_build_filename(temporary_dir, "base-native-XXXXXX", NULL);
+    int output = g_mkstemp_full(path, O_RDWR | O_CLOEXEC, 0600);
+    ZSTD_DCtx *zstd = ZSTD_createDCtx();
+    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    int result = output < 0 || !zstd || !checksum;
+    if (result) fail(error, error_size, "cannot initialize zstd decompression");
+    size_t input_capacity = ZSTD_DStreamInSize();
+    size_t output_capacity = ZSTD_DStreamOutSize();
+    uint8_t *input_buffer = result ? NULL : g_malloc(input_capacity);
+    uint8_t *output_buffer = result ? NULL : g_malloc(output_capacity);
+    if (!result && (!input_buffer || !output_buffer)) {
+        result = fail(error, error_size,
+                      "cannot allocate zstd decompression buffers");
+    }
+    off_t position = sizeof(header);
+    uint64_t raw_size = 0;
+    bool frame_done = false;
+    while (!result && position < before.st_size) {
+        size_t wanted = MIN(input_capacity,
+                            (uint64_t)(before.st_size - position));
+        ssize_t count = pread(input, input_buffer, wanted, position);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            result = fail(error, error_size,
+                          "cannot read compressed native: %s",
+                          strerror(count < 0 ? errno : EIO));
+            break;
+        }
+        position += count;
+        if (frame_done) {
+            result = fail(error, error_size,
+                          "compressed native has trailing data");
+            break;
+        }
+        ZSTD_inBuffer source = {.src = input_buffer, .size = count};
+        while (source.pos < source.size) {
+            ZSTD_outBuffer target = {.dst = output_buffer,
+                                     .size = output_capacity};
+            size_t zresult = ZSTD_decompressStream(zstd, &target, &source);
+            if (ZSTD_isError(zresult)) {
+                result = fail(error, error_size,
+                              "zstd decompression failed: %s",
+                              ZSTD_getErrorName(zresult));
+                break;
+            }
+            if (zresult == 0) frame_done = true;
+            if (target.pos) {
+                if (target.pos > expected_size ||
+                    raw_size > expected_size - target.pos) {
+                    result = fail(error, error_size,
+                                  "compressed native exceeds expected size");
+                    break;
+                }
+                g_checksum_update(checksum, output_buffer, target.pos);
+                raw_size += target.pos;
+                if ((result = write_fd_all(output, output_buffer,
+                        target.pos, error, error_size))) {
+                    break;
+                }
+            }
+            if (frame_done && source.pos != source.size) {
+                result = fail(error, error_size,
+                              "compressed native has trailing data");
+                break;
+            }
+        }
+    }
+    if (!result && !frame_done) {
+        result = fail(error, error_size, "compressed native is truncated");
+    }
+    if (!result && raw_size != expected_size) {
+        result = fail(error, error_size,
+                      "compressed native size does not match manifest");
+    }
+    char raw_hex[65] = {0}, header_hex[65] = {0};
+    if (!result) {
+        g_strlcpy(raw_hex, g_checksum_get_string(checksum), sizeof(raw_hex));
+        digest_hex(header.raw_sha256, header_hex);
+        if (strcmp(raw_hex, header_hex)) {
+            result = fail(error, error_size,
+                          "compressed native digest does not match header");
+        } else if (!expected_sha256 || strlen(expected_sha256) != 64 ||
+                   strcmp(raw_hex, expected_sha256)) {
+            result = fail(error, error_size,
+                          "compressed native digest does not match manifest");
+        }
+    }
+    if (!result && (fchmod(output, 0400) ||
+        fstat(input, &after) ||
+        before.st_dev != after.st_dev || before.st_ino != after.st_ino ||
+        before.st_size != after.st_size || before.st_mode != after.st_mode ||
+        before.st_mtim.tv_sec != after.st_mtim.tv_sec ||
+        before.st_mtim.tv_nsec != after.st_mtim.tv_nsec)) {
+        result = fail(error, error_size,
+                      "compressed native changed while decompressing");
+    }
+    if (output >= 0 && close(output) && !result) {
+        result = fail(error, error_size,
+                      "cannot close canonical native snapshot: %s",
+                      strerror(errno));
+    }
+    g_free(output_buffer);
+    g_free(input_buffer);
+    if (checksum) g_checksum_free(checksum);
+    if (zstd) ZSTD_freeDCtx(zstd);
+    if (result) {
+        unlink(path);
+        g_free(path);
+    } else {
+        *snapshot = path;
+    }
+    return result;
+}
+
 static int snapshot_current_pair(const LatcdConfig *config,
                                  const LatcdCurrentManifest *manifest,
                                  const uint8_t digest[32], const char *temporary,
@@ -1466,8 +1919,24 @@ static int snapshot_current_pair(const LatcdConfig *config,
     }
     /* Pin both members of one selected generation before releasing the lock. */
     pthread_mutex_unlock(&cache_lock);
-    int result = snapshot_cached_fd(native_fd, temporary, native,
+    int result = 0;
+    if (manifest->native_storage == LATCD_NATIVE_STORAGE_ZSTD) {
+        char *file_sha = cached_fd_digest(native_fd);
+        if (!file_sha || !manifest->native_file_sha256 ||
+            strlen(manifest->native_file_sha256) != 64 ||
+            strcmp(file_sha, manifest->native_file_sha256)) {
+            result = fail(error, error_size,
+                          "compressed native file digest mismatch");
+        } else {
+            result = snapshot_zstd_native_fd(native_fd, manifest->native_size,
+                manifest->native_sha256, config->file_size_limit, temporary,
+                native, error, error_size);
+        }
+        g_free(file_sha);
+    } else {
+        result = snapshot_cached_fd(native_fd, temporary, native,
                                     error, error_size);
+    }
     if (!result) result = snapshot_cached_fd(module_fd, temporary, module,
                                              error, error_size);
     close(native_fd);
@@ -1476,13 +1945,19 @@ static int snapshot_current_pair(const LatcdConfig *config,
         result = fail(error, error_size, "cannot protect module/native snapshots");
     }
     char *module_sha = !result ? cached_file_digest(*module) : NULL;
-    char *native_sha = !result ? cached_file_digest(*native) : NULL;
+    char *native_sha = !result &&
+        manifest->native_storage == LATCD_NATIVE_STORAGE_RAW ?
+        cached_file_digest(*native) : NULL;
     LatAotModuleInfoV2 info;
-    if (!result && (!module_sha || !native_sha ||
-        strcmp(module_sha, manifest->module_sha256) ||
-        strcmp(native_sha, manifest->native_sha256) ||
-        !cached_module_inspect(*module, digest, &info))) {
-        result = fail(error, error_size, "module/native pair snapshot mismatch");
+    bool raw_native_valid = manifest->native_storage != LATCD_NATIVE_STORAGE_RAW ||
+        (native_sha && !strcmp(native_sha, manifest->native_sha256));
+    if (!result && (!module_sha ||
+        strcmp(module_sha, manifest->module_sha256))) {
+        result = fail(error, error_size, "module/native pair snapshot mismatch: module digest");
+    } else if (!result && !raw_native_valid) {
+        result = fail(error, error_size, "module/native pair snapshot mismatch: raw native digest");
+    } else if (!result && !cached_module_inspect(*module, digest, &info)) {
+        result = fail(error, error_size, "module/native pair snapshot mismatch: module inspection");
     }
     g_free(module_sha);
     g_free(native_sha);
@@ -1593,6 +2068,7 @@ static bool cache_generated_name(const char *name)
     size_t length = strlen(name);
     bool suffix = g_str_has_suffix(name, ".so") ||
                   g_str_has_suffix(name, ".native") ||
+                  g_str_has_suffix(name, LATCD_NATIVE_ZSTD_SUFFIX) ||
                   g_str_has_suffix(name, ".tbset");
     if (!suffix || length < 68 || name[64] != '-') return false;
     for (size_t i = 0; i < 64; i++) {
@@ -1974,6 +2450,7 @@ static void current_manifest_clear(LatcdCurrentManifest *manifest)
     g_free(manifest->tbset);
     g_free(manifest->module_sha256);
     g_free(manifest->native_sha256);
+    g_free(manifest->native_file_sha256);
     memset(manifest, 0, sizeof(*manifest));
 }
 
@@ -2040,7 +2517,9 @@ static int publish_current_index(const LatcdConfig *config, const char *hex,
      * Open fds pin both inodes; path and generation checks below guard commit. */
     pthread_mutex_unlock(&cache_lock);
     char *module_sha256 = pinned ? cached_fd_digest(module_fd) : NULL;
-    char *native_sha256 = pinned ? cached_fd_digest(native_fd) : NULL;
+    LatcdNativeIdentity native_identity = {0};
+    bool native_identity_valid = pinned && !native_identity_from_fd(
+        native_fd, native_name, &native_identity, error, error_size);
     pthread_mutex_lock(&cache_lock);
     bool latest_valid = !current_manifest_read(config, hex, &latest);
     bool unchanged = pinned && !lstat(module_path, &module_after) &&
@@ -2058,6 +2537,10 @@ static int publish_current_index(const LatcdConfig *config, const char *hex,
          !strcmp(selected.tbset, latest.tbset) &&
          !g_strcmp0(selected.module_sha256, latest.module_sha256) &&
          !g_strcmp0(selected.native_sha256, latest.native_sha256) &&
+         !g_strcmp0(selected.native_file_sha256, latest.native_file_sha256) &&
+         selected.native_storage == latest.native_storage &&
+         selected.native_size == latest.native_size &&
+         selected.native_file_size == latest.native_file_size &&
          selected.published_sequence == latest.published_sequence));
     LatcdPublicationPin **link = &publication_pins;
     while (*link != &pin) link = &(*link)->next;
@@ -2070,9 +2553,8 @@ static int publish_current_index(const LatcdConfig *config, const char *hex,
     g_free(module_path);
     g_free(native_path);
     g_free(tbset_path);
-    if (!unchanged || !module_sha256 || !native_sha256) {
+    if (!unchanged || !module_sha256 || !native_identity_valid) {
         g_free(module_sha256);
-        g_free(native_sha256);
         return fail(error, error_size,
                     "published file set or current changed during digest");
     }
@@ -2080,23 +2562,30 @@ static int publish_current_index(const LatcdConfig *config, const char *hex,
     bool same_pair = !current_manifest_read(config, hex, &previous) &&
         !strcmp(previous.module, module_name) &&
         !strcmp(previous.native, native_name);
-    bool record_pair = new_pair || (same_pair && previous.module_sha256 &&
-                                    previous.native_sha256);
+    bool compressed = native_identity.storage == LATCD_NATIVE_STORAGE_ZSTD;
+    bool record_pair = new_pair || compressed ||
+        (same_pair && previous.module_sha256 && previous.native_sha256);
     if (same_pair &&
         ((previous.module_sha256 && strcmp(previous.module_sha256, module_sha256)) ||
-         (previous.native_sha256 && strcmp(previous.native_sha256, native_sha256)))) {
+         (previous.native_sha256 &&
+          strcmp(previous.native_sha256, native_identity.raw_sha256)) ||
+         (previous.native_file_sha256 &&
+          strcmp(previous.native_file_sha256, native_identity.file_sha256)) ||
+         (previous.native_size && previous.native_size != native_identity.raw_size) ||
+         (previous.native_file_size &&
+          previous.native_file_size != native_identity.file_size) ||
+         (previous.native_storage != native_identity.storage))) {
         current_manifest_clear(&previous);
         g_free(module_sha256);
-        g_free(native_sha256);
         return fail(error, error_size, "current module/native pair content changed");
     }
+    unsigned version = compressed ? 3 : 2;
     current_manifest_clear(&previous);
     char *temporary_dir = g_build_filename(config->cache_dir, ".tmp", NULL);
     char *temporary = g_build_filename(temporary_dir, "current-XXXXXX", NULL);
     int fd = g_mkstemp_full(temporary, O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) {
         g_free(module_sha256);
-        g_free(native_sha256);
         g_free(temporary_dir);
         g_free(temporary);
         return fail(error, error_size, "cannot create current index: %s",
@@ -2106,19 +2595,26 @@ static int publish_current_index(const LatcdConfig *config, const char *hex,
     digest_hex(info->note.codegen_id, codegen);
     GString *contents = g_string_new(NULL);
     g_string_append_printf(contents,
-        "{\"version\":2,\"module\":\"%s\",\"native\":\"%s\","
+        "{\"version\":%u,\"module\":\"%s\",\"native\":\"%s\","
         "\"tbset\":\"%s\",\"source_sha256\":\"%s\","
         "\"codegen_id\":\"%s\",",
-        module_name, native_name, tbset_name, hex, codegen);
+        version, module_name, native_name, tbset_name, hex, codegen);
     if (record_pair) {
         g_string_append_printf(contents,
             "\"module_sha256\":\"%s\",\"native_sha256\":\"%s\",",
-            module_sha256, native_sha256);
+            module_sha256, native_identity.raw_sha256);
+    }
+    if (compressed) {
+        g_string_append_printf(contents,
+            "\"native_file_sha256\":\"%s\",\"native_storage\":\"%s\","
+            "\"native_size\":%" PRIu64 ",\"native_file_size\":%" PRIu64 ",",
+            native_identity.file_sha256,
+            native_storage_name(native_identity.storage),
+            native_identity.raw_size, native_identity.file_size);
     }
     g_string_append_printf(contents, "\"published_sequence\":%" PRIu64 "}\n",
         published_sequence);
     g_free(module_sha256);
-    g_free(native_sha256);
     ssize_t written = write(fd, contents->str, contents->len);
     int result = 0;
     if (written != (ssize_t)contents->len || fchmod(fd, 0444) || fsync(fd)) {
@@ -2142,6 +2638,129 @@ static int publish_current_index(const LatcdConfig *config, const char *hex,
     g_free(temporary);
     g_free(temporary_dir);
     return result;
+}
+
+static int migrate_current_native(const LatcdConfig *config, const char *hex,
+                                  const uint8_t digest[32],
+                                  const char *temporary_dir,
+                                  char *error, size_t error_size)
+{
+    LatcdCurrentManifest current = {0};
+    LatcdNativeIdentity identity;
+    char *module_path = NULL, *native_path = NULL;
+    char *compressed = NULL, *final_native = NULL, *new_native_name = NULL;
+    int native_fd = -1;
+    int result = -1;
+    bool final_staged = false;
+    int read_result = current_manifest_read(config, hex, &current);
+    if (read_result == 1) return 0;
+    if (read_result || !config->compress_native ||
+        current.native_storage == LATCD_NATIVE_STORAGE_ZSTD) {
+        result = read_result ? -1 : 0;
+        goto out;
+    }
+    module_path = g_build_filename(config->cache_dir, current.module, NULL);
+    native_path = g_build_filename(config->cache_dir, current.native, NULL);
+    native_fd = open_cached_file(native_path, config->file_size_limit,
+                                 error, error_size);
+    LatAotModuleInfoV2 info;
+    if (native_fd < 0 || !cached_module_inspect(module_path, digest, &info)) {
+        if (!error[0]) fail(error, error_size,
+                            "cannot validate current native migration");
+        goto out;
+    }
+    /* Keep cache_lock across current lookup, but release it for compression. */
+    pthread_mutex_unlock(&cache_lock);
+    result = compress_native_fd(native_fd, config->file_size_limit,
+                                temporary_dir, &compressed, &identity,
+                                error, error_size);
+    close(native_fd);
+    native_fd = -1;
+    pthread_mutex_lock(&cache_lock);
+    if (result) goto out;
+    LatcdCurrentManifest latest = {0};
+    int latest_result = current_manifest_read(config, hex, &latest);
+    bool current_unchanged = !latest_result &&
+        !strcmp(current.module, latest.module) &&
+        !strcmp(current.native, latest.native) &&
+        !strcmp(current.tbset, latest.tbset);
+    current_manifest_clear(&latest);
+    if (!current_unchanged) {
+        result = 0;
+        goto out;
+    }
+    if (!g_str_has_suffix(current.native, ".native")) {
+        result = fail(error, error_size, "cannot migrate native suffix %s",
+                      current.native);
+        goto out;
+    }
+    new_native_name = g_strdup_printf("%.*s%s",
+        (int)(strlen(current.native) - strlen(".native")), current.native,
+        LATCD_NATIVE_ZSTD_SUFFIX);
+    final_native = g_build_filename(config->cache_dir, new_native_name, NULL);
+    if (link(compressed, final_native)) {
+        result = fail(error, error_size, "cannot stage migrated native: %s",
+                      strerror(errno));
+        goto out;
+    }
+    final_staged = true;
+    if (unlink(compressed) || sync_directory(temporary_dir, error, error_size)) {
+        if (!error[0]) fail(error, error_size,
+                            "cannot retire compressed native staging link");
+        goto out;
+    }
+    compressed[0] = '\0';
+    if (sync_directory(config->cache_dir, error, error_size)) goto out;
+    result = publish_current_index(config, hex, current.module,
+        new_native_name, current.tbset, &info, current.published_sequence,
+        false, error, error_size);
+    if (result) goto out;
+    final_staged = false;
+    remove_superseded_generation(config, hex, current.module,
+                                 new_native_name, current.tbset);
+    result = 1;
+out:
+    if (native_fd >= 0) close(native_fd);
+    if (compressed && *compressed) unlink(compressed);
+    if (final_staged && final_native) unlink(final_native);
+    g_free(final_native);
+    g_free(new_native_name);
+    g_free(compressed);
+    g_free(native_path);
+    g_free(module_path);
+    current_manifest_clear(&current);
+    return result;
+}
+
+static unsigned manifest_version(const char *contents)
+{
+    const char *field = strstr(contents, "\"version\":");
+    if (!field) return 0;
+    const char *begin = field + strlen("\"version\":");
+    char *end = NULL;
+    unsigned long value = strtoul(begin, &end, 10);
+    if (end == begin || (*end != ',' && *end != '}') ||
+        value < 2 || value > 3) {
+        return 0;
+    }
+    return (unsigned)value;
+}
+
+static uint64_t manifest_u64(const char *contents, const char *name)
+{
+    char *prefix = g_strdup_printf("\"%s\":", name);
+    const char *field = strstr(contents, prefix);
+    g_free(prefix);
+    if (!field) return 0;
+    const char *begin = field + strlen(name) + 3;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long value = g_ascii_strtoull(begin, &end, 10);
+    if (errno || end == begin || (*end != ',' && *end != '}') ||
+        begin[0] == '-' || begin[0] == '+') {
+        return 0;
+    }
+    return value;
 }
 
 static char *manifest_string(const char *contents, const char *field)
@@ -2173,26 +2792,52 @@ static int current_manifest_read(const LatcdConfig *config, const char *hex,
         return missing ? 1 : -1;
     }
     g_free(path);
-    if (!size || size >= 4096 || !strstr(contents, "\"version\":2")) {
+    unsigned version = size && size < 4096 ? manifest_version(contents) : 0;
+    if (!version) {
         g_free(contents);
         errno = ENOEXEC;
         return -1;
     }
+    manifest->version = version;
     manifest->module = manifest_string(contents, "module");
     manifest->native = manifest_string(contents, "native");
     manifest->tbset = manifest_string(contents, "tbset");
     manifest->module_sha256 = manifest_string(contents, "module_sha256");
     manifest->native_sha256 = manifest_string(contents, "native_sha256");
+    manifest->native_file_sha256 = manifest_string(contents,
+                                                   "native_file_sha256");
+    char *storage = manifest_string(contents, "native_storage");
+    manifest->native_size = manifest_u64(contents, "native_size");
+    manifest->native_file_size = manifest_u64(contents, "native_file_size");
+    if (!storage || !strcmp(storage, "raw")) {
+        manifest->native_storage = LATCD_NATIVE_STORAGE_RAW;
+    } else if (!strcmp(storage, "zstd")) {
+        manifest->native_storage = LATCD_NATIVE_STORAGE_ZSTD;
+    } else {
+        g_free(storage);
+        current_manifest_clear(manifest);
+        g_free(contents);
+        errno = ENOEXEC;
+        return -1;
+    }
+    g_free(storage);
     const char *sequence = strstr(contents, "\"published_sequence\":");
     const char *sequence_value = sequence ? strchr(sequence, ':') + 1 : NULL;
     char *end = NULL;
     manifest->published_sequence = sequence ?
         g_ascii_strtoull(sequence_value, &end, 10) : 0;
+    bool native_suffix = manifest->native &&
+        (manifest->native_storage == LATCD_NATIVE_STORAGE_ZSTD ?
+         g_str_has_suffix(manifest->native, LATCD_NATIVE_ZSTD_SUFFIX) :
+         g_str_has_suffix(manifest->native, ".native"));
+    bool native_metadata = version == 2 ||
+        (manifest->native_size && manifest->native_file_size &&
+         manifest->native_file_sha256 &&
+         strlen(manifest->native_file_sha256) == 64);
     int result = !manifest->module || !manifest->native || !manifest->tbset ||
         strlen(manifest->module) <= 3 ||
         strcmp(manifest->module + strlen(manifest->module) - 3, ".so") ||
-        strlen(manifest->native) <= 7 ||
-        strcmp(manifest->native + strlen(manifest->native) - 7, ".native") ||
+        !native_suffix || !native_metadata ||
         (*manifest->tbset && (strlen(manifest->tbset) <= 6 ||
          strcmp(manifest->tbset + strlen(manifest->tbset) - 6, ".tbset"))) ||
         strncmp(manifest->module, hex, 64) ||
@@ -2242,6 +2887,7 @@ static void remove_superseded_generation(const LatcdConfig *config,
     while ((name = g_dir_read_name(directory))) {
         bool generated = g_str_has_suffix(name, ".so") ||
                          g_str_has_suffix(name, ".native") ||
+                         g_str_has_suffix(name, LATCD_NATIVE_ZSTD_SUFFIX) ||
                          g_str_has_suffix(name, ".tbset");
         if (!generated || !g_str_has_prefix(name, prefix) ||
             cache_publication_pinned(config, name, false) ||
@@ -2506,6 +3152,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     char *temporary_dir = g_build_filename(config->cache_dir, ".tmp", NULL);
     char *module = NULL;
     char *native = NULL;
+    char *native_publish = NULL;
     char *tbset_copy = NULL;
     char *final_module = NULL;
     char *final_native = NULL;
@@ -2547,9 +3194,11 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     module_name = complete_tbset ?
         g_strdup_printf("%s-%s.so", hex, tbset_hex) :
         g_strdup_printf("%s.so", hex);
+    const char *native_suffix = config->compress_native ?
+        LATCD_NATIVE_ZSTD_SUFFIX : ".native";
     native_name = complete_tbset ?
-        g_strdup_printf("%s-%s.native", hex, tbset_hex) :
-        g_strdup_printf("%s.native", hex);
+        g_strdup_printf("%s-%s%s", hex, tbset_hex, native_suffix) :
+        g_strdup_printf("%s%s", hex, native_suffix);
     tbset_name = complete_tbset ?
         g_strdup_printf("%s-%s.tbset", hex, tbset_hex) : g_strdup("");
     final_module = g_build_filename(config->cache_dir, module_name, NULL);
@@ -2627,25 +3276,38 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     if (!static_tbset && complete_tbset && compile_tbset &&
         strcmp(compile_tbset, complete_tbset)) {
         LatcdCurrentManifest previous = {0};
-        if (!current_manifest_read(config, hex, &previous) &&
-            persisted_manifest_valid(config, hex, digest)) {
-            if (snapshot_current_pair(config, &previous, digest, temporary_dir,
-                                     &base_native, &base_module,
-                                     error, sizeof(error))) {
-                current_manifest_clear(&previous);
-                pthread_mutex_unlock(&cache_lock);
-                goto out;
+        if (!current_manifest_read(config, hex, &previous)) {
+            int migration = migrate_current_native(config, hex, digest,
+                temporary_dir, error, sizeof(error));
+            if (migration < 0) {
+                fprintf(stderr, "latcd: raw native migration deferred: %s\n",
+                        error[0] ? error : "unknown error");
+                error[0] = '\0';
             }
-            if (!base_native) {
-                char *cached_base = g_build_filename(config->cache_dir,
-                                                      previous.native, NULL);
-                int result = snapshot_cached_file(cached_base, temporary_dir,
-                    config->file_size_limit, &base_native, error, sizeof(error));
-                g_free(cached_base);
-                if (result) {
+            if (migration != 0) {
+                current_manifest_clear(&previous);
+                (void)current_manifest_read(config, hex, &previous);
+            }
+            if (persisted_manifest_valid(config, hex, digest)) {
+                if (snapshot_current_pair(config, &previous, digest, temporary_dir,
+                                         &base_native, &base_module,
+                                         error, sizeof(error))) {
                     current_manifest_clear(&previous);
                     pthread_mutex_unlock(&cache_lock);
                     goto out;
+                }
+                if (!base_native) {
+                    char *cached_base = g_build_filename(config->cache_dir,
+                                                          previous.native, NULL);
+                    int result = snapshot_cached_file(cached_base, temporary_dir,
+                        config->file_size_limit, &base_native,
+                        error, sizeof(error));
+                    g_free(cached_base);
+                    if (result) {
+                        current_manifest_clear(&previous);
+                        pthread_mutex_unlock(&cache_lock);
+                        goto out;
+                    }
                 }
             }
         }
@@ -2786,6 +3448,26 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
              strerror(errno));
         goto out;
     }
+    native_publish = native;
+    struct stat native_publish_status = native_status;
+    if (config->compress_native) {
+        int native_fd = open(native, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        LatcdNativeIdentity identity;
+        int compression_result = native_fd < 0 ? -1 : compress_native_fd(
+            native_fd, config->file_size_limit, temporary_dir,
+            &native_publish, &identity, error, sizeof(error));
+        if (native_fd >= 0) close(native_fd);
+        if (compression_result ||
+            lstat(native_publish, &native_publish_status) ||
+            !S_ISREG(native_publish_status.st_mode)) {
+            if (!error[0]) fail(error, sizeof(error),
+                                "cannot inspect compressed native output");
+            native_publish = native;
+            goto out;
+        }
+        fprintf(stderr, "latcd: compressed native raw=%" PRIu64
+                " file=%" PRIu64 "\n", identity.raw_size, identity.file_size);
+    }
     if (complete_tbset) {
         tbset_copy = g_build_filename(temporary_dir, "published-XXXXXX", NULL);
         int fd = g_mkstemp_full(tbset_copy, O_RDWR | O_CLOEXEC, 0600);
@@ -2817,7 +3499,9 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     g_free(final_native);
     g_free(final_tbset);
     module_name = g_strdup_printf("%s-%s.so", hex, generation);
-    native_name = g_strdup_printf("%s-%s.native", hex, generation);
+    native_name = g_strdup_printf("%s-%s%s", hex, generation,
+                                  config->compress_native ?
+                                  LATCD_NATIVE_ZSTD_SUFFIX : ".native");
     tbset_name = complete_tbset ?
         g_strdup_printf("%s-%s.tbset", hex, generation) : g_strdup("");
     final_module = g_build_filename(config->cache_dir, module_name, NULL);
@@ -2834,7 +3518,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         goto out;
     }
     uint64_t incoming = (uint64_t)module_status.st_size +
-                        (uint64_t)native_status.st_size + tbset_size;
+                        (uint64_t)native_publish_status.st_size + tbset_size;
     if (cache_make_room(config, incoming, module_name, false,
                         error, sizeof(error))) {
         pthread_mutex_unlock(&cache_lock);
@@ -2843,7 +3527,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     if (!link(module, final_module)) {
         module_staged = true;
     }
-    if (module_staged && !link(native, final_native)) {
+    if (module_staged && !link(native_publish, final_native)) {
         native_staged = true;
     }
     if (native_staged && complete_tbset &&
@@ -2861,7 +3545,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     }
     /* Drop and persist temporary links before current can reference this
      * generation: the loader requires each published file to have one link. */
-    if (unlink(module) || unlink(native) ||
+    if (unlink(module) || unlink(native_publish) ||
         (tbset_copy && unlink(tbset_copy)) ||
         sync_directory(temporary_dir, error, sizeof(error))) {
         if (!error[0]) {
@@ -2871,7 +3555,9 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         pthread_mutex_unlock(&cache_lock);
         goto out;
     }
-    module[0] = native[0] = '\0';
+    module[0] = '\0';
+    if (native_publish == native) native[0] = '\0';
+    else native_publish[0] = '\0';
     if (tbset_copy) {
         tbset_copy[0] = '\0';
     }
@@ -2917,6 +3603,8 @@ out:
               sizeof(response->message));
     if (module && *module) unlink(module);
     if (native && *native) unlink(native);
+    if (native_publish && native_publish != native && *native_publish)
+        unlink(native_publish);
     if (tbset_copy && *tbset_copy) unlink(tbset_copy);
     if (module_staged) unlink(final_module);
     if (native_staged) unlink(final_native);
@@ -2937,6 +3625,8 @@ out:
     g_free(native_name);
     g_free(module_name);
     g_free(tbset_copy);
+    if (native_publish && native_publish != native)
+        g_free(native_publish);
     g_free(native);
     g_free(module);
     g_free(temporary_dir);
@@ -3481,8 +4171,11 @@ static int persisted_manifest_valid(const LatcdConfig *config,
     char *tbset = valid && *manifest.tbset ?
         g_build_filename(config->cache_dir, manifest.tbset, NULL) : NULL;
     LatAotModuleInfoV2 info;
+    char native_error[128] = {0};
     valid = valid && cached_module_inspect(module, digest, &info) &&
-            !access(native, R_OK) && (!*manifest.tbset || !access(tbset, R_OK));
+            !native_manifest_valid(config, &manifest, native_error,
+                                   sizeof(native_error)) &&
+            (!*manifest.tbset || !access(tbset, R_OK));
     g_free(tbset);
     g_free(native);
     g_free(module);
@@ -4985,6 +5678,7 @@ int main(int argc, char **argv)
         .negative_ms = LATCD_DEFAULT_NEGATIVE_MS,
         .cpu_seconds = LATCD_DEFAULT_CPU_SECONDS,
         .open_files = LATCD_DEFAULT_OPEN_FILES,
+        .compress_native = true,
     };
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--once")) once = 1;

@@ -361,12 +361,12 @@ assert records == [(entry_rva, 3)], records
 assert sequence >= 1, sequence
 assert not (cache / f"{source_sha}.so").exists()
 current = json.loads((cache / f"{source_sha}.current").read_text())
-assert current["version"] == 2, current
+assert current["version"] == 3, current
 assert (cache / current["module"]).is_file(), current
 assert (cache / current["native"]).is_file(), current
 assert (cache / current["tbset"]).is_file(), current
 assert len(list(cache.glob(f"{source_sha}-*.so"))) == 1
-assert len(list(cache.glob(f"{source_sha}-*.native"))) == 1
+assert len(list(cache.glob(f"{source_sha}-*.native*"))) == 1
 assert len(list(cache.glob(f"{source_sha}-*.tbset"))) == 1
 stats = json.loads((cache.parent / "stats.json").read_text())
 assert stats["requests"] == 2, stats
@@ -465,10 +465,10 @@ current = json.loads((cache / f"{source_sha}.current").read_text())
 _, sequence, records = read_key_set(cache / current["tbset"])
 assert sequence >= 2, sequence
 assert records == [(entry_rva, 3), (entry_rva + 5, 3)], records
-assert current["version"] == 2, current
+assert current["version"] == 3, current
 assert (cache / current["native"]).is_file(), current
 assert len(list(cache.glob(f"{source_sha}-*.so"))) == 1
-assert len(list(cache.glob(f"{source_sha}-*.native"))) == 1
+assert len(list(cache.glob(f"{source_sha}-*.native*"))) == 1
 assert len(list(cache.glob(f"{source_sha}-*.tbset"))) == 1
 PY
 set +e
@@ -569,7 +569,7 @@ assert {name: manifest[name] for name in ("module", "native")} == \
 _, _, records = read_key_set(cache / manifest["tbset"])
 assert len(records) == 2, records
 assert len(list(cache.glob(f"{source_sha}-*.so"))) == 1
-assert len(list(cache.glob(f"{source_sha}-*.native"))) == 1
+assert len(list(cache.glob(f"{source_sha}-*.native*"))) == 1
 assert len(list(cache.glob(f"{source_sha}-*.tbset"))) == 1
 PY
 stop_service
@@ -715,7 +715,7 @@ actual = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
           for path in paths}
 assert actual == expected, (actual, expected)
 assert len(list(cache.glob(f"{source_sha}-*.so"))) == 1
-assert len(list(cache.glob(f"{source_sha}-*.native"))) == 1
+assert len(list(cache.glob(f"{source_sha}-*.native*"))) == 1
 assert len(list(cache.glob(f"{source_sha}-*.tbset"))) == 1
 PY
 sleep 0.05
@@ -738,7 +738,7 @@ manifest = json.loads((cache / f"{source_sha}.current").read_text())
 _, _, records = read_key_set(cache / manifest["tbset"])
 assert {flags for _, flags in records} == {3}, records
 assert len(list(cache.glob(f"{source_sha}-*.so"))) == 1
-assert len(list(cache.glob(f"{source_sha}-*.native"))) == 1
+assert len(list(cache.glob(f"{source_sha}-*.native*"))) == 1
 assert len(list(cache.glob(f"{source_sha}-*.tbset"))) == 1
 PY
 stop_service

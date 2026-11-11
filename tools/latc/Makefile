@@ -11,7 +11,7 @@ CPPFLAGS += -Iformat -Ilat/include -Inative/include -Inative/format \
 	-Inative/runtime -Iaot-v2/include -Iaot-v2/runtime \
 	-Iaot-v2/compiler -Iaot-v2/common \
 	$(shell pkg-config --cflags glib-2.0)
-LDLIBS += $(shell pkg-config --libs glib-2.0)
+LDLIBS += $(shell pkg-config --libs glib-2.0 libzstd)
 
 CAPSTONE_DIR := ../../target/i386/latx/capstone_git
 CPPFLAGS += -I$(CAPSTONE_DIR)/include
@@ -1378,6 +1378,14 @@ test-aot-v2-install:
 	  { echo "usage: make test-aot-v2-install INSTALL_PREFIX=... X86_ROOTFS=... X86_GUEST=..."; exit 2; }
 	sh tests/test-aot-v2-install.sh $(INSTALL_PREFIX) $(X86_ROOTFS) \
 	  $(X86_GUEST) $(BUILD)/aot-v2-install-test
+
+.PHONY: test-aot-v2-native-compression-install
+test-aot-v2-native-compression-install:
+	@test -n "$(INSTALL_PREFIX)" -a -n "$(X86_ROOTFS)" \
+	  -a -n "$(X86_GUEST)" -a -n "$(WORK)" || \
+	  { echo "usage: make test-aot-v2-native-compression-install INSTALL_PREFIX=... X86_ROOTFS=... X86_GUEST=... WORK=..."; exit 2; }
+	sh tests/test-aot-v2-native-compression-install.sh \
+	  $(INSTALL_PREFIX) $(X86_ROOTFS) $(X86_GUEST) $(WORK)
 
 .PHONY: test-deploy-aot-v2-local
 test-deploy-aot-v2-local:

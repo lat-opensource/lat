@@ -668,6 +668,7 @@ if 'CONFIG_LATX' in config_host
     'tools/latc/aot-v2/runtime',
     'tools/latc/aot-v2/common',
   )
+  libzstd = dependency('libzstd', required: true)
   latcd = executable(
     'latcd',
     files(
@@ -683,7 +684,7 @@ if 'CONFIG_LATX' in config_host
       'tools/latc/aot-v2/runtime/elf-validate.c',
     ),
     include_directories: latcd_inc,
-    dependencies: [glib, libdl, dependency('threads')],
+    dependencies: [glib, libdl, libzstd, dependency('threads')],
     link_args: qemu_static_link_args,
     install: true,
   )

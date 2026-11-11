@@ -34,6 +34,16 @@ fall back to the existing per-user automatic daemon path. No client
 environment file is required for the default deployment.
 
 The default cache is `${XDG_CACHE_HOME:-$HOME/.cache}/lat-aot-v2/<build-id>/live`.
+
+Persisted native images use the versioned `.native.zst` container: a 64-byte
+header records the raw native size and SHA256, followed by a checksummed zstd
+frame. Version-3 current manifests record both the decompressed raw identity and
+the compressed file identity. The runner only reads the `.so` module; `latcd`
+decompresses a native image into its private temporary directory only when an
+incremental compile needs a native base. Historical version-2 manifests with raw
+`.native` files remain readable and are compressed lazily on their next
+incremental use without recompiling the module. Building `latcd` requires
+`libzstd` development files.
 State and `daemon.log` are under
 `${XDG_STATE_HOME:-$HOME/.local/state}/lat-aot-v2/<build-id>`.
 The private socket lives under `$XDG_RUNTIME_DIR/lat-aot-v2`, or the state

@@ -3378,6 +3378,17 @@ static char *read_owned_manifest(const char *path, size_t *size)
     return contents;
 }
 
+static bool supported_manifest_version(const char *contents)
+{
+    const char *field = strstr(contents, "\"version\":");
+    if (!field) return false;
+    const char *begin = field + strlen("\"version\":");
+    char *end = NULL;
+    unsigned long version = strtoul(begin, &end, 10);
+    return end != begin && (*end == ',' || *end == '}') &&
+           (version == 2 || version == 3);
+}
+
 static GPtrArray *read_module_manifest(const char *cache,
                                        const char source_hex[65],
                                        char *error, size_t error_size)
@@ -3392,7 +3403,7 @@ static GPtrArray *read_module_manifest(const char *cache,
         return NULL;
     }
     g_free(index_path);
-    if (!size || size >= 4096 || !strstr(contents, "\"version\":2")) {
+    if (!size || size >= 4096 || !supported_manifest_version(contents)) {
         snprintf(error, error_size, "AOT v2 module manifest is invalid");
         g_free(contents);
         errno = ENOEXEC;
