@@ -1207,7 +1207,8 @@ $(BUILD)/tests/test-aot-v2-module-pack: \
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-$(BUILD)/tests/test-auto-config: CFLAGS += -D_GNU_SOURCE -Wwrite-strings
+$(BUILD)/tests/test-auto-config: CFLAGS += -D_GNU_SOURCE -Wwrite-strings \
+-DLAT_AOT_SYSTEM_SOCKET='"/nonexistent/lat-aot-v2-test.sock"'
 $(BUILD)/tests/test-auto-config: aot-v2/tests/test-auto-config.c \
 		aot-v2/runtime/auto-config.c aot-v2/runtime/latcd-client.c $(BUILD)/latcd/protocol.o
 	@mkdir -p $(dir $@)
@@ -1346,6 +1347,11 @@ test-aot-v2-install:
 	  { echo "usage: make test-aot-v2-install INSTALL_PREFIX=... X86_ROOTFS=... X86_GUEST=..."; exit 2; }
 	sh tests/test-aot-v2-install.sh $(INSTALL_PREFIX) $(X86_ROOTFS) \
 	  $(X86_GUEST) $(BUILD)/aot-v2-install-test
+
+.PHONY: test-deploy-aot-v2-local
+test-deploy-aot-v2-local:
+	@test -n "$(WORK)" || { echo "usage: make test-deploy-aot-v2-local WORK=/path/to/new-workdir"; exit 2; }
+	python3 tests/test-deploy-aot-v2-local.py ../.. "$(WORK)"
 
 .PHONY: test-posix-lock-lifetime
 test-posix-lock-lifetime: $(BUILD)/tests/test-posix-lock-lifetime

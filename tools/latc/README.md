@@ -26,6 +26,13 @@ Command-line options override environment values, which override LAT config.
 Older explicit cache/socket/module configurations still imply v2 when the
 mode is unset; they are subject to the same mutual exclusion check.
 
+When an administrator deploys the default system service, setting only
+`LATX_AOT_V2=1` is sufficient: automatic setup first checks the deployed
+`/run/lat-aot-v2/latcd.sock` and uses it only when its build ID and default
+cache identity match. Other users, stale sockets and custom cache registries
+fall back to the existing per-user automatic daemon path. No client
+environment file is required for the default deployment.
+
 The default cache is `${XDG_CACHE_HOME:-$HOME/.cache}/lat-aot-v2/<build-id>/live`.
 State and `daemon.log` are under
 `${XDG_STATE_HOME:-$HOME/.local/state}/lat-aot-v2/<build-id>`.

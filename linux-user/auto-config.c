@@ -22,10 +22,18 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef LAT_AOT_SYSTEM_SOCKET
+#define LAT_AOT_SYSTEM_SOCKET "/run/lat-aot-v2/latcd.sock"
+#endif
+
 static char *mode, *cache, *socket_path, *module, *autostart;
 static char *state, *daemon_path, *compiler_path, *runner_path, *runtime_path;
+static char *managed_socket_path;
 static bool enabled, managed, can_start;
 static int64_t retry_after;
+
+static bool cache_identity(uint8_t digest[32]);
+static bool hello_path(const char *path);
 
 bool lat_aot_config_option(const char *key, const char *value)
 {
@@ -174,6 +182,17 @@ int lat_aot_config_init(int *legacy, bool explicit_legacy, const char *bindir,
         g_free(directory);
     }
     g_free(state_root);
+    if (managed && socket_path) {
+        managed_socket_path = g_strdup(socket_path);
+        struct stat system_socket;
+        if (!lstat(LAT_AOT_SYSTEM_SOCKET, &system_socket) &&
+            S_ISSOCK(system_socket.st_mode) &&
+            system_socket.st_uid == geteuid() &&
+            hello_path(LAT_AOT_SYSTEM_SOCKET)) {
+            g_free(socket_path);
+            socket_path = g_strdup(LAT_AOT_SYSTEM_SOCKET);
+        }
+    }
     if (!socket_path) {
         managed = false;
         g_clear_pointer(&socket_path, g_free);
@@ -205,14 +224,16 @@ static bool cache_identity(uint8_t digest[32])
     return true;
 }
 
-static bool hello(void)
+static bool hello_path(const char *path)
 {
     char error[256];
     uint8_t digest[32];
     if (!cache_identity(digest)) return false;
-    return !latcd_client_hello(socket_path, LATC_BUILD_ID,
+    return !latcd_client_hello(path, LATC_BUILD_ID,
                               cache && *cache ? digest : NULL, error, sizeof(error));
 }
+
+static bool hello(void) { return hello_path(socket_path); }
 
 int lat_aot_open_channel(char *error, size_t error_size)
 {
@@ -236,6 +257,11 @@ bool lat_aot_ensure_daemon(void)
     if (!managed) return hello();
     if (retry_after > g_get_monotonic_time()) return false;
     if (hello()) return true;
+    if (managed_socket_path && strcmp(socket_path, managed_socket_path)) {
+        g_free(socket_path);
+        socket_path = g_strdup(managed_socket_path);
+        if (hello()) return true;
+    }
     if (!can_start) return false;
     if (errno != ENOENT && errno != ECONNREFUSED) return false;
     retry_after = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
