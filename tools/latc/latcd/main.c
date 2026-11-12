@@ -980,11 +980,13 @@ merged_done:
 static int prepare_compile_delta(const LatcdConfig *config,
                                  const uint8_t digest[32],
                                  const char *known_path, char **delta_path,
-                                 bool *empty, char *error, size_t error_size)
+                                 bool *has_base, bool *empty,
+                                 char *error, size_t error_size)
 {
     LatTbKeySet known = {0};
     LatTbKeySet delta = {0};
     *delta_path = NULL;
+    *has_base = false;
     *empty = false;
     int result = lat_tb_key_set_read_file(known_path, digest, &known,
                                            error, error_size);
@@ -1000,6 +1002,7 @@ static int prepare_compile_delta(const LatcdConfig *config,
         bool current_valid = !current_manifest_read(
             config, source_hex, &manifest) && *manifest.tbset;
         if (current_valid) {
+            *has_base = true;
             module_path = g_build_filename(config->cache_dir,
                                             manifest.module, NULL);
             native_path = g_build_filename(config->cache_dir,
@@ -1110,6 +1113,19 @@ static int prepare_static_tbset(const LatcdConfig *config,
     return result;
 }
 
+static uint64_t tbset_record_count(const char *path,
+                                   const uint8_t digest[32])
+{
+    if (!path) return UINT64_MAX;
+    LatTbKeySet keys = {0};
+    char error[128] = {0};
+    int result = lat_tb_key_set_read_file(path, digest, &keys,
+                                           error, sizeof(error));
+    uint64_t count = result ? UINT64_MAX : keys.count;
+    lat_tb_key_set_destroy(&keys);
+    return count;
+}
+
 static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
                         const char *source, const char *tbset,
                         bool static_tbset,
@@ -1179,6 +1195,10 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
                                            output_native);
     char digest_text[65];
     digest_hex(digest, digest_text);
+    uint64_t measured_tbset_keys = getenv("LATCD_COMPILE_TIMING") ?
+        tbset_record_count(tbset, digest) : UINT64_MAX;
+    int64_t tbset_keys = measured_tbset_keys == UINT64_MAX ? -1 :
+        (int64_t)measured_tbset_keys;
     char *trusted_digest = g_strdup_printf("LATC_TRUSTED_SOURCE_SHA256=%s",
                                             digest_text);
     const char *closure_limit = getenv("LATC_TBSET_CLOSURE_LIMIT");
@@ -1228,6 +1248,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     environment[environment_count++] = "LATC_SKIP_FINAL_INSPECT=1";
     environment[environment_count] = NULL;
+    int64_t compiler_started = g_get_monotonic_time();
     pid_t child = fork();
     if (child == 0) {
         if (setpgid(0, 0)) {
@@ -1280,8 +1301,9 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     int status = 0;
     pid_t waited;
+    struct rusage usage = {0};
     do {
-        waited = waitpid(child, &status, 0);
+        waited = wait4(child, &status, 0, &usage);
     } while (waited < 0 && errno == EINTR);
     /*
      * Compiler shell scripts can exit after SIGTERM while a grandchild keeps
@@ -1309,6 +1331,17 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (waited < 0) {
         return fail(error, error_size, "cannot wait for compiler: %s",
                     strerror(errno));
+    }
+    if (compile_timing) {
+        bool ok = WIFEXITED(status) && !WEXITSTATUS(status);
+        const char *mode = static_tbset ? "static" :
+            (base_native || base_module ? "incremental" : "initial");
+        fprintf(stderr,
+                "latcd: timing compiler source=%s mode=%s status=%s "
+                "wall_ms=%" PRIi64 " maxrss_kib=%ld keys=%" PRIi64 "\n",
+                digest_text, mode, ok ? "ok" : "failed",
+                (g_get_monotonic_time() - compiler_started) / 1000,
+                usage.ru_maxrss, tbset_keys);
     }
     if (!WIFEXITED(status)) {
         return fail(error, error_size, "compiler terminated by signal");
@@ -3432,6 +3465,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         status = LATCD_STATUS_INVALID_MODULE;
         goto out;
     }
+    int64_t file_sync_started = g_get_monotonic_time();
     if (chmod(module, 0444) || chmod(native, 0444)) {
         fail(error, sizeof(error), "cannot protect compiled output: %s",
              strerror(errno));
@@ -3440,6 +3474,11 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     if (sync_file(module, error, sizeof(error)) ||
         sync_file(native, error, sizeof(error))) {
         goto out;
+    }
+    if (getenv("LATCD_COMPILE_TIMING")) {
+        fprintf(stderr,
+                "latcd: timing sync source=%s wall_ms=%" PRIi64 "\n",
+                hex, (g_get_monotonic_time() - file_sync_started) / 1000);
     }
     struct stat module_status, native_status;
     if (lstat(module, &module_status) || !S_ISREG(module_status.st_mode) ||
@@ -3451,6 +3490,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     native_publish = native;
     struct stat native_publish_status = native_status;
     if (config->compress_native) {
+        int64_t compression_started = g_get_monotonic_time();
         int native_fd = open(native, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         LatcdNativeIdentity identity;
         int compression_result = native_fd < 0 ? -1 : compress_native_fd(
@@ -3467,6 +3507,13 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         }
         fprintf(stderr, "latcd: compressed native raw=%" PRIu64
                 " file=%" PRIu64 "\n", identity.raw_size, identity.file_size);
+        if (getenv("LATCD_COMPILE_TIMING")) {
+            fprintf(stderr,
+                    "latcd: timing zstd source=%s wall_ms=%" PRIi64
+                    " raw=%" PRIu64 " file=%" PRIu64 "\n",
+                    hex, (g_get_monotonic_time() - compression_started) / 1000,
+                    identity.raw_size, identity.file_size);
+        }
     }
     if (complete_tbset) {
         tbset_copy = g_build_filename(temporary_dir, "published-XXXXXX", NULL);
@@ -3972,7 +4019,12 @@ static void *compiler_worker(void *opaque)
         char *canonical = NULL;
         char *stable_tbset = NULL;
         char *compile_delta = NULL;
+        bool has_base = false;
         bool delta_empty = false;
+        bool incremental_job = false;
+        bool covered_job = false;
+        int64_t compile_keys = -1;
+        int64_t delta_keys = -1;
         int result = job->tbset && !job->tbset_canonical &&
             !job->static_tbset && merge_tbset(
             service->config, job->digest, job->tbset, &canonical, NULL,
@@ -4016,7 +4068,7 @@ static void *compiler_worker(void *opaque)
         if (!result && compile_tbset && !job->static_tbset) {
             result = prepare_compile_delta(service->config, job->digest,
                                            compile_tbset, &compile_delta,
-                                           &delta_empty,
+                                           &has_base, &delta_empty,
                                            error, sizeof(error));
                 /*
                  * A published TB set only describes key coverage.  It must
@@ -4032,6 +4084,15 @@ static void *compiler_worker(void *opaque)
                         delta_empty = false;
                     }
                 }
+        }
+        incremental_job = has_base && !delta_empty;
+        covered_job = delta_empty;
+        if (getenv("LATCD_COMPILE_TIMING")) {
+            uint64_t measured = tbset_record_count(
+                compile_tbset, job->digest);
+            compile_keys = measured == UINT64_MAX ? -1 : (int64_t)measured;
+            measured = tbset_record_count(compile_delta, job->digest);
+            delta_keys = measured == UINT64_MAX ? -1 : (int64_t)measured;
         }
         if (!result && !delta_empty) {
             result = publish_snapshot(service->config, worker->index,
@@ -4064,6 +4125,23 @@ static void *compiler_worker(void *opaque)
         g_free(compile_delta);
         if (stable_tbset) unlink(stable_tbset);
         g_free(stable_tbset);
+        if (getenv("LATCD_COMPILE_TIMING")) {
+            const char *mode = job->static_tbset ? "static" :
+                (covered_job ? "covered" :
+                 (incremental_job ? "incremental" : "initial"));
+            uint64_t reported_published_sequence = result ? 0 :
+                (job->dirty ? job->compile_sequence : job->accepted_sequence);
+            fprintf(stderr,
+                    "latcd: timing job source=%s mode=%s status=%s "
+                    "wall_ms=%" PRIi64 " accepted_sequence=%" PRIu64
+                    " compile_sequence=%" PRIu64
+                    " published_sequence=%" PRIu64
+                    " input_keys=%" PRIi64 " delta_keys=%" PRIi64 "\n",
+                    job->source_key, mode, result ? "failed" : "ok",
+                    (g_get_monotonic_time() - job->batch_started_at_us) / 1000,
+                    job->accepted_sequence, job->compile_sequence,
+                    reported_published_sequence, compile_keys, delta_keys);
+        }
 
         pthread_mutex_lock(&service->lock);
         g_hash_table_remove(service->running_sources, job->source_key);

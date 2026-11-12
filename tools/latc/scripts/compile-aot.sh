@@ -21,6 +21,7 @@ cleanup()
 trap cleanup EXIT HUP INT TERM
 
 timing=${LATC_COMPILE_TIMING:-0}
+timing_source=${LATC_TRUSTED_SOURCE_SHA256:-unknown}
 if [ "$timing" -eq 1 ]; then
     timing_start=$(date +%s%N)
     timing_last=$timing_start
@@ -30,7 +31,7 @@ report_timing()
 {
     [ "$timing" -eq 1 ] || return 0
     timing_now=$(date +%s%N)
-    echo "latc: compile timing $1_ms=$(((timing_now - timing_last) / 1000000))" >&2
+    echo "latc: compile timing source=$timing_source $1_ms=$(((timing_now - timing_last) / 1000000))" >&2
     timing_last=$timing_now
 }
 
@@ -57,7 +58,7 @@ if [ -n "${LATC_NATIVE_IMAGE_OUT:-}" ]; then
     fi
     if [ "$timing" -eq 1 ]; then
         timing_now=$(date +%s%N)
-        echo "latc: compile timing total_ms=$(((timing_now - timing_start) / 1000000))" >&2
+        echo "latc: compile timing source=$timing_source total_ms=$(((timing_now - timing_start) / 1000000))" >&2
     fi
     exit 0
 fi
@@ -76,8 +77,8 @@ else
 fi
 report_timing final_bundle
 "$latc" inspect --json "$output"
-report_timing inspect
+report_timing part_inspect
 if [ "$timing" -eq 1 ]; then
     timing_now=$(date +%s%N)
-    echo "latc: compile timing total_ms=$(((timing_now - timing_start) / 1000000))" >&2
+    echo "latc: compile timing source=$timing_source total_ms=$(((timing_now - timing_start) / 1000000))" >&2
 fi

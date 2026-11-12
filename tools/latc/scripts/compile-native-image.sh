@@ -20,6 +20,20 @@ runner=$2
 guest=$3
 output=$4
 tbset=${5:-}
+timing=${LATC_COMPILE_TIMING:-0}
+timing_source=${LATC_TRUSTED_SOURCE_SHA256:-unknown}
+if [ "$timing" -eq 1 ]; then
+    timing_start=$(date +%s%N)
+    timing_last=$timing_start
+fi
+
+report_timing()
+{
+    [ "$timing" -eq 1 ] || return 0
+    timing_now=$(date +%s%N)
+    echo "latc: compile timing source=$timing_source $1_ms=$(((timing_now - timing_last) / 1000000))" >&2
+    timing_last=$timing_now
+}
 
 unset LATC_NATIVE_STATIC_CHECK
 if [ "$module" -eq 1 ] && [ -z "${LATC_TBSET_SELECTION+x}" ]; then
@@ -91,6 +105,7 @@ if [ "$module" -eq 1 ] && [ -z "$tbset" ]; then
     static_tbset=1
     tbset=$work/static.tbset
     "$latc" emit-static-tbset "$guest" -o "$tbset" >/dev/null
+    report_timing emit_static_tbset
 fi
 status=0
 case "${LATC_TBSET_SELECTION:-}" in
@@ -102,6 +117,7 @@ if [ "$planned" -eq 1 ]; then
     set --
     if [ "$static_tbset" -eq 1 ]; then set -- --static; fi
     "$latc" plan-tbset "$guest" "$tbset" "$plan" "$@"
+    report_timing plan
     "$latc" list-tbplan "$guest" "$plan" >"$work/parts"
     index=0
     paired=${LATC_NATIVE_BASE_MODULE:-}
@@ -112,6 +128,7 @@ if [ "$planned" -eq 1 ]; then
     if [ -n "$paired" ]; then
         "$latc" validate-native-base "$paired" "$LATC_NATIVE_BASE"
     fi
+    report_timing plan_prepare
     while read -r mode name; do
         case "$mode" in exact|exact-static) ;; *) exit 1 ;; esac
         case "$name" in required-*.tbset|static-*.tbset) ;; *) exit 1 ;; esac
@@ -150,6 +167,7 @@ if [ "$planned" -eq 1 ]; then
         mv "$image" "$work/level-$level.native"
         index=$((index + 1))
     done <"$work/parts"
+    report_timing translation_shards
     if [ "$status" -eq 0 ]; then
         for image in "$work"/level-*.native; do
             test -f "$image" || continue
@@ -171,8 +189,10 @@ if [ "$planned" -eq 1 ]; then
             fi
         fi
     fi
+    report_timing native_merge
 else
     compile_part "$tbset" "$output" "$work/root" || status=$?
+    report_timing native_compile
 fi
 if [ "$status" -ne 0 ]; then
     rm -f "$output"
@@ -186,3 +206,8 @@ if [ "$module" -eq 0 ]; then
     "$latc" mark-native-x86 "$output"
 fi
 "$latc" inspect-native --json "$output"
+report_timing native_inspect
+if [ "$timing" -eq 1 ]; then
+    timing_now=$(date +%s%N)
+    echo "latc: compile timing source=$timing_source native_total_ms=$(((timing_now - timing_start) / 1000000))" >&2
+fi

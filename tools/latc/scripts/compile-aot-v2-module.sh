@@ -17,6 +17,20 @@ guest=$3
 runtime_dir=$4
 output=$5
 tbset=${6:-}
+timing=${LATC_COMPILE_TIMING:-0}
+timing_source=${LATC_TRUSTED_SOURCE_SHA256:-unknown}
+if [ "$timing" -eq 1 ]; then
+    timing_start=$(date +%s%N)
+    timing_last=$timing_start
+fi
+
+report_timing()
+{
+    [ "$timing" -eq 1 ] || return 0
+    timing_now=$(date +%s%N)
+    echo "latc: compile timing source=$timing_source $1_ms=$(((timing_now - timing_last) / 1000000))" >&2
+    timing_last=$timing_now
+}
 if [ -z "${LATC_TBSET_SELECTION+x}" ]; then
     export LATC_TBSET_SELECTION=bounded
 fi
@@ -43,12 +57,14 @@ else
         "$work/module.latnative" >/dev/null
 fi
 native_image=$work/module.latnative
+report_timing native_image
 if [ -n "${LATC_NATIVE_BASE:-}" ] &&
    { [ -z "${LATC_NATIVE_BASE_MODULE:-}" ] || [ ! -d "$work/plan" ]; }; then
     "$latc" merge-native "$LATC_NATIVE_BASE" "$native_image" \
         -o "$work/merged.latnative"
     native_image=$work/merged.latnative
 fi
+report_timing module_base_merge
 if [ -n "${LATC_NATIVE_BASE:-}" ]; then
     "$script_dir/link-aot-v2-module.sh" "$latc" "$native_image" \
         "$runtime_dir" "$output"
@@ -59,21 +75,29 @@ else
     "$script_dir/link-aot-v2-module.sh" "$latc" "$native_image" \
         "$runtime_dir" "$output" "$guest"
 fi
+report_timing module_link
 if [ -d "$work/plan" ]; then
     "$latc" validate-tbplan-module "$guest" "$work/plan" "$output" || {
         rm -f "$output"
         exit 1
     }
 fi
+report_timing plan_validate
 if [ -n "${LATC_NATIVE_BASE_MODULE:-}" ]; then
     "$latc" validate-module-replacement "$LATC_NATIVE_BASE_MODULE" "$output" || {
         rm -f "$output"
         exit 1
     }
 fi
+report_timing replacement_validate
 if [ -n "${LATC_NATIVE_OUTPUT:-}" ]; then
     cp "$native_image" "$LATC_NATIVE_OUTPUT"
 fi
 if [ "${LATC_SKIP_FINAL_INSPECT:-0}" -ne 1 ]; then
     "$latc" inspect-module --json "$output"
+fi
+report_timing module_inspect
+if [ "$timing" -eq 1 ]; then
+    timing_now=$(date +%s%N)
+    echo "latc: compile timing source=$timing_source module_total_ms=$(((timing_now - timing_start) / 1000000))" >&2
 fi

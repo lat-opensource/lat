@@ -1034,8 +1034,12 @@ int do_generate_aot(int first_seg_in_lib, int end_seg_in_lib)
                 (uintptr_t)p_insn - (uintptr_t)p_header);
         if (getenv("LATC_COMPILE_TIMING")) {
             uint64_t finished = latc_monotonic_ns();
+            const char *timing_source =
+                getenv("LATC_TRUSTED_SOURCE_SHA256");
+            if (!timing_source || !*timing_source) timing_source = "unknown";
             fprintf(stderr,
-                    "latc: compile timing aot_prepare_ms=%llu native_export_ms=%llu\n",
+                    "latc: compile timing source=%s aot_prepare_ms=%llu "
+                    "native_export_ms=%llu\n", timing_source,
                     (unsigned long long)((export_started - aot_started) /
                                          1000000),
                     (unsigned long long)((finished - export_started) /
