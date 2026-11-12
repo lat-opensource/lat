@@ -7,6 +7,8 @@
 #include "latc-build-id.h"
 #include "latc-bundle-loader.h"
 #include "latx-config.h"
+#include "lat-translation-config.h"
+#include "pe-image.h"
 #include "translate.h"
 #include "crypto/aes.h"
 #include "../translator/tr-vpaes.h"
@@ -154,6 +156,13 @@ static bool guest_executable_address(const GByteArray *guest, uint64_t pc,
         return false;
     }
     pc -= load_bias;
+    if (guest->len >= 2 && !memcmp(guest->data, "MZ", 2)) {
+        LatPeImageV2 image;
+        return !lat_pe_image_parse_v2(guest->data, guest->len, &image, NULL, 0) &&
+               pc >= image.preferred_base &&
+               lat_pe_image_exec_offset_v2(&image, pc - image.preferred_base,
+                                           NULL, NULL);
+    }
     const Elf64_Ehdr *elf = (const void *)guest->data;
     const Elf64_Phdr *program_headers =
         (const void *)(guest->data + elf->e_phoff);
@@ -272,11 +281,41 @@ static int copy_guest(const char *path, GByteArray **guest,
     gchar *data = NULL;
     gsize size = 0;
     GError *error = NULL;
+    char original_pe[64];
+    int pe_fd = latc_bundle_pe_source_fd();
+    if (pe_fd >= 0) {
+        snprintf(original_pe, sizeof(original_pe), "/proc/self/fd/%d", pe_fd);
+        path = original_pe;
+    }
     if (!g_file_get_contents(path, &data, &size, &error)) {
         fprintf(stderr, "latc: cannot read native guest %s: %s\n", path,
                 error ? error->message : "unknown error");
         g_clear_error(&error);
         return -1;
+    }
+    if (size >= 2 && !memcmp(data, "MZ", 2)) {
+        LatPeImageV2 image;
+        if (pe_fd < 0 || lat_pe_image_parse_v2(data, size, &image, NULL, 0)) {
+            fprintf(stderr, "latc: invalid original PE native source\n");
+            g_free(data);
+            return -1;
+        }
+        GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+        uint8_t actual[32];
+        gsize digest_size = sizeof(actual);
+        g_checksum_update(sum, (const guchar *)data, size);
+        g_checksum_get_digest(sum, actual, &digest_size);
+        g_checksum_free(sum);
+        if (digest_verified && memcmp(actual, digest, sizeof(actual))) {
+            fprintf(stderr, "latc: original PE source identity changed\n");
+            g_free(data);
+            return -1;
+        }
+        memcpy(digest, actual, sizeof(actual));
+        *entry = image.preferred_base + image.entry_rva;
+        *base = image.preferred_base;
+        *guest = g_byte_array_new_take((guint8 *)data, size);
+        return 0;
     }
     if (size < sizeof(Elf64_Ehdr)) {
         fprintf(stderr, "latc: native guest is not ELF64\n");
@@ -329,6 +368,11 @@ static int find_guest_load_bias(const GByteArray *guest,
                                 const aot_segment *segments,
                                 uint64_t *load_bias)
 {
+    if (guest->len >= 2 && !memcmp(guest->data, "MZ", 2)) {
+        /* The PE compilation worker has only a fixed-base load view. */
+        *load_bias = 0;
+        return 0;
+    }
     const Elf64_Ehdr *elf = (const void *)guest->data;
     if (elf->e_type == ET_EXEC) {
         *load_bias = 0;
@@ -1123,6 +1167,7 @@ int latc_native_export(const char *path, const char *guest_path,
     uint64_t guest_base = 0;
     uint64_t guest_load_bias = 0;
     uint8_t guest_digest[32];
+    g_autoptr(GBytes) pe_config = NULL;
     int result = -1;
 
     if (!path || !*path || !guest_path || !header || !segments || !tbs ||
@@ -1468,14 +1513,19 @@ int latc_native_export(const char *path, const char *guest_path,
     memcpy(native_header.magic, LAT_NATIVE_IMAGE_MAGIC, 8);
     native_header.version = LAT_NATIVE_IMAGE_VERSION;
     native_header.header_size = sizeof(native_header);
+    bool pe = guest->len >= 2 && !memcmp(guest->data, "MZ", 2);
     const Elf64_Ehdr *guest_elf = (const void *)guest->data;
-    native_header.flags = (guest_elf->e_type == ET_DYN ?
+    native_header.flags = (!pe && guest_elf->e_type == ET_DYN ?
                                LAT_NATIVE_IMAGE_PIE : 0) |
                           LAT_NATIVE_IMAGE_NEEDS_FALLBACK |
                           LAT_NATIVE_IMAGE_LBT | LAT_NATIVE_IMAGE_LSX |
                           LAT_NATIVE_IMAGE_NO_PRECISE_SIGNAL_MAP;
     if (latx_translation_config_native_replay_digest(
             native_header.translation_config_sha256)) {
+        if (pe) {
+            fprintf(stderr, "latc: PE export does not authorize configuration replay\n");
+            goto out;
+        }
         native_header.flags |= LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED;
         GBytes *config = latx_translation_config_native_replay_bytes();
         gsize size = g_bytes_get_size(config);
@@ -1485,6 +1535,25 @@ int latc_native_export(const char *path, const char *guest_path,
         }
         native_header.translation_config_projection = 1;
         native_header.translation_config_size = size;
+    } else if (pe) {
+        LatTranslationConfig config;
+        char error[256];
+        latx_translation_config_capture(thread_cpu->env_ptr,
+                                        thread_cpu->tcg_cflags, &config);
+        /* Legacy AOT is enabled only to record native relocations. */
+        config.values[LAT_CONFIG_LEGACY_AOT] = 0;
+        if (!config.values[LAT_CONFIG_PARALLEL] ||
+            lat_translation_config_encode(&config, &pe_config, error, sizeof(error)) ||
+            lat_translation_config_digest(&config,
+                native_header.translation_config_sha256, error, sizeof(error)) ||
+            g_bytes_get_size(pe_config) > LAT_NATIVE_CONFIG_CAPACITY) {
+            fprintf(stderr, "latc: cannot record PE worker effective configuration\n");
+            goto out;
+        }
+        native_header.flags |= LAT_NATIVE_IMAGE_PE_CONFIG;
+        native_header.translation_config_projection =
+            LAT_NATIVE_CONFIG_PROJECTION_PE_FIXED_BASE;
+        native_header.translation_config_size = g_bytes_get_size(pe_config);
     }
     native_header.guest_entry = guest_entry;
     native_header.preferred_guest_base = guest_base;
@@ -1557,7 +1626,8 @@ int latc_native_export(const char *path, const char *guest_path,
         goto write_error;
     }
     if (native_header.translation_config_size) {
-        GBytes *config = latx_translation_config_native_replay_bytes();
+        GBytes *config = pe ? pe_config :
+                            latx_translation_config_native_replay_bytes();
         gsize size;
         const void *data = g_bytes_get_data(config, &size);
         if (fwrite(data, size, 1, output) != 1) goto write_error;

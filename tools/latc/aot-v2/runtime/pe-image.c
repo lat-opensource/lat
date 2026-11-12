@@ -1,0 +1,190 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include "pe-image.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+enum {
+    PE_AMD64 = 0x8664,
+    PE_EXECUTABLE_IMAGE = 0x0002,
+    PE32_PLUS = 0x20b,
+    PE_SECTION_SIZE = 40,
+    PE_OPTIONAL_PREFIX_SIZE = 112,
+};
+
+typedef bool (*PeRead)(const void *source, void *buffer, size_t size,
+                       uint64_t offset);
+
+static uint16_t le16(const uint8_t *p)
+{
+    return (uint16_t)p[0] | (uint16_t)p[1] << 8;
+}
+
+static uint32_t le32(const uint8_t *p)
+{
+    return (uint32_t)le16(p) | (uint32_t)le16(p + 2) << 16;
+}
+
+static uint64_t le64(const uint8_t *p)
+{
+    return (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32;
+}
+
+static int invalid(char *error, size_t error_size, const char *message)
+{
+    if (error && error_size) {
+        snprintf(error, error_size, "%s", message);
+    }
+    errno = ENOEXEC;
+    return -1;
+}
+
+static bool overlaps(uint64_t a, uint64_t as, uint64_t b, uint64_t bs)
+{
+    return as && bs && a < b + bs && b < a + as;
+}
+
+static int parse_image(const void *source, uint64_t size, PeRead read,
+                       LatPeImageV2 *image, char *error, size_t error_size)
+{
+    uint8_t dos[64], nt[24], optional[PE_OPTIONAL_PREFIX_SIZE];
+    if (!source || !image || size < sizeof(dos) ||
+        !read(source, dos, sizeof(dos), 0) || memcmp(dos, "MZ", 2)) {
+        return invalid(error, error_size, "missing PE DOS header");
+    }
+    LatPeImageV2 result = { .nt_offset = le32(dos + 0x3c) };
+    uint64_t optional_offset = (uint64_t)result.nt_offset + sizeof(nt);
+    if (result.nt_offset < sizeof(dos) || optional_offset > size ||
+        !read(source, nt, sizeof(nt), result.nt_offset)) {
+        return invalid(error, error_size, "truncated PE header");
+    }
+    if (memcmp(nt, "PE\0\0", 4) || le16(nt + 4) != PE_AMD64 ||
+        !(le16(nt + 22) & PE_EXECUTABLE_IMAGE)) {
+        return invalid(error, error_size, "unsupported PE machine or image");
+    }
+    result.section_count = le16(nt + 6);
+    uint16_t optional_size = le16(nt + 20);
+    uint64_t table_offset = optional_offset + optional_size;
+    uint64_t table_end = table_offset + result.section_count * PE_SECTION_SIZE;
+    if (!result.section_count || result.section_count > LAT_PE_MAX_SECTIONS ||
+        optional_size < sizeof(optional) || table_end > size) {
+        return invalid(error, error_size, "invalid PE32+ header bounds");
+    }
+    if (!read(source, optional, sizeof(optional), optional_offset) ||
+        le16(optional) != PE32_PLUS ||
+        le32(optional + 108) > (optional_size - sizeof(optional)) / 8) {
+        return invalid(error, error_size, "invalid PE32+ optional header");
+    }
+    result.entry_rva = le32(optional + 16);
+    result.preferred_base = le64(optional + 24);
+    result.image_size = le32(optional + 56);
+    result.header_size = le32(optional + 60);
+    if (table_end > result.header_size || result.header_size > size ||
+        result.header_size > result.image_size ||
+        result.entry_rva >= result.image_size ||
+        result.preferred_base > UINT64_MAX - result.image_size) {
+        return invalid(error, error_size, "invalid PE image bounds");
+    }
+    uint8_t table[LAT_PE_MAX_SECTIONS * PE_SECTION_SIZE];
+    if (!read(source, table, table_end - table_offset, table_offset)) {
+        return invalid(error, error_size, "truncated PE section table");
+    }
+    for (uint16_t i = 0; i < result.section_count; i++) {
+        const uint8_t *entry = table + i * PE_SECTION_SIZE;
+        LatPeSectionV2 *section = &result.sections[i];
+        *section = (LatPeSectionV2) {
+            .rva = le32(entry + 12), .virtual_size = le32(entry + 8),
+            .raw_offset = le32(entry + 20), .raw_size = le32(entry + 16),
+            .characteristics = le32(entry + 36),
+        };
+        if (!section->virtual_size) section->virtual_size = section->raw_size;
+        if ((section->virtual_size &&
+             (section->rva < result.header_size ||
+              (uint64_t)section->rva + section->virtual_size > result.image_size)) ||
+            (section->raw_size &&
+             (section->raw_offset < result.header_size ||
+              (uint64_t)section->raw_offset + section->raw_size > size))) {
+            return invalid(error, error_size, "invalid PE section bounds");
+        }
+        for (uint16_t j = 0; j < i; j++) {
+            const LatPeSectionV2 *previous = &result.sections[j];
+            if (overlaps(section->rva, section->virtual_size,
+                         previous->rva, previous->virtual_size) ||
+                overlaps(section->raw_offset, section->raw_size,
+                         previous->raw_offset, previous->raw_size)) {
+                return invalid(error, error_size, "overlapping PE sections");
+            }
+        }
+    }
+    *image = result;
+    return 0;
+}
+
+static bool read_memory(const void *source, void *buffer, size_t size,
+                        uint64_t offset)
+{
+    memcpy(buffer, (const uint8_t *)source + offset, size);
+    return true;
+}
+
+static bool read_fd(const void *source, void *buffer, size_t size,
+                    uint64_t offset)
+{
+    int fd = *(const int *)source;
+    uint8_t *bytes = buffer;
+    while (size) {
+        ssize_t count = pread(fd, bytes, size, (off_t)offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        bytes += count;
+        size -= count;
+        offset += count;
+    }
+    return true;
+}
+
+bool lat_pe_image_has_magic_fd_v2(int fd)
+{
+    uint8_t magic[2];
+    return read_fd(&fd, magic, sizeof(magic), 0) && !memcmp(magic, "MZ", 2);
+}
+
+int lat_pe_image_parse_v2(const void *data, size_t size, LatPeImageV2 *image,
+                         char *error, size_t error_size)
+{
+    return parse_image(data, size, read_memory, image, error, error_size);
+}
+
+int lat_pe_image_read_fd_v2(int fd, LatPeImageV2 *image,
+                            char *error, size_t error_size)
+{
+    struct stat status;
+    if (fstat(fd, &status) || !S_ISREG(status.st_mode) ||
+        status.st_size < 0) {
+        return invalid(error, error_size, "cannot read PE image");
+    }
+    return parse_image(&fd, status.st_size, read_fd, image, error, error_size);
+}
+
+bool lat_pe_image_exec_offset_v2(const LatPeImageV2 *image, uint64_t rva,
+                                 uint64_t *offset, size_t *available)
+{
+    if (!image) return false;
+    for (uint16_t i = 0; i < image->section_count; i++) {
+        const LatPeSectionV2 *section = &image->sections[i];
+        uint32_t size = lat_pe_section_exec_size_v2(section);
+        if (rva >= section->rva && rva - section->rva < size) {
+            uint64_t delta = rva - section->rva;
+            if (offset) *offset = section->raw_offset + delta;
+            if (available) *available = size - delta;
+            return true;
+        }
+    }
+    return false;
+}

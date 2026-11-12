@@ -13,6 +13,7 @@
 #include "module-inspect.h"
 #include "latc-build-id.h"
 #include "lat-translation-config.h"
+#include "pe-image.h"
 
 #include <errno.h>
 #include <elf.h>
@@ -32,7 +33,7 @@ static void usage(const char *name)
     fprintf(stderr, "usage:\n"
             "  %s analyze [--json] X86_ELF\n"
             "  %s emit-static-tbset X86_ELF -o FILE\n"
-            "  %s compile X86_ELF -o OUTPUT --runner RUNNER [--tbset FILE]"
+            "  %s compile X86_IMAGE -o OUTPUT --runner RUNNER [--tbset FILE]"
             " [--tbset-ignore-outside-exec] [--aot FILE]\n"
             "  %s inspect [--json] BUNDLE\n", name, name, name, name);
     fprintf(stderr, "  %s inspect-native [--json] IMAGE\n", name);
@@ -44,10 +45,10 @@ static void usage(const char *name)
     fprintf(stderr, "  %s audit-native-tu-references IMAGE\n", name);
     fprintf(stderr, "  %s audit-native-tu-execution IMAGE\n", name);
     fprintf(stderr, "  %s emit-aot-v2 NATIVE_IMAGE OUTPUT_DIRECTORY"
-                    " [X86_ELF [TBSET]]\n",
+                    " [X86_IMAGE [TBSET]]\n",
             name);
     fprintf(stderr,
-            "  %s compile-module X86_ELF -o MODULE --runner RUNNER"
+            "  %s compile-module X86_IMAGE -o MODULE --runner RUNNER"
             " --runtime-dir DIRECTORY [--tbset FILE [--static-tbset]]\n",
             name);
     fprintf(stderr, "  %s inspect-module [--json] MODULE\n", name);
@@ -871,8 +872,16 @@ int main(int argc, char **argv)
             CfgProgram program;
             CfgAnalyzeOptions options = {.resolve_jump_tables = true};
             uint8_t digest[32];
-            if (cfg_analyze_elf(argv[4], &options, &program,
-                                error, sizeof(error)) ||
+            const char *selection = getenv("LATC_TBSET_SELECTION");
+            bool exact = argc == 6 && selection && !strcmp(selection, "exact");
+            int fd = exact ? open(argv[4], O_RDONLY | O_CLOEXEC) : -1;
+            bool pe = fd >= 0 && lat_pe_image_has_magic_fd_v2(fd);
+            if (fd >= 0) close(fd);
+            int analyze_result = pe ?
+                cfg_load_exec_ranges(argv[4], &program, error, sizeof(error)) :
+                cfg_analyze_elf(argv[4], &options, &program,
+                                error, sizeof(error));
+            if (analyze_result ||
                 (argc == 5 && file_digest(argv[4], digest,
                                           error, sizeof(error)))) {
                 fprintf(stderr, "latc: %s\n", error);

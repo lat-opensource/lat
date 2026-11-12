@@ -50,6 +50,8 @@ def main() -> int:
             "linux-user/latc-aot-v2-runner.c",
             "linux-user/guest-pe-map.c",
             "linux-user/guest-pe-map.h",
+            "linux-user/pe-image.c",
+            "linux-user/pe-image.h",
             "util/rcu.c",
             "include/qemu/rcu.h",
             "accel/tcg/cpu-exec.c",
@@ -73,6 +75,8 @@ def main() -> int:
             "  'key-journal.c',\n") == 1
         assert (staging / "linux-user/meson.build").read_text().count(
             "  'guest-pe-map.c',\n") == 1
+        assert (staging / "linux-user/meson.build").read_text().count(
+            "  'pe-image.c',\n") == 1
         assert prepare(script, staging).returncode == 0
         assert (staging / "target/i386/latx/meson.build").read_text() == build_text
         assert (staging / "linux-user/meson.build").read_text().count(

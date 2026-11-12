@@ -19,6 +19,8 @@ _Static_assert((unsigned int)LAT_NATIVE_PC_MAP_DYNAMIC_STATE ==
 _Static_assert((unsigned int)LAT_NATIVE_PC_MAP_STACK_POINTER_DELTA ==
                (unsigned int)LAT_AOT_PC_MAP_STACK_POINTER_DELTA,
                "native and AOT stack delta flags differ");
+_Static_assert(LAT_NATIVE_CONFIG_CAPACITY <= LAT_AOT_V2_PE_CONFIG_CAPACITY,
+               "native configuration does not fit the PE module symbol");
 
 /*
  * Room reserved for one cross-shard fallback stub: build the absolute
@@ -1912,6 +1914,7 @@ static void print_bytes(FILE *file, const uint8_t bytes[32])
 }
 
 static int emit_metadata(const char *path, const ModulePack *pack,
+                         const uint8_t *pe_config,
                          char *error, size_t error_size)
 {
     FILE *file = fopen(path, "w");
@@ -1965,6 +1968,24 @@ static int emit_metadata(const char *path, const ModulePack *pack,
         "lat_aot_generated_tbs_begin,lat_aot_generated_tbs_end,"
         "lat_aot_generated_maps_begin,lat_aot_generated_maps_end,"
         "lat_aot_generated_slots_begin,lat_aot_generated_slots_end};\n");
+    if (pe_config) {
+        fprintf(file,
+            "__attribute__((visibility(\"default\"),"
+            "section(\".rodata.lat.pe.config\"),used))\n"
+            "const LatAotPeConfigV2 " LAT_AOT_V2_PE_CONFIG_SYMBOL " = {\n"
+            "    .magic = LAT_AOT_V2_PE_CONFIG_MAGIC,\n"
+            "    .version = LAT_AOT_V2_PE_CONFIG_VERSION,\n"
+            "    .encoded_size = %u,\n"
+            "    .preferred_base = UINT64_C(0x%llx),\n"
+            "    .encoded = {",
+            pack->header->translation_config_size,
+            (unsigned long long)pack->header->preferred_guest_base);
+        for (uint32_t i = 0; i < pack->header->translation_config_size; i++) {
+            fprintf(file, "%s0x%02x,", i % 12 ? " " : "\n        ",
+                    pe_config[i]);
+        }
+        fprintf(file, "\n    },\n};\n");
+    }
     int result = 0;
     if (fclose(file)) {
         result = fail(error, error_size, "cannot close %s", path);
@@ -2766,10 +2787,13 @@ static int emit_module_sources(const char *native_image,
         char *text_path = g_build_filename(output_directory, "text.bin", NULL);
         char *metadata_path = g_build_filename(output_directory, "module.c", NULL);
         char *assembly_path = g_build_filename(output_directory, "module.S", NULL);
+        const uint8_t *pe_config = header->flags & LAT_NATIVE_IMAGE_PE_CONFIG ?
+            (const uint8_t *)image + image_size -
+                header->translation_config_size : NULL;
         if (write_all(text_path, pack.code, header->code_size,
                       error, error_size) ||
             emit_tables(output_directory, &pack, error, error_size) ||
-            emit_metadata(metadata_path, &pack, error, error_size) ||
+            emit_metadata(metadata_path, &pack, pe_config, error, error_size) ||
             emit_assembly(assembly_path, &pack, error, error_size)) {
             result = -1;
         }

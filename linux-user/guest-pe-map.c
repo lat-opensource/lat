@@ -3,6 +3,7 @@
 #endif
 
 #include "guest-pe-map.h"
+#include "pe-image.h"
 
 #include <errno.h>
 #include <glib.h>
@@ -11,45 +12,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define PE_AMD64 0x8664
-#define PE32_PLUS 0x20b
-#define PE_EXECUTABLE_IMAGE 0x0002
-#define PE_SECTION_EXECUTE 0x20000000
-#define PE_SECTION_SIZE 40
-#define PE_OPTIONAL_PREFIX_SIZE 112
-
-typedef struct PeSection {
-    uint32_t rva;
-    uint32_t virtual_size;
-    uint32_t raw_offset;
-    uint32_t raw_size;
-    uint32_t characteristics;
-} PeSection;
+_Static_assert(LAT_GUEST_PE_MAX_EXEC_RANGES >= LAT_PE_MAX_SECTIONS,
+               "PE mapping can include every executable section");
 
 struct LatGuestPeTrackerV2 {
     GArray *ranges;
 };
-
-static uint16_t read_le16(const uint8_t *data)
-{
-    uint16_t value;
-    memcpy(&value, data, sizeof(value));
-    return GUINT16_FROM_LE(value);
-}
-
-static uint32_t read_le32(const uint8_t *data)
-{
-    uint32_t value;
-    memcpy(&value, data, sizeof(value));
-    return GUINT32_FROM_LE(value);
-}
-
-static uint64_t read_le64(const uint8_t *data)
-{
-    uint64_t value;
-    memcpy(&value, data, sizeof(value));
-    return GUINT64_FROM_LE(value);
-}
 
 static int invalid(char *error, size_t error_size, const char *message)
 {
@@ -106,53 +74,6 @@ static bool digest_file(int fd, const struct stat *before, uint8_t digest[32])
            before->st_ctim.tv_nsec == after.st_ctim.tv_nsec;
 }
 
-static bool overlaps(uint64_t start1, uint64_t size1,
-                     uint64_t start2, uint64_t size2)
-{
-    return size1 && size2 && start1 < start2 + size2 && start2 < start1 + size1;
-}
-
-static bool read_sections(int fd, uint64_t table_offset, uint16_t count,
-                          uint64_t file_size, uint32_t header_size,
-                          uint32_t image_size, PeSection *sections)
-{
-    uint8_t table[LAT_GUEST_PE_MAX_EXEC_RANGES * PE_SECTION_SIZE];
-    if (!read_at(fd, table, count * PE_SECTION_SIZE, table_offset)) {
-        return false;
-    }
-    for (uint16_t i = 0; i < count; i++) {
-        const uint8_t *entry = table + i * PE_SECTION_SIZE;
-        PeSection *section = &sections[i];
-        *section = (PeSection) {
-            .rva = read_le32(entry + 12),
-            .virtual_size = read_le32(entry + 8),
-            .raw_offset = read_le32(entry + 20),
-            .raw_size = read_le32(entry + 16),
-            .characteristics = read_le32(entry + 36),
-        };
-        if (!section->virtual_size) {
-            section->virtual_size = section->raw_size;
-        }
-        if ((section->virtual_size &&
-             (section->rva < header_size ||
-              (uint64_t)section->rva + section->virtual_size > image_size)) ||
-            (section->raw_size &&
-             (section->raw_offset < header_size ||
-              (uint64_t)section->raw_offset + section->raw_size > file_size))) {
-            return false;
-        }
-        for (uint16_t j = 0; j < i; j++) {
-            if (overlaps(section->rva, section->virtual_size,
-                         sections[j].rva, sections[j].virtual_size) ||
-                overlaps(section->raw_offset, section->raw_size,
-                         sections[j].raw_offset, sections[j].raw_size)) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
 int lat_guest_pe_inspect_mapping_v2(int fd, uint64_t guest_start,
                                     uint64_t mapping_size, uint64_t file_offset,
                                     LatGuestPeInfoV2 *info,
@@ -164,52 +85,24 @@ int lat_guest_pe_inspect_mapping_v2(int fd, uint64_t guest_start,
     }
 
     struct stat status;
-    uint8_t dos[64], nt[24], optional[PE_OPTIONAL_PREFIX_SIZE];
-    if (fstat(fd, &status) || !S_ISREG(status.st_mode) ||
-        status.st_size < (off_t)sizeof(dos) ||
-        !read_at(fd, dos, sizeof(dos), 0) || memcmp(dos, "MZ", 2)) {
+    if (fstat(fd, &status) || !S_ISREG(status.st_mode) || status.st_size < 0) {
         return invalid(error, error_size, "mapping has no PE DOS header");
     }
-    uint64_t file_size = status.st_size;
-    LatGuestPeInfoV2 output = { .nt_offset = read_le32(dos + 0x3c) };
-    uint64_t optional_offset = (uint64_t)output.nt_offset + sizeof(nt);
-    if (output.nt_offset < sizeof(dos) || optional_offset > file_size ||
-        !read_at(fd, nt, sizeof(nt), output.nt_offset) ||
-        memcmp(nt, "PE\0\0", 4) || read_le16(nt + 4) != PE_AMD64 ||
-        !(read_le16(nt + 22) & PE_EXECUTABLE_IMAGE)) {
-        return invalid(error, error_size, "mapping is not an AMD64 PE image");
+    LatPeImageV2 image;
+    if (lat_pe_image_read_fd_v2(fd, &image, error, error_size)) {
+        return -1;
     }
-    uint16_t section_count = read_le16(nt + 6);
-    uint16_t optional_size = read_le16(nt + 20);
-    uint64_t table_offset = optional_offset + optional_size;
-    uint64_t table_end = table_offset + section_count * PE_SECTION_SIZE;
-    if (!section_count || section_count > LAT_GUEST_PE_MAX_EXEC_RANGES ||
-        optional_size < sizeof(optional) || table_end > file_size ||
-        !read_at(fd, optional, sizeof(optional), optional_offset) ||
-        read_le16(optional) != PE32_PLUS ||
-        read_le32(optional + 108) > (optional_size - sizeof(optional)) / 8) {
-        return invalid(error, error_size, "invalid PE32+ headers");
-    }
-    output.entry_rva = read_le32(optional + 16);
-    output.preferred_base = read_le64(optional + 24);
-    output.image_size = read_le32(optional + 56);
-    uint32_t header_size = read_le32(optional + 60);
-    PeSection sections[LAT_GUEST_PE_MAX_EXEC_RANGES];
-    if (table_end > header_size || header_size > file_size ||
-        header_size > output.image_size || output.entry_rva >= output.image_size ||
-        output.preferred_base > UINT64_MAX - output.image_size ||
-        !read_sections(fd, table_offset, section_count, file_size, header_size,
-                       output.image_size, sections)) {
-        return invalid(error, error_size, "invalid PE image or section bounds");
-    }
+    LatGuestPeInfoV2 output = {
+        .nt_offset = image.nt_offset,
+        .entry_rva = image.entry_rva,
+        .preferred_base = image.preferred_base,
+        .image_size = image.image_size,
+    };
 
     uint64_t file_end = file_offset + mapping_size;
-    for (uint16_t i = 0; i < section_count; i++) {
-        const PeSection *section = &sections[i];
-        if (!(section->characteristics & PE_SECTION_EXECUTE)) {
-            continue;
-        }
-        uint64_t code_size = MIN(section->raw_size, section->virtual_size);
+    for (uint16_t i = 0; i < image.section_count; i++) {
+        const LatPeSectionV2 *section = &image.sections[i];
+        uint64_t code_size = lat_pe_section_exec_size_v2(section);
         uint64_t begin = MAX(file_offset, section->raw_offset);
         uint64_t end = MIN(file_end, section->raw_offset + code_size);
         if (begin >= end) {

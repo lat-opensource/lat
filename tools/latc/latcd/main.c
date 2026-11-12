@@ -7,6 +7,7 @@
 #include "lat-tb-key-set.h"
 #include "latc-build-id.h"
 #include "module-inspect.h"
+#include "pe-image.h"
 #include "precompile.h"
 #include "journal-store.h"
 
@@ -529,6 +530,16 @@ static int validate_x86_elf(int fd, uint64_t file_size, char *error,
     return 0;
 }
 
+static int validate_x86_source(int fd, uint64_t size, char *error,
+                               size_t error_size)
+{
+    if (lat_pe_image_has_magic_fd_v2(fd)) {
+        LatPeImageV2 image;
+        return lat_pe_image_read_fd_v2(fd, &image, error, error_size);
+    }
+    return validate_x86_elf(fd, size, error, error_size);
+}
+
 static int metadata_equal(const struct stat *before, const struct stat *after)
 {
     return before->st_dev == after->st_dev &&
@@ -553,7 +564,7 @@ static int snapshot_source(int source_fd, const char *temporary_dir,
         return fail(error, error_size,
                     "source descriptor must be a bounded read-only regular file");
     }
-    if (validate_x86_elf(source_fd, before.st_size, error, error_size)) {
+    if (validate_x86_source(source_fd, before.st_size, error, error_size)) {
         return -1;
     }
     char *path = g_build_filename(temporary_dir, "source-XXXXXX", NULL);
@@ -633,7 +644,7 @@ static int hash_source(int source_fd, uint64_t max_input, uint8_t digest[32],
         return fail(error, error_size,
                     "source descriptor must be a bounded read-only regular file");
     }
-    if (validate_x86_elf(source_fd, before.st_size, error, error_size)) {
+    if (validate_x86_source(source_fd, before.st_size, error, error_size)) {
         return -1;
     }
     GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
@@ -729,63 +740,72 @@ static int snapshot_tbset(int tbset_fd, const char *source_path,
                     "TB set descriptor must be a bounded read-only regular file");
     }
     int source_fd = open(source_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    Elf64_Ehdr header;
-    if (source_fd < 0 ||
-        pread(source_fd, &header, sizeof(header), 0) != sizeof(header) ||
-        header.e_phentsize != sizeof(Elf64_Phdr) || !header.e_phnum ||
-        header.e_phnum > 4096) {
-        if (source_fd >= 0) close(source_fd);
-        return fail(error, error_size, "cannot validate TB set source ELF");
+    if (source_fd < 0) {
+        return fail(error, error_size, "cannot open TB set source");
     }
-    size_t phdr_size = header.e_phnum * sizeof(Elf64_Phdr);
-    Elf64_Phdr *phdrs = g_malloc(phdr_size);
-    if (!phdrs || pread(source_fd, phdrs, phdr_size, header.e_phoff) !=
-                  (ssize_t)phdr_size) {
-        g_free(phdrs);
-        close(source_fd);
-        return fail(error, error_size, "cannot read TB set source segments");
-    }
-    close(source_fd);
+    LatPeImageV2 pe_image;
+    bool pe = lat_pe_image_has_magic_fd_v2(source_fd);
+    Elf64_Ehdr header = {0};
+    g_autofree Elf64_Phdr *phdrs = NULL;
     uint64_t load_base = UINT64_MAX;
-    for (uint16_t i = 0; i < header.e_phnum; i++) {
-        if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_memsz &&
-            phdrs[i].p_vaddr < load_base) {
-            load_base = phdrs[i].p_vaddr;
+    if (pe) {
+        int result = lat_pe_image_read_fd_v2(source_fd, &pe_image,
+                                              error, error_size);
+        close(source_fd);
+        if (result) {
+            return -1;
         }
-    }
-    if (load_base == UINT64_MAX) {
-        g_free(phdrs);
-        return fail(error, error_size,
-                    "TB set source ELF has no loadable segments");
+    } else {
+        if (pread(source_fd, &header, sizeof(header), 0) != sizeof(header) ||
+            header.e_phentsize != sizeof(Elf64_Phdr) || !header.e_phnum ||
+            header.e_phnum > 4096) {
+            close(source_fd);
+            return fail(error, error_size, "cannot validate TB set source ELF");
+        }
+        size_t phdr_size = header.e_phnum * sizeof(Elf64_Phdr);
+        phdrs = g_malloc(phdr_size);
+        ssize_t count = pread(source_fd, phdrs, phdr_size, header.e_phoff);
+        close(source_fd);
+        if (count != (ssize_t)phdr_size) {
+            return fail(error, error_size, "cannot read TB set source segments");
+        }
+        for (uint16_t i = 0; i < header.e_phnum; i++) {
+            if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_memsz &&
+                phdrs[i].p_vaddr < load_base) {
+                load_base = phdrs[i].p_vaddr;
+            }
+        }
+        if (load_base == UINT64_MAX) {
+            return fail(error, error_size,
+                        "TB set source ELF has no loadable segments");
+        }
     }
 
     LatTbKeySet set;
     if (lat_tb_key_set_read_fd(tbset_fd, source_digest, &set,
                                error, error_size)) {
-        g_free(phdrs);
         return -1;
     }
     for (size_t record = 0; record < set.count; record++) {
         uint64_t rva = set.keys[record].guest_rva;
-        int executable = 0;
-        for (uint16_t i = 0; i < header.e_phnum; i++) {
+        bool executable = pe && lat_pe_image_exec_offset_v2(&pe_image, rva,
+                                                             NULL, NULL);
+        for (uint16_t i = 0; !pe && i < header.e_phnum; i++) {
             uint64_t segment_rva = phdrs[i].p_vaddr - load_base;
             if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_X) &&
                 phdrs[i].p_vaddr >= load_base && rva >= segment_rva &&
                 rva - segment_rva < phdrs[i].p_memsz) {
-                executable = 1;
+                executable = true;
                 break;
             }
         }
         if (!executable) {
             lat_tb_key_set_destroy(&set);
-            g_free(phdrs);
             return fail(error, error_size,
                         "TB key record %zu is outside executable segments",
                         record);
         }
     }
-    g_free(phdrs);
     char *path = g_build_filename(temporary_dir, "tbset-XXXXXX", NULL);
     int output_fd = g_mkstemp_full(path, O_RDWR | O_CLOEXEC, 0600);
     if (output_fd < 0) {
@@ -1059,6 +1079,18 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (validate_toolchain(config, error, error_size)) {
         return -1;
     }
+    int fd = open(source, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return fail(error, error_size, "cannot open compiler input: %s",
+                    strerror(errno));
+    }
+    bool pe = lat_pe_image_has_magic_fd_v2(fd);
+    close(fd);
+    const char *pe_target_config = pe ? getenv("LATC_PE_TARGET_CONFIG") : NULL;
+    if (pe && (!tbset || static_tbset || !pe_target_config || !*pe_target_config)) {
+        return fail(error, error_size,
+                    "PE compilation requires observed keys and LATC_PE_TARGET_CONFIG");
+    }
     const char *arguments[] = {
         config->compiler, "compile-module", source,
         "-o", output, "--runner", config->runner,
@@ -1113,10 +1145,12 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     char *closure_environment = g_strdup_printf(
         "LATC_TBSET_CLOSURE_LIMIT=%s", closure_limit);
-    const char *selection = getenv("LATC_TBSET_SELECTION");
+    const char *selection = pe ? "exact" : getenv("LATC_TBSET_SELECTION");
     char *selection_environment = g_strdup_printf("LATC_TBSET_SELECTION=%s",
         selection && *selection ? selection : "bounded");
-    const char *environment[18];
+    g_autofree char *pe_config_environment = pe ?
+        g_strdup_printf("LATC_PE_TARGET_CONFIG=%s", pe_target_config) : NULL;
+    const char *environment[19];
     size_t environment_count = 0;
     environment[environment_count++] = "PATH=/usr/bin:/bin";
     environment[environment_count++] = "LANG=C";
@@ -1136,6 +1170,9 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     environment[environment_count++] = closure_environment;
     environment[environment_count++] = selection_environment;
+    if (pe_config_environment) {
+        environment[environment_count++] = pe_config_environment;
+    }
     environment[environment_count++] = "LATC_SKIP_FINAL_INSPECT=1";
     environment[environment_count] = NULL;
     pid_t child = fork();
@@ -4904,8 +4941,8 @@ static void usage(const char *name)
             " [--workers N] [--flush-only] [--idle-seconds N] [--daemonize]"
             " [--cpu-seconds N] [--address-space BYTES]"
             " [--file-size BYTES] [--open-files N]\n"
-            "  %s --submit --socket PATH --tbset FILE [--priority N] X86_ELF\n"
-            "  %s --flush-source --socket PATH X86_ELF\n"
+            "  %s --submit --socket PATH --tbset FILE [--priority N] X86_SOURCE\n"
+            "  %s --flush-source --socket PATH X86_SOURCE\n"
             "  %s --flush-all --socket PATH\n"
             "  %s --precompile --socket PATH --x86-rootfs DIR"
             " [--latc PATH] [--jobs N] GUEST_ELF\n"

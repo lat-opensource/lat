@@ -12,6 +12,7 @@
 #undef rename
 #undef pread
 #include <glib/gstdio.h>
+#include "pe-fixture.h"
 
 extern ssize_t pread(int fd, void *buffer, size_t count, off_t offset);
 static void (*read_hook)(int fd);
@@ -149,6 +150,107 @@ static void remove_fixture_tree(const char *path)
     }
     g_dir_close(directory);
     g_assert_cmpint(g_rmdir(path), ==, 0);
+}
+
+static int open_test_tbset(const char *path, const LatTbKeySet *keys)
+{
+    char error[256] = {0};
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(lat_tb_key_set_write_fd(fd, keys, error, sizeof(error)), ==, 0);
+    g_assert_cmpint(close(fd), ==, 0);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    g_assert_cmpint(fd, >=, 0);
+    return fd;
+}
+
+static void test_pe_snapshots(void)
+{
+    char *directory = g_dir_make_tmp("latcd-pe-snapshot-XXXXXX", NULL);
+    g_assert_nonnull(directory);
+    char *source = g_build_filename(directory, "source.exe", NULL);
+    char *input = g_build_filename(directory, "input.tbset", NULL);
+    uint8_t file[FIXTURE_SIZE], expected[32], digest[32], hashed[32];
+    build_pe_fixture(file);
+    g_assert_true(g_file_set_contents(source, (const char *)file, sizeof(file), NULL));
+    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    g_checksum_update(checksum, file, sizeof(file));
+    gsize digest_size = sizeof(expected);
+    g_checksum_get_digest(checksum, expected, &digest_size);
+    g_checksum_free(checksum);
+    int source_fd = open(source, O_RDONLY | O_CLOEXEC);
+    g_assert_cmpint(source_fd, >=, 0);
+    char error[256] = {0};
+    char *snapshot = NULL;
+    struct stat identity, original;
+    g_assert_cmpint(fstat(source_fd, &original), ==, 0);
+    g_assert_cmpint(snapshot_source(source_fd, directory, sizeof(file),
+        &snapshot, digest, &identity, error, sizeof(error)), ==, 0);
+    g_assert_cmpmem(digest, sizeof(digest), expected, sizeof(expected));
+    g_assert_true(metadata_equal(&identity, &original));
+    gchar *contents = NULL;
+    gsize size = 0;
+    g_assert_true(g_file_get_contents(snapshot, &contents, &size, NULL));
+    g_assert_cmpmem(contents, size, file, sizeof(file));
+    g_free(contents);
+    g_assert_cmpint(hash_source(source_fd, sizeof(file), hashed,
+                                error, sizeof(error)), ==, 0);
+    g_assert_cmpmem(hashed, sizeof(hashed), expected, sizeof(expected));
+
+    LatTbKey valid[] = {{.guest_rva = 0x2020, .flags = 3},
+                        {.guest_rva = 0x41ff, .flags = 3}};
+    LatTbKeySet keys = {.keys = valid, .count = G_N_ELEMENTS(valid), .sequence = 7};
+    memcpy(keys.source_sha256, digest, sizeof(digest));
+    int input_fd = open_test_tbset(input, &keys);
+    char *key_snapshot = NULL;
+    g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest,
+                                   &key_snapshot, error, sizeof(error)), ==, 0);
+    LatTbKeySet captured;
+    g_assert_cmpint(lat_tb_key_set_read_file(key_snapshot, digest, &captured,
+                                            error, sizeof(error)), ==, 0);
+    g_assert_cmpuint(captured.count, ==, keys.count);
+    g_assert_cmpuint(captured.sequence, ==, keys.sequence);
+    g_assert_cmpmem(captured.keys, captured.count * sizeof(*captured.keys),
+                    valid, sizeof(valid));
+    lat_tb_key_set_destroy(&captured);
+    g_assert_cmpint(g_unlink(key_snapshot), ==, 0);
+    g_clear_pointer(&key_snapshot, g_free);
+    digest[0] ^= 1;
+    g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest,
+                                   &key_snapshot, error, sizeof(error)), ==, -1);
+    g_assert_null(key_snapshot);
+    digest[0] ^= 1;
+    g_assert_cmpint(close(input_fd), ==, 0);
+
+    /* Section names do not grant execute; raw padding and virtual zero fill
+     * cannot be translated from source-file bytes. */
+    static const uint64_t denied[] = {0x100, 0x2180, 0x3000, 0x4200, 0x427f};
+    for (size_t i = 0; i < G_N_ELEMENTS(denied); i++) {
+        valid[0].guest_rva = denied[i];
+        keys.count = 1;
+        input_fd = open_test_tbset(input, &keys);
+        g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest,
+            &key_snapshot, error, sizeof(error)), ==, -1);
+        g_assert_null(key_snapshot);
+        g_assert_nonnull(strstr(error, "outside executable segments"));
+        g_assert_cmpint(close(input_fd), ==, 0);
+    }
+
+    g_assert_cmpint(close(source_fd), ==, 0);
+    g_assert_cmpint(g_unlink(snapshot), ==, 0);
+    g_clear_pointer(&snapshot, g_free);
+    g_assert_true(g_file_set_contents(source, (const char *)file, 0x9ff, NULL));
+    source_fd = open(source, O_RDONLY | O_CLOEXEC);
+    g_assert_cmpint(source_fd, >=, 0);
+    g_assert_cmpint(snapshot_source(source_fd, directory, sizeof(file),
+        &snapshot, digest, NULL, error, sizeof(error)), ==, -1);
+    g_assert_null(snapshot);
+    g_assert_cmpint(close(source_fd), ==, 0);
+    remove_fixture_tree(directory);
+    g_free(input);
+    g_free(source);
+    g_free(directory);
+    puts("test-latcd-pe-snapshots: PASS source/hash exact-key wrong-SHA nonexec padding zero-fill truncated");
 }
 
 static const LatcdConfig *cleanup_config;
@@ -481,6 +583,7 @@ int main(int argc, char **argv)
         g_free(data);
         return 0;
     }
+    test_pe_snapshots();
     test_publication_cleanup();
     char error[256] = {0}, hex[65];
     uint8_t digest[32];

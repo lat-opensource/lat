@@ -1,6 +1,7 @@
 #include "lat-native-image.h"
 #include "lat-eflags-link.h"
 #include "lat-aot-v2.h"
+#include "lat-translation-config.h"
 #include "module-pack.h"
 #include "native-image.h"
 
@@ -208,6 +209,136 @@ static int write_fixture(const char *path, int overlap, int incomplete_map,
         return -1;
     }
     return 0;
+}
+
+static size_t append_test_config(uint8_t *image, size_t payload_size,
+                                 const LatTranslationConfig *config)
+{
+    LatNativeImageHeaderV2 *header = (void *)image;
+    g_autoptr(GBytes) bytes = NULL;
+    g_assert_cmpint(lat_translation_config_encode(config, &bytes, NULL, 0), ==, 0);
+    g_assert_cmpint(lat_translation_config_digest(config,
+        header->translation_config_sha256, NULL, 0), ==, 0);
+    size_t size;
+    const void *data = g_bytes_get_data(bytes, &size);
+    g_assert_cmpuint(size, <=, LAT_NATIVE_CONFIG_CAPACITY);
+    header->translation_config_size = size;
+    memcpy(image + payload_size, data, size);
+    return payload_size + size;
+}
+
+static void test_pe_config(const char *directory, const char *path)
+{
+    static const uint8_t pe[0x210] = {
+        [0] = 'M', [1] = 'Z', [0x3c] = 0x80,
+        [0x80] = 'P', [0x81] = 'E', [0x84] = 0x64, [0x85] = 0x86,
+        [0x86] = 1, [0x94] = 112, [0x96] = 2,
+        [0x98] = 0x0b, [0x99] = 2, [0xa9] = 0x10, [0xb2] = 0x40,
+        [0xd1] = 0x20, [0xd5] = 2,
+        [0x110] = 0x10, [0x115] = 0x10, [0x118] = 0x10, [0x11d] = 2,
+        [0x12c] = 0x20, [0x12f] = 0x60, [0x200] = 0xc3,
+    };
+    static const char build[] =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    g_autofree char *fixture = NULL;
+    gsize fixture_size;
+    g_assert_cmpint(write_fixture(path, 0, 0, 1, 0), ==, 0);
+    g_assert_true(g_file_get_contents(path, &fixture, &fixture_size, NULL));
+    const LatNativeImageHeaderV2 *old = (const void *)fixture;
+    size_t growth = sizeof(pe) - (old->code_offset - old->guest_image_offset);
+    size_t payload_size = fixture_size + growth;
+    g_autofree uint8_t *image = g_malloc0(payload_size + LAT_NATIVE_CONFIG_CAPACITY);
+    LatNativeImageHeaderV2 *header = (void *)image;
+    *header = *old;
+    header->flags = LAT_NATIVE_IMAGE_PE_CONFIG | LAT_NATIVE_IMAGE_CROSS_MODULE_TARGETS;
+    header->guest_image_size = sizeof(pe);
+    header->code_offset += growth;
+    header->tb_table_offset += growth;
+    header->relocation_offset += growth;
+    header->pc_map_offset += growth;
+    header->translation_config_projection = LAT_NATIVE_CONFIG_PROJECTION_PE_FIXED_BASE;
+    strcpy(header->lat_build_id, build);
+    memcpy(image + header->guest_image_offset, pe, sizeof(pe));
+    memcpy(image + header->code_offset, fixture + old->code_offset,
+           fixture_size - old->code_offset);
+    LatNativeTbV1 *tb = (void *)(image + header->tb_table_offset);
+    tb->flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL;
+    GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+    g_checksum_update(sum, pe, sizeof(pe));
+    gsize digest_size = sizeof(header->guest_sha256);
+    g_checksum_get_digest(sum, header->guest_sha256, &digest_size);
+    g_checksum_free(sum);
+
+    LatTranslationConfig config;
+    g_assert_cmpint(lat_translation_config_init(&config, build,
+        LAT_CONFIG_ABI_X86_64, 1, NULL, 0), ==, 0);
+    config.values[LAT_CONFIG_PARALLEL] = 1;
+    size_t size = append_test_config(image, payload_size, &config);
+    char error[256] = {0};
+    g_assert_cmpint(lat_native_image_validate(image, size, error, sizeof(error)), ==, 0);
+    g_assert_true(g_file_set_contents(path, (const char *)image, size, NULL));
+    g_assert_cmpint(lat_aot_v2_emit_module_sources(path, directory,
+                                                  error, sizeof(error)), ==, 0);
+    g_autofree char *metadata_path = g_build_filename(directory, "module.c", NULL);
+    g_autofree char *metadata = NULL;
+    g_assert_true(g_file_get_contents(metadata_path, &metadata, NULL, NULL));
+    g_assert_nonnull(strstr(metadata, LAT_AOT_V2_PE_CONFIG_SYMBOL));
+    g_assert_nonnull(strstr(metadata, ".preferred_base = UINT64_C(0x400000)"));
+
+    header->flags |= LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED;
+    g_assert_cmpint(lat_native_image_validate(image, size, NULL, 0), ==, -1);
+    header->flags &= ~LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED;
+    header->translation_config_projection++;
+    g_assert_cmpint(lat_native_image_validate(image, size, NULL, 0), ==, -1);
+    header->translation_config_projection--;
+    header->preferred_guest_base += 0x10000;
+    g_assert_cmpint(lat_native_image_validate(image, size, NULL, 0), ==, -1);
+    header->preferred_guest_base -= 0x10000;
+    image[header->guest_image_offset + 0x200] ^= 1;
+    g_assert_cmpint(lat_native_image_validate(image, size, NULL, 0), ==, -1);
+    image[header->guest_image_offset + 0x200] ^= 1;
+
+    tb->flags = LAT_AOT_TB_CODE64;
+    g_assert_cmpint(lat_native_image_validate(image, size, NULL, 0), ==, -1);
+    tb->flags |= LAT_AOT_TB_PARALLEL;
+    tb->guest_pc = 0x400000;
+    g_assert_cmpint(lat_native_image_validate(image, size, NULL, 0), ==, -1);
+    tb->guest_pc = 0x401000;
+    for (unsigned i = 0; i < 5; i++) {
+        LatTranslationConfig wrong = config;
+        if (i == 0) wrong.values[LAT_CONFIG_LEGACY_AOT] = 1;
+        if (i == 1) wrong.values[LAT_CONFIG_PARALLEL] = 0;
+        if (i == 2) wrong.guest_abi = LAT_CONFIG_ABI_I386;
+        if (i == 3) wrong.build_id[0] ^= 1;
+        if (i == 4) wrong.compatibility_complete = true;
+        size = append_test_config(image, payload_size, &wrong);
+        g_assert_cmpint(lat_native_image_validate(image, size, NULL, 0), ==, -1);
+    }
+    size = append_test_config(image, payload_size, &config);
+    g_assert_cmpint(lat_native_image_validate(image, size - 1, NULL, 0), ==, -1);
+    g_autofree uint8_t *other = g_memdup2(image, size);
+    LatTranslationConfig different = config;
+    different.values[LAT_CONFIG_CVT_OPT] = 1;
+    g_assert_cmpuint(append_test_config(other, payload_size, &different), ==, size);
+    g_assert_cmpint(lat_native_image_validate(other, size, NULL, 0), ==, 0);
+    void *merged = NULL;
+    size_t merged_size = 0;
+    g_assert_cmpint(lat_native_image_merge_memory(image, size, other, size,
+        &merged, &merged_size, error, sizeof(error)), ==, -1);
+    g_assert_null(merged);
+
+    config.native_replay_domain = true;
+    size = append_test_config(image, payload_size, &config);
+    g_assert_cmpint(lat_native_image_validate(image, size, NULL, 0), ==, -1);
+
+    header->flags &= ~LAT_NATIVE_IMAGE_PE_CONFIG;
+    header->flags |= LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED;
+    header->translation_config_projection = 1;
+    g_assert_cmpint(lat_native_image_validate(image, size, error, sizeof(error)), ==, 0);
+    g_assert_true(g_file_set_contents(path, (const char *)image, size, NULL));
+    g_assert_cmpint(lat_aot_v2_emit_module_sources(path, directory,
+                                                  error, sizeof(error)), ==, -1);
+    g_assert_nonnull(strstr(error, "replay is not authorized"));
 }
 
 static int test_unrelated_physical_target(const char *directory)
@@ -1586,6 +1717,7 @@ int main(void)
         return 1;
     }
     char *image_path = g_build_filename(directory, "fixture.latnative", NULL);
+    test_pe_config(directory, image_path);
     if (test_distant_runtime_exit(directory)) {
         g_free(image_path);
         return 1;

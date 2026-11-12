@@ -67,6 +67,8 @@
     {"source": "tools/latc/aot-v2/runtime/guest-elf-map.h", "target": "linux-user/guest-elf-map.h"},
     {"source": "tools/latc/aot-v2/runtime/guest-pe-map.c", "target": "linux-user/guest-pe-map.c"},
     {"source": "tools/latc/aot-v2/runtime/guest-pe-map.h", "target": "linux-user/guest-pe-map.h"},
+    {"source": "tools/latc/aot-v2/runtime/pe-image.c", "target": "linux-user/pe-image.c"},
+    {"source": "tools/latc/aot-v2/runtime/pe-image.h", "target": "linux-user/pe-image.h"},
     {"source": "tools/latc/aot-v2/runtime/latcd-client.c", "target": "linux-user/latcd-client.c"},
     {"source": "tools/latc/aot-v2/runtime/latcd-client.h", "target": "linux-user/latcd-client.h"},
     {"source": "tools/latc/aot-v2/runtime/auto-config.c", "target": "linux-user/auto-config.c"},

@@ -377,6 +377,7 @@ static int validate_dynamic_symbols(const unsigned char *file,
     size_t count = symbols->sh_size / sizeof(*table);
     int descriptor_exports = 0;
     int runtime_abi_imports = 0;
+    int pe_config_exports = 0;
     for (size_t i = 1; i < count; i++) {
         unsigned bind = ELF64_ST_BIND(table[i].st_info);
         unsigned visibility = ELF64_ST_VISIBILITY(table[i].st_other);
@@ -399,6 +400,17 @@ static int validate_dynamic_symbols(const unsigned char *file,
         } else if (table[i].st_shndx != SHN_UNDEF &&
                    !strcmp(name, LAT_AOT_V2_DESCRIPTOR_SYMBOL)) {
             descriptor_exports++;
+        } else if (!strcmp(name, LAT_AOT_V2_PE_CONFIG_SYMBOL)) {
+            size_t section = table[i].st_shndx;
+            if (++pe_config_exports > 1 || section == SHN_UNDEF ||
+                section >= header->e_shnum ||
+                ELF64_ST_TYPE(table[i].st_info) != STT_OBJECT ||
+                table[i].st_size != sizeof(LatAotPeConfigV2) ||
+                (sections[section].sh_flags &
+                    (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR)) != SHF_ALLOC) {
+                return reject(error, error_size,
+                              "invalid AOT PE configuration export");
+            }
         } else if (table[i].st_shndx == SHN_ABS &&
                    !strcmp(name, LAT_AOT_V2_MODULE_VERSION)) {
             continue;

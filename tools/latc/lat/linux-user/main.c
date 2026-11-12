@@ -235,8 +235,8 @@ void fork_start(void)
     latx_syscall_fs_fork_start();
 #endif
     start_exclusive();
-    latc_aot_v2_fork_start();
     mmap_fork_start();
+    latc_aot_v2_fork_start();
     sigact_fork_start();
     path_fork_start();
     fd_trans_fork_start();
@@ -245,6 +245,7 @@ void fork_start(void)
 
 void fork_end(int child)
 {
+    latc_aot_v2_fork_end(thread_cpu, child != 0);
     mmap_fork_end(child);
     sigact_fork_end(child);
     path_fork_end(child);
@@ -252,7 +253,6 @@ void fork_end(int child)
 #ifdef CONFIG_LATX
     latx_syscall_fs_fork_end(child);
 #endif
-    latc_aot_v2_fork_end(thread_cpu, child != 0);
     if (child) {
         CPUState *cpu, *next_cpu;
         /* Child processes created by fork() only have a single thread.
@@ -782,8 +782,9 @@ static int load_translation_config(void)
         return -1;
     }
     if (translation_config_native_worker) {
+        bool pe_worker = latc_bundle_pe_source_fd() >= 0;
         if (replay_config.guest_abi != LAT_CONFIG_ABI_X86_64 ||
-            !replay_config.native_replay_domain ||
+            replay_config.native_replay_domain == pe_worker ||
             replay_config.values[LAT_CONFIG_LEGACY_AOT] != 0 ||
             replay_config.values[LAT_CONFIG_PARALLEL] != 1 ||
             replay_config.values[LAT_CONFIG_SOFTFPU] ||
@@ -796,7 +797,9 @@ static int load_translation_config(void)
             fprintf(stderr, "latc: unsupported native configuration replay mode\n");
             return -1;
         }
-        latx_translation_config_set_native_replay(&replay_config);
+        if (!pe_worker) {
+            latx_translation_config_set_native_replay(&replay_config);
+        }
         /* Relocation recording is internal to export, not a guest capability. */
         replay_config.values[LAT_CONFIG_LEGACY_AOT] = 1;
     }
@@ -1683,7 +1686,13 @@ int main(int argc, char **argv, char **envp)
             return EXIT_FAILURE;
         }
     }
-    const char *worker_config = getenv("LATC_TRANSLATION_CONFIG_FROM");
+    bool pe_worker = latc_bundle_pe_source_fd() >= 0;
+    const char *worker_config = getenv(pe_worker ? "LATC_PE_TARGET_CONFIG" :
+                                                 "LATC_TRANSLATION_CONFIG_FROM");
+    if (pe_worker && (!worker_config || !*worker_config)) {
+        fprintf(stderr, "latc: PE compilation requires LATC_PE_TARGET_CONFIG\n");
+        return EXIT_FAILURE;
+    }
     if (worker_config) {
         if (latc_bundle <= 0 || !*worker_config) {
             fprintf(stderr, "latc: configuration worker input requires a bundle\n");
@@ -1732,7 +1741,7 @@ int main(int argc, char **argv, char **envp)
         "LATC_COMPILE_TIMING", "LATC_DEBUG_CFG",
         "LATC_DISABLE_PRETRANSLATE", "LATC_EMIT_AOT",
         "LATC_NAMED_GUEST", "LATC_PROFILE_OUT", "LATC_STATS_OUT",
-        "LATC_TRANSLATION_CONFIG_FROM",
+        "LATC_TRANSLATION_CONFIG_FROM", "LATC_PE_TARGET_CONFIG",
         "LATX_AOT_V2_SOURCE", "LATX_AOT_V2_TEST_HWCAP",
         "LATX_AOT_V2_TEST_LIFECYCLE_ROUNDS",
         "LATX_AOT_V2_TEST_SIGNAL_INVALIDATION_RACE",
@@ -1968,7 +1977,8 @@ int main(int argc, char **argv, char **envp)
 #ifdef CONFIG_LATX
     /* AOT v2 stores only the thread-safe CF_PARALLEL translation.  Keep JIT
      * fallback and AOT execution on that same CPU mode from process start. */
-    if (latc_aot_v2_mapping_enabled() || query_aot_v2) {
+    if (latc_aot_v2_mapping_enabled() || query_aot_v2 ||
+        latc_bundle_pe_source_fd() >= 0) {
         cpu->tcg_cflags |= CF_PARALLEL;
     }
     if (translation_config_input) {

@@ -8,6 +8,7 @@
 #define LAT_NATIVE_IMAGE_VERSION 11u
 #define LAT_NATIVE_BUILD_ID_SIZE 65u
 #define LAT_NATIVE_CONFIG_CAPACITY 1024u
+#define LAT_NATIVE_CONFIG_PROJECTION_PE_FIXED_BASE 2u
 
 #define LAT_NATIVE_INDIRECT_EXIT_WORDS 38u
 #define LAT_NATIVE_AOT_V2_INDIRECT_EXIT_WORDS 27u
@@ -181,6 +182,8 @@ enum LatNativeImageFlags {
     LAT_NATIVE_IMAGE_CROSS_MODULE_TARGETS = 1u << 5,
     /* Real configuration replay, not yet authorized for module publication. */
     LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED = 1u << 6,
+    /* Actual worker configuration for a PE linked at its preferred base. */
+    LAT_NATIVE_IMAGE_PE_CONFIG = 1u << 7,
     LAT_NATIVE_IMAGE_X86_STATIC_EXEC = 1u << 28,
     LAT_NATIVE_IMAGE_X86_EXIT_SMOKE = LAT_NATIVE_IMAGE_X86_STATIC_EXEC,
     LAT_NATIVE_IMAGE_C_ABI_DISPATCH_SMOKE = 1u << 29,

@@ -10,6 +10,7 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -226,4 +227,45 @@ int lat_aot_v2_module_open(const char *path,
     module->descriptor = descriptor;
     module->note = note;
     return 0;
+}
+
+const LatAotPeConfigV2 *lat_aot_v2_module_pe_config(
+    const LatAotLoadedModuleV2 *module)
+{
+    const LatAotPeConfigV2 *config = dlsym(module->dl_handle,
+                                          LAT_AOT_V2_PE_CONFIG_SYMBOL);
+    Dl_info symbol_info, module_info;
+    void *extra = NULL;
+    if (!config || (uintptr_t)config % _Alignof(LatAotPeConfigV2) ||
+        !dladdr1(config, &symbol_info, &extra, RTLD_DL_SYMENT) || !extra ||
+        !dladdr(module->descriptor, &module_info) ||
+        symbol_info.dli_saddr != (const void *)config ||
+        symbol_info.dli_fbase != module_info.dli_fbase) {
+        return NULL;
+    }
+    const Elf64_Sym *symbol = extra;
+    if (ELF64_ST_TYPE(symbol->st_info) != STT_OBJECT ||
+        symbol->st_size != sizeof(*config)) {
+        return NULL;
+    }
+
+    /* The module ELF header was validated before resolving the descriptor. */
+    const unsigned char *base = module_info.dli_fbase;
+    const Elf64_Ehdr *header = (const void *)base;
+    const Elf64_Phdr *phdrs = (const void *)(base + header->e_phoff);
+    uintptr_t address = (uintptr_t)config;
+    for (size_t i = 0; i < header->e_phnum; i++) {
+        const Elf64_Phdr *phdr = &phdrs[i];
+        if (phdr->p_type != PT_LOAD ||
+            (phdr->p_flags & (PF_R | PF_W | PF_X)) != PF_R ||
+            phdr->p_vaddr > UINTPTR_MAX - (uintptr_t)base) {
+            continue;
+        }
+        uintptr_t begin = (uintptr_t)base + phdr->p_vaddr;
+        if (address >= begin && phdr->p_filesz >= sizeof(*config) &&
+            address - begin <= phdr->p_filesz - sizeof(*config)) {
+            return config;
+        }
+    }
+    return NULL;
 }

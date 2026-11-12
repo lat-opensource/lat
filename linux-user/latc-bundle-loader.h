@@ -12,6 +12,8 @@ int latc_bundle_verified_guest(uint8_t digest[32], uint64_t *guest_begin,
                                uint64_t *guest_end);
 int latc_bundle_verified_guest_digest(uint8_t digest[32]);
 bool latc_bundle_native_export_eligible(void);
+/* Borrowed fd for the original source of a PE native-export bundle. */
+int latc_bundle_pe_source_fd(void);
 /* Validated CFG upper bound for standalone compiler allocation. */
 uint64_t latc_bundle_tb_count(void);
 

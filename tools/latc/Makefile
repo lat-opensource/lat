@@ -23,6 +23,7 @@ CAPSTONE_SRC := cs.c MCInst.c MCInstrDesc.c MCRegisterInfo.c MCInstPrinter.c \
 
 BUILD := build
 CFG_SRC := \
+	aot-v2/runtime/pe-image.c \
 	cfg/src/common.c \
 	cfg/src/elf_image.c \
 	cfg/src/function_symbols.c \
@@ -91,12 +92,14 @@ $(BUILD)/latc: $(BUILD)/compiler/latc.o $(BUILD)/compiler/tbset.o $(BUILD)/compi
 		$(BUILD)/aot-v2/runtime/elf-validate.o \
 		$(BUILD)/aot-v2/common/translation-config.o \
 		$(FORMAT_OBJ) $(BUILD)/native/format/native-image.o \
+		$(BUILD)/aot-v2/runtime/pe-image.o \
 		$(BUILD)/native/format/native-tu-plan.o \
 		$(BUILD)/native/format/native-tu-audit.o $(BUILD)/liblatc_cfg.a
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/latcd/latcd: $(BUILD)/latcd/main.o $(BUILD)/latcd/protocol.o \
 		$(BUILD)/latcd/precompile.o \
+		$(BUILD)/aot-v2/runtime/pe-image.o \
 		$(BUILD)/latcd/journal-store.o $(BUILD)/aot-v2/common/key-journal.o \
 		$(BUILD)/aot-v2/common/translation-config.o \
 		$(BUILD)/aot-v2/common/tb-key-set.o \
@@ -374,6 +377,7 @@ $(BUILD)/tests/test-native-migration-v12 \
 	$(BUILD)/latc inspect --json $(BUILD)/tests/cfg-bundle
 	sh tests/test-tbset.sh $(BUILD)/latc $(BUILD)/tests/cfg-fixture \
 	  $(BUILD)/tests/cfg-tbset-bundle
+	python3 tests/test-pe-tbset.py $(BUILD)/latc
 	sh tests/test-aot-bundle.sh $(BUILD)/latc $(BUILD)/tests/cfg-fixture \
 	  tests/fake.aot2 $(BUILD)/tests/cfg-aot-bundle
 	sh tests/test-bundle-corruption.sh $(BUILD)/latc $(BUILD)/tests/cfg-bundle $(BUILD)/tests/cfg-bundle.bad
@@ -573,6 +577,7 @@ $(BUILD)/tests/test-guest-fd-table: tests/test-guest-fd-table.c \
 	  $(LDLIBS) -pthread -Wl,--wrap=close
 
 $(BUILD)/tests/test-journal-store: aot-v2/tests/test-journal-store.c latcd/main.c \
+		$(BUILD)/aot-v2/runtime/pe-image.o \
 		$(BUILD)/aot-v2/runtime/latcd-client.o \
 		$(BUILD)/latcd/journal-store.o $(BUILD)/aot-v2/common/key-journal.o \
 		$(BUILD)/aot-v2/common/translation-config.o $(BUILD)/latcd/protocol.o \
@@ -610,6 +615,7 @@ $(BUILD)/tests/test-latcd-channel: latcd/main.c
 
 $(BUILD)/tests/test-latcd-channel $(BUILD)/tests/test-latcd-coverage: \
 		$(BUILD)/latcd/journal-store.o $(BUILD)/aot-v2/common/key-journal.o \
+		$(BUILD)/aot-v2/runtime/pe-image.o \
 		$(BUILD)/aot-v2/common/translation-config.o
 
 test: $(BUILD)/tests/test-tbset-selection
@@ -675,7 +681,8 @@ $(BUILD)/tests/test-latcd-coverage: aot-v2/tests/test-latcd-coverage.c \
 	  aot-v2/tests/test-latcd-coverage.c aot-v2/tests/elf-fixture.c \
 	  $(filter %.o,$^) $(LDLIBS) -pthread -ldl
 
-$(BUILD)/tests/test-latcd-coverage: latcd/main.c aot-v2/tests/test-module-coverage.c
+$(BUILD)/tests/test-latcd-coverage: latcd/main.c aot-v2/tests/test-module-coverage.c \
+		aot-v2/tests/pe-fixture.h
 
 $(BUILD)/tests/test-module-coverage: aot-v2/tests/test-module-coverage.c \
 		aot-v2/tests/elf-fixture.c $(BUILD)/aot-v2/compiler/module-inspect.o \
@@ -851,6 +858,7 @@ $(BUILD)/tests/test-aot-v2-translated-module: \
 		$(BUILD)/aot-v2/runtime/registry.o \
 		$(BUILD)/aot-v2/compiler/module-pack.o \
 		$(BUILD)/native/format/native-image.o \
+		$(BUILD)/aot-v2/runtime/pe-image.o \
 		$(BUILD)/aot-v2/common/translation-config.o \
 		$(BUILD)/aot-v2/liblat-aot-runtime.so.2 \
 		native/runtime/enter-x86.S native/runtime/guest-loader.c
@@ -862,6 +870,7 @@ $(BUILD)/tests/test-aot-v2-translated-module: \
 	  $(BUILD)/aot-v2/runtime/registry.o \
 	  $(BUILD)/aot-v2/compiler/module-pack.o \
 	  $(BUILD)/native/format/native-image.o native/runtime/enter-x86.S \
+	  $(BUILD)/aot-v2/runtime/pe-image.o \
 	  $(BUILD)/aot-v2/common/translation-config.o \
 	  native/runtime/guest-loader.c \
 	  -L$(BUILD)/aot-v2 -Wl,--no-as-needed \
@@ -1131,11 +1140,13 @@ $(BUILD)/tests/test-fallback-loader: tests/test-fallback-loader.c \
 	  $(BUILD)/native/runtime/fallback-loader.o -ldl
 
 $(BUILD)/tests/test-native-format: tests/test-native-format.c \
+		$(BUILD)/aot-v2/runtime/pe-image.o \
 		$(BUILD)/native/format/native-image.o $(BUILD)/aot-v2/common/translation-config.o
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/tests/test-native-constants: tests/test-native-constants.c \
+		$(BUILD)/aot-v2/runtime/pe-image.o \
 		$(BUILD)/native/format/native-image.o $(BUILD)/aot-v2/common/translation-config.o
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
@@ -1158,6 +1169,7 @@ test-fwait-constants: all
 	python3 tests/test-fwait-constants.py "$(INSTALL_PREFIX)" "$(X86_GUEST)" "$(TBSET)" "$(WORK)"
 
 $(BUILD)/tests/test-native-migration-v12: tests/test-native-migration-v12.c \
+	$(BUILD)/aot-v2/runtime/pe-image.o \
 	$(BUILD)/native/format/native-migration-v12.o \
 	$(BUILD)/native/format/native-image.o \
 	$(BUILD)/aot-v2/common/translation-config.o
@@ -1165,6 +1177,7 @@ $(BUILD)/tests/test-native-migration-v12: tests/test-native-migration-v12.c \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/tests/test-native-tu-plan: tests/test-native-tu-plan.c \
+		$(BUILD)/aot-v2/runtime/pe-image.o \
 		$(BUILD)/native/format/native-tu-plan.o \
 		$(BUILD)/native/format/native-tu-audit.o \
 		$(BUILD)/native/format/native-image.o \
@@ -1174,6 +1187,7 @@ $(BUILD)/tests/test-native-tu-plan: tests/test-native-tu-plan.c \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/tests/test-native-tu-extract: tests/test-native-tu-extract.c \
+		$(BUILD)/aot-v2/runtime/pe-image.o \
 		$(BUILD)/native/format/native-tu-plan.o \
 		$(BUILD)/native/format/native-tu-audit.o \
 		$(BUILD)/native/format/native-image.o \
@@ -1183,6 +1197,7 @@ $(BUILD)/tests/test-native-tu-extract: tests/test-native-tu-extract.c \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/tests/test-native-tu-audit: tests/test-native-tu-audit.c \
+		$(BUILD)/aot-v2/runtime/pe-image.o \
 		$(BUILD)/native/format/native-tu-audit.o \
 		$(BUILD)/native/format/native-image.o \
 		$(BUILD)/aot-v2/common/translation-config.o
@@ -1202,6 +1217,7 @@ $(BUILD)/tests/test-native-dispatch: tests/test-native-dispatch.c \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^
 
 $(BUILD)/tests/test-aot-v2-module-pack: \
+		$(BUILD)/aot-v2/runtime/pe-image.o \
 		tests/test-aot-v2-module-pack.c \
 		$(BUILD)/aot-v2/common/translation-config.o \
 		$(BUILD)/aot-v2/compiler/module-pack.o \
@@ -1229,6 +1245,8 @@ $(BUILD)/tests/test-aot-v2-guest-elf-map: \
 
 $(BUILD)/tests/test-aot-v2-guest-pe-map: \
 		aot-v2/tests/test-guest-pe-map.c \
+		aot-v2/tests/pe-fixture.h \
+		aot-v2/runtime/pe-image.c aot-v2/runtime/pe-image.h \
 		aot-v2/runtime/guest-pe-map.c aot-v2/runtime/guest-pe-map.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)

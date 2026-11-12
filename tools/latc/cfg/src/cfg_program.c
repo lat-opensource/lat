@@ -8,12 +8,15 @@
 #include "elf_image.h"
 #include "function_symbols.h"
 #include "ijmp_resolve.h"
+#include "pe-image.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 typedef struct { Insn *v; size_t n; size_t cap; } InsnVec;
 typedef struct { uint64_t *v; size_t n; size_t cap; } AddrVec;
@@ -750,6 +753,27 @@ int cfg_load_exec_ranges(const char *path, CfgProgram *program,
 {
     if (!path || !program) return -1;
     memset(program, 0, sizeof(*program));
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    bool pe = fd >= 0 && lat_pe_image_has_magic_fd_v2(fd);
+    if (pe) {
+        LatPeImageV2 image;
+        int rc = lat_pe_image_read_fd_v2(fd, &image, error, error_size);
+        close(fd);
+        if (rc) return rc;
+        program->exec_ranges = calloc(image.section_count,
+                                       sizeof(*program->exec_ranges));
+        if (!program->exec_ranges) return -1;
+        for (uint16_t i = 0; i < image.section_count; i++) {
+            const LatPeSectionV2 *section = &image.sections[i];
+            uint32_t size = lat_pe_section_exec_size_v2(section);
+            if (!size) continue;
+            program->exec_ranges[program->exec_range_count++] = (CfgExecRange) {
+                .start = image.preferred_base + section->rva, .size = size,
+            };
+        }
+        return 0;
+    }
+    if (fd >= 0) close(fd);
     ElfFile elf = {0};
     elf_load(path, &elf);
     int rc = load_exec_ranges(&elf, program);
@@ -769,6 +793,17 @@ int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
 {
     if (!path || !program) return -1;
     memset(program, 0, sizeof(*program));
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    bool pe = fd >= 0 && lat_pe_image_has_magic_fd_v2(fd);
+    if (fd >= 0) close(fd);
+    if (pe) {
+        if (error && error_size) {
+            snprintf(error, error_size,
+                     "PE compilation requires an explicit exact TB set; static CFG is unsupported");
+        }
+        errno = ENOTSUP;
+        return -1;
+    }
     ElfFile elf = {0};
     FuncVec funcs = {0};
     AddrVec program_insns = {0}, direct_targets = {0};

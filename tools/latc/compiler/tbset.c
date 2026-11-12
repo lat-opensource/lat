@@ -7,6 +7,7 @@
 #include "elf_image.h"
 #include "lat-tb-key-set.h"
 #include "lat-aot-v2.h"
+#include "pe-image.h"
 
 #include <elf.h>
 #include <errno.h>
@@ -124,6 +125,14 @@ static int fail(char *error, size_t size, const char *message)
     return -1;
 }
 
+static bool source_is_pe(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    bool result = fd >= 0 && lat_pe_image_has_magic_fd_v2(fd);
+    if (fd >= 0) close(fd);
+    return result;
+}
+
 static bool static_tb_requires_avx512(const ElfFile *elf, uint64_t pc)
 {
     unsigned section;
@@ -189,8 +198,31 @@ void latc_tbset_filter_static_keys(const char *source, uint64_t base,
 }
 
 static int source_identity(const char *path, uint8_t digest[32],
-                           uint64_t *base, char *error, size_t error_size)
+                           uint64_t *base, LatPeImageV2 *pe,
+                           char *error, size_t error_size)
 {
+    if (pe) pe->section_count = 0;
+    if (source_is_pe(path)) {
+        g_autofree gchar *contents = NULL;
+        gsize size = 0;
+        if (!pe) {
+            return fail(error, error_size,
+                        "PE compilation requires an explicit exact TB set");
+        }
+        if (!g_file_get_contents(path, &contents, &size, NULL)) {
+            return fail(error, error_size, "cannot read PE source");
+        }
+        if (lat_pe_image_parse_v2(contents, size, pe, error, error_size)) {
+            return -1;
+        }
+        GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+        g_checksum_update(sum, (const guchar *)contents, size);
+        gsize digest_size = 32;
+        g_checksum_get_digest(sum, digest, &digest_size);
+        g_checksum_free(sum);
+        *base = pe->preferred_base;
+        return digest_size == 32 ? 0 : -1;
+    }
     const char *trusted_digest = getenv("LATC_TRUSTED_SOURCE_SHA256");
     bool digest_supplied = trusted_digest && strlen(trusted_digest) == 64;
     for (size_t i = 0; digest_supplied && i < 32; i++) {
@@ -921,8 +953,9 @@ static int tbset_apply(const char *path, const char *source_path,
                      char *error, size_t error_size)
 {
     uint64_t load_base;
+    LatPeImageV2 pe;
     LatTbKeySet set;
-    if (source_identity(source_path, digest, &load_base,
+    if (source_identity(source_path, digest, &load_base, &pe,
                         error, error_size) ||
         lat_tb_key_set_read_file(path, digest, &set, error, error_size)) {
         return -1;
@@ -937,6 +970,11 @@ static int tbset_apply(const char *path, const char *source_path,
         (!strcmp(selection, "exact") || !strcmp(selection, "exact-static"));
     bool static_input = input_static ||
         (selection && !strcmp(selection, "exact-static"));
+    if (pe.section_count && (!exact_selection || static_input || discovery)) {
+        lat_tb_key_set_destroy(&set);
+        return fail(error, error_size,
+                    "PE compilation requires an explicit exact TB set");
+    }
     if (selection && *selection && strcmp(selection, "bounded") &&
         strcmp(selection, "cfg") && !exact_selection) {
         lat_tb_key_set_destroy(&set);
@@ -988,11 +1026,14 @@ static int tbset_apply(const char *path, const char *source_path,
             return fail(error, error_size, "TB key address overflows");
         }
         uint64_t pc = key->guest_rva + load_base;
+        bool executable = pe.section_count ?
+            lat_pe_image_exec_offset_v2(&pe, key->guest_rva, NULL, NULL) :
+            cfg_program_address_is_executable(program, pc);
         size_t template_index;
         size_t exact_index;
         template_lookup(templates, template_count, pc, key->flags,
                         &template_index, &exact_index);
-        bool found = exact_index != SIZE_MAX;
+        bool found = exact_index != SIZE_MAX && (!pe.section_count || executable);
         /* The on-disk key set is already unique.  Only pre-existing CFG
          * templates can match; entries appended by this loop cannot. */
         if (found) {
@@ -1005,11 +1046,11 @@ static int tbset_apply(const char *path, const char *source_path,
                     "exact=%zu template=%zu executable=%d\n",
                     (unsigned long long)pc, record, found, exact_index,
                     template_index,
-                    cfg_program_address_is_executable(program, pc));
+                    executable);
         }
         if (found) {
             hit++;
-        } else if (cfg_program_address_is_executable(program, pc)) {
+        } else if (executable) {
                 CfgTb added = template_index != SIZE_MAX ?
                     program->tbs[template_index] : (CfgTb) {
                     .start = pc,
@@ -1030,7 +1071,7 @@ static int tbset_apply(const char *path, const char *source_path,
             if (error && error_size) {
                 snprintf(error, error_size,
                          "%s: key %zu address 0x%" PRIx64
-                         " is outside executable ELF sections",
+                         " is outside executable source sections",
                          path, record, pc);
             }
             free(templates);
@@ -1100,7 +1141,7 @@ static int tbset_apply(const char *path, const char *source_path,
         lat_tb_key_set_destroy(&set);
         return -1;
     }
-    exclude_unsupported_static(source_path, program);
+    if (!pe.section_count) exclude_unsupported_static(source_path, program);
     for (size_t i = 0; i < program->tb_count; i++) {
         if (program->tbs[i].selected) {
             program->tbs[i].semantic_flags |= CFG_TB_BOUNDED;
@@ -1149,7 +1190,7 @@ int latc_tbset_write_static(const char *path, const char *source_path,
     uint64_t load_base;
     LatTbKeySet set = {0};
     if (!path || !source_path || !program ||
-        source_identity(source_path, set.source_sha256, &load_base,
+        source_identity(source_path, set.source_sha256, &load_base, NULL,
                         error, error_size)) {
         return -1;
     }

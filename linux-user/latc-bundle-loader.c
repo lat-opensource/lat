@@ -10,6 +10,9 @@
 #include "latx-config.h"
 #include "jrra.h"
 #include "tcg/tcg.h"
+#if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
+#include "pe-image.h"
+#endif
 
 #include <elf.h>
 #include <errno.h>
@@ -23,6 +26,7 @@
 #include <unistd.h>
 
 static int bundle_self_fd = -1;
+static int bundle_pe_source_fd = -1;
 static LatcDiskFooter bundle_footer;
 static bool pretranslation_complete;
 static uint64_t stat_cfg_tbs, stat_selected, stat_pretranslated, stat_failed;
@@ -344,6 +348,109 @@ static int copy_range(int src, uint64_t offset, uint64_t size, int dst)
     return lseek(dst, 0, SEEK_SET) < 0 ? -1 : 0;
 }
 
+#if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
+static LatPeImageV2 bundle_pe_image;
+
+/* Only the translation worker needs an ELF loading view. The source bytes
+ * that are verified, exported, and used as the cache identity remain PE.
+ */
+static int write_pe_worker_view(int src, int dst, const LatPeImageV2 *image)
+{
+    Elf64_Phdr phdrs[LAT_PE_MAX_SECTIONS + 1] = {0};
+    Elf64_Ehdr eh = {
+        .e_ident = { ELFMAG0, ELFMAG1, ELFMAG2, ELFMAG3,
+                     ELFCLASS64, ELFDATA2LSB, EV_CURRENT },
+        .e_type = ET_EXEC,
+        .e_machine = EM_X86_64,
+        .e_version = EV_CURRENT,
+        .e_entry = image->preferred_base + image->entry_rva,
+        .e_phoff = sizeof(eh),
+        .e_ehsize = sizeof(eh),
+        .e_phentsize = sizeof(phdrs[0]),
+        .e_phnum = 1,
+    };
+    if (!image->preferred_base ||
+        (image->preferred_base & (TARGET_PAGE_SIZE - 1)) ||
+        !guest_range_valid_untagged(image->preferred_base, image->image_size) ||
+        !lat_pe_image_exec_offset_v2(image, image->entry_rva, NULL, NULL)) {
+        errno = ENOEXEC;
+        return -1;
+    }
+    for (uint16_t i = 0; i < image->section_count; i++) {
+        const LatPeSectionV2 *section = &image->sections[i];
+        if (!section->virtual_size) {
+            continue;
+        }
+        if (!section->rva || (section->rva & (TARGET_PAGE_SIZE - 1)) ||
+            ((section->characteristics & LAT_PE_SECTION_EXECUTE) &&
+             (section->characteristics & LAT_PE_SECTION_WRITE))) {
+            errno = ENOEXEC;
+            return -1;
+        }
+        Elf64_Phdr *ph = &phdrs[eh.e_phnum++];
+        ph->p_type = PT_LOAD;
+        ph->p_flags = (section->characteristics & LAT_PE_SECTION_READ ? PF_R : 0) |
+                      (section->characteristics & LAT_PE_SECTION_WRITE ? PF_W : 0) |
+                      (section->characteristics & LAT_PE_SECTION_EXECUTE ? PF_X : 0);
+        ph->p_offset = section->rva;
+        ph->p_vaddr = ph->p_paddr = image->preferred_base + section->rva;
+        ph->p_filesz = MIN(section->raw_size, section->virtual_size);
+        ph->p_memsz = section->virtual_size;
+        ph->p_align = TARGET_PAGE_SIZE;
+        if (ph->p_filesz && (lseek(dst, ph->p_offset, SEEK_SET) < 0 ||
+            copy_range(src, section->raw_offset, ph->p_filesz, dst))) {
+            return -1;
+        }
+    }
+    size_t phdr_size = eh.e_phnum * sizeof(phdrs[0]);
+    if (sizeof(eh) + phdr_size > TARGET_PAGE_SIZE) {
+        errno = ENOEXEC;
+        return -1;
+    }
+    phdrs[0] = (Elf64_Phdr) {
+        .p_type = PT_LOAD,
+        .p_flags = PF_R,
+        .p_vaddr = image->preferred_base,
+        .p_paddr = image->preferred_base,
+        .p_filesz = sizeof(eh) + phdr_size,
+        .p_memsz = sizeof(eh) + phdr_size,
+        .p_align = TARGET_PAGE_SIZE,
+    };
+    if (pwrite(dst, &eh, sizeof(eh), 0) != sizeof(eh) ||
+        pwrite(dst, phdrs, phdr_size, sizeof(eh)) != phdr_size) {
+        return -1;
+    }
+    return 0;
+}
+
+static int create_pe_worker_view(int src, const LatcDiskFooter *footer,
+                                 int guest)
+{
+    const char *emit = getenv("LATC_EMIT_AOT");
+    const char *native_out = getenv("LATC_NATIVE_IMAGE_OUT");
+    if (footer->aot_size || !emit || strcmp(emit, "1") ||
+        !native_out || !*native_out) {
+        errno = ENOEXEC;
+        return -1;
+    }
+
+    int source = memfd_create("latc-pe-source", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (source < 0) {
+        return -1;
+    }
+    if (copy_range(src, footer->guest_offset, footer->guest_size, source) ||
+        fcntl(source, F_ADD_SEALS,
+              F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) ||
+        lat_pe_image_read_fd_v2(source, &bundle_pe_image, NULL, 0) ||
+        write_pe_worker_view(source, guest, &bundle_pe_image)) {
+        close(source);
+        return -1;
+    }
+    bundle_pe_source_fd = source;
+    return 0;
+}
+#endif
+
 static int verify_range(int fd, uint64_t offset, uint64_t size,
                         const char expected[64])
 {
@@ -490,11 +597,26 @@ int latc_bundle_inject_argv(int *argc, char ***argv)
         named_guest = automatic_guest;
     }
     started = monotonic_ns();
+    bool pe = false;
+#if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
+    char magic[2];
+    pe = footer.guest_size >= sizeof(magic) &&
+        pread(self, magic, sizeof(magic), footer.guest_offset) == sizeof(magic) &&
+        !memcmp(magic, "MZ", sizeof(magic));
+#endif
     int guest = named_guest && *named_guest ?
         open(named_guest, O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0700) :
         (int)syscall(SYS_memfd_create, "latc-x86-guest", 0);
-    if (guest < 0 || copy_range(self, footer.guest_offset,
-                                footer.guest_size, guest)) {
+    int guest_error = guest < 0 ? -1 : 0;
+    if (!guest_error && !pe) {
+        guest_error = copy_range(self, footer.guest_offset, footer.guest_size, guest);
+    }
+#if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
+    if (!guest_error && pe) {
+        guest_error = create_pe_worker_view(self, &footer, guest);
+    }
+#endif
+    if (guest_error) {
         if (guest >= 0) close(guest);
         rc = -1; goto out;
     }
@@ -578,6 +700,11 @@ static int hex_nibble(char value)
 bool latc_bundle_native_export_eligible(void)
 {
     return bundle_self_fd >= 0 && !bundle_footer.aot_size;
+}
+
+int latc_bundle_pe_source_fd(void)
+{
+    return bundle_pe_source_fd;
 }
 
 int latc_bundle_verified_guest_digest(uint8_t digest[32])
@@ -706,6 +833,16 @@ invalid:
 void latc_bundle_pretranslate(struct CPUState *cpu, uint64_t guest_entry)
 {
     if (bundle_self_fd < 0 || !cpu) return;
+    uint64_t load_bias = 0;
+#if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
+    if (bundle_pe_source_fd >= 0) {
+        if (guest_entry != bundle_pe_image.preferred_base + bundle_pe_image.entry_rva) {
+            fprintf(stderr, "latc: PE worker did not map its fixed entry\n");
+            return;
+        }
+    } else
+#endif
+    {
     Elf64_Ehdr elf;
     if (bundle_footer.guest_size < sizeof(elf) ||
         pread(bundle_self_fd, &elf, sizeof(elf),
@@ -715,7 +852,8 @@ void latc_bundle_pretranslate(struct CPUState *cpu, uint64_t guest_entry)
         fprintf(stderr, "latc: invalid embedded ELF load bias\n");
         return;
     }
-    uint64_t load_bias = elf.e_type == ET_DYN ? guest_entry - elf.e_entry : 0;
+    load_bias = elf.e_type == ET_DYN ? guest_entry - elf.e_entry : 0;
+    }
     LatcDiskCfgHeader header;
     if (read_cfg(&header, sizeof(header), 0) ||
         memcmp(header.magic, LATC_CFG_MAGIC, 8) ||

@@ -10,4 +10,7 @@ int lat_aot_v2_module_open(const char *path,
                            LatAotLoadedModuleV2 *module,
                            char *error, size_t error_size);
 
+const LatAotPeConfigV2 *lat_aot_v2_module_pe_config(
+    const LatAotLoadedModuleV2 *module);
+
 #endif

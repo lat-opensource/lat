@@ -1,5 +1,6 @@
 #include "native-image.h"
 #include "lat-translation-config.h"
+#include "../../aot-v2/runtime/pe-image.h"
 
 #include <elf.h>
 #include <stdarg.h>
@@ -113,6 +114,34 @@ static int tb_fallback_symbol_valid(uint32_t symbol)
            symbol == LAT_NATIVE_SYMBOL_EPILOGUE_RET_0;
 }
 
+static int validate_pe_guest(const LatNativeImageHeaderV2 *header,
+                             const uint8_t *guest, LatPeImageV2 *pe,
+                             char *error, size_t error_size)
+{
+    if (header->flags & (LAT_NATIVE_IMAGE_PIE |
+                         LAT_NATIVE_IMAGE_X86_STATIC_EXEC |
+                         LAT_NATIVE_IMAGE_C_ABI_DISPATCH_SMOKE |
+                         LAT_NATIVE_IMAGE_C_ABI_STATE_SMOKE |
+                         LAT_NATIVE_IMAGE_C_ABI_SMOKE) ||
+        header->guest_image_size > G_MAXSSIZE ||
+        lat_pe_image_parse_v2(guest, header->guest_image_size, pe,
+                              error, error_size) ||
+        pe->preferred_base != header->preferred_guest_base ||
+        pe->preferred_base + pe->entry_rva != header->guest_entry) {
+        return invalid(error, error_size, "invalid fixed-base PE native guest");
+    }
+    uint8_t digest[32];
+    gsize digest_size = sizeof(digest);
+    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    g_checksum_update(checksum, guest, header->guest_image_size);
+    g_checksum_get_digest(checksum, digest, &digest_size);
+    g_checksum_free(checksum);
+    if (memcmp(digest, header->guest_sha256, sizeof(digest))) {
+        return invalid(error, error_size, "PE native guest digest mismatch");
+    }
+    return 0;
+}
+
 int lat_native_image_validate(const void *data, size_t size,
                               char *error, size_t error_size)
 {
@@ -136,29 +165,35 @@ int lat_native_image_validate(const void *data, size_t size,
         return invalid(error, error_size, "invalid LAT build ID");
     }
     static const uint8_t zero_digest[32];
-    if (!!(header->flags & LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED) ==
+    bool replay = header->flags & LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED;
+    bool pe_config = header->flags & LAT_NATIVE_IMAGE_PE_CONFIG;
+    if ((replay && pe_config) ||
+        (replay || pe_config) ==
         !memcmp(header->translation_config_sha256, zero_digest, 32)) {
         return invalid(error, error_size,
                        "invalid native translation configuration identity");
     }
-    if (header->flags & LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED) {
+    if (replay || pe_config) {
         LatTranslationConfig config, identity;
         uint8_t digest[32];
-        if (header->translation_config_projection != 1 ||
+        uint32_t projection = replay ? 1 :
+            LAT_NATIVE_CONFIG_PROJECTION_PE_FIXED_BASE;
+        if (header->translation_config_projection != projection ||
             header->translation_config_size > LAT_NATIVE_CONFIG_CAPACITY ||
             header->translation_config_size > size ||
             lat_translation_config_decode(
                 (const uint8_t *)data + size - header->translation_config_size,
                 header->translation_config_size, NULL, &config, error, error_size) ||
-            !config.native_replay_domain || config.compatibility_complete ||
+            config.native_replay_domain != replay ||
+            config.compatibility_complete ||
             config.guest_abi != LAT_CONFIG_ABI_X86_64 ||
             config.values[LAT_CONFIG_LEGACY_AOT] != 0 ||
             config.values[LAT_CONFIG_PARALLEL] != 1 ||
-            config.values[LAT_CONFIG_SOFTFPU] ||
-            config.values[LAT_CONFIG_JR_RA] ||
-            config.values[LAT_CONFIG_ANONYM] ||
-            config.values[LAT_CONFIG_MEM_TEST] ||
-            config.values[LAT_CONFIG_MINKE_16K_PAGE_CHECK] ||
+            (replay && (config.values[LAT_CONFIG_SOFTFPU] ||
+                        config.values[LAT_CONFIG_JR_RA] ||
+                        config.values[LAT_CONFIG_ANONYM] ||
+                        config.values[LAT_CONFIG_MEM_TEST] ||
+                        config.values[LAT_CONFIG_MINKE_16K_PAGE_CHECK])) ||
             lat_translation_config_digest(&config, digest, error, error_size) ||
             memcmp(digest, header->translation_config_sha256, 32) ||
             lat_translation_config_init(&identity, header->lat_build_id,
@@ -179,13 +214,19 @@ int lat_native_image_validate(const void *data, size_t size,
         return invalid(error, error_size, "native image has an empty section");
     }
     if (!range_valid(header->guest_image_offset, header->guest_image_size,
-                     size) ||
+                     payload_size) ||
         !range_valid(header->code_offset, header->code_size, size)) {
         return invalid(error, error_size, "native image payload is truncated");
     }
     if (header->code_offset <
         header->guest_image_offset + header->guest_image_size) {
         return invalid(error, error_size, "native image sections overlap");
+    }
+    LatPeImageV2 pe;
+    if (pe_config && validate_pe_guest(header,
+            (const uint8_t *)data + header->guest_image_offset, &pe,
+            error, error_size)) {
+        return -1;
     }
     if (header->tb_count > UINT64_MAX / sizeof(*tbs)) {
         return invalid(error, error_size, "native TB table is too large");
@@ -264,9 +305,15 @@ int lat_native_image_validate(const void *data, size_t size,
     tbs = (const void *)((const unsigned char *)data +
                          header->tb_table_offset);
     for (uint64_t i = 0; i < header->tb_count; i++) {
-        if ((header->flags & LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED) &&
-            tbs[i].flags != 3) {
+        if (replay && tbs[i].flags != 3) {
             return invalid(error, error_size, "native replay requires parallel TB keys");
+        }
+        if (pe_config && (tbs[i].flags != 3 ||
+                          tbs[i].guest_pc < pe.preferred_base ||
+                          !lat_pe_image_exec_offset_v2(
+                              &pe, tbs[i].guest_pc - pe.preferred_base,
+                              NULL, NULL))) {
+            return invalid(error, error_size, "invalid fixed-base PE native TB key");
         }
         if (tbs[i].code_offset >= header->code_size ||
             tbs[i].code_size > header->code_size - tbs[i].code_offset) {

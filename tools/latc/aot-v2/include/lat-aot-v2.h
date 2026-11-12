@@ -8,6 +8,10 @@
 #define LAT_AOT_V2_NOTE_TYPE 0x4c415432u
 #define LAT_AOT_V2_NOTE_NAME "LAT"
 #define LAT_AOT_V2_DESCRIPTOR_SYMBOL "lat_aot_module_v2"
+#define LAT_AOT_V2_PE_CONFIG_SYMBOL "lat_aot_pe_config_v2"
+#define LAT_AOT_V2_PE_CONFIG_MAGIC "LATPEV2"
+#define LAT_AOT_V2_PE_CONFIG_VERSION 1u
+#define LAT_AOT_V2_PE_CONFIG_CAPACITY 1024u
 #define LAT_AOT_V2_MODULE_VERSION "LAT_AOT_MODULE_2.0"
 #define LAT_AOT_V2_RUNTIME_SONAME "liblat-aot-runtime.so.2"
 #define LAT_AOT_V2_RUNTIME_ABI_SYMBOL "lat_aot_runtime_abi_version"
@@ -105,6 +109,15 @@ typedef struct LatAotModuleV2 {
     const LatAotGuestSlotV2 *guest_slot_begin;
     const LatAotGuestSlotV2 *guest_slot_end;
 } LatAotModuleV2;
+
+/* Optional read-only symbol required before binding a fixed-base PE module. */
+typedef struct LatAotPeConfigV2 {
+    uint8_t magic[8];
+    uint32_t version;
+    uint32_t encoded_size;
+    uint64_t preferred_base;
+    uint8_t encoded[LAT_AOT_V2_PE_CONFIG_CAPACITY];
+} LatAotPeConfigV2;
 
 typedef struct LatAotExpectedV2 {
     uint8_t source_sha256[32];
@@ -216,6 +229,8 @@ _Static_assert(sizeof(LatAotGuestSlotV2) == 16,
                "AOT v2 guest slot ABI size changed");
 _Static_assert(sizeof(LatAotModuleV2) == 192,
                "AOT v2 module ABI size changed");
+_Static_assert(sizeof(LatAotPeConfigV2) == 1048,
+               "AOT v2 PE configuration ABI size changed");
 _Static_assert(sizeof(LatAotRuntimeTargetsV2) == 520,
                "AOT v2 runtime target ABI size changed");
 

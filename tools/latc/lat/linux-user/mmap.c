@@ -185,7 +185,7 @@ static int target_mprotect_internal(abi_ulong start, abi_ulong len,
 #if defined(CONFIG_LATX) && defined(TARGET_X86_64)
     bool was_executable = true;
     for (addr = start; addr < end; addr += TARGET_PAGE_SIZE) {
-        if (!(page_get_flags(addr) & PAGE_EXEC)) {
+        if ((page_get_flags(addr) & (PAGE_EXEC | PAGE_WRITE_ORG)) != PAGE_EXEC) {
             was_executable = false;
             break;
         }

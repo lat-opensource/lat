@@ -3,6 +3,8 @@
 #endif
 
 #include "guest-pe-map.h"
+#include "pe-fixture.h"
+#include "pe-image.h"
 
 #include <assert.h>
 #include <fcntl.h>
@@ -11,70 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-#define FIXTURE_SIZE 0x1000
-#define NT_OFFSET 0x80
-#define OPTIONAL_OFFSET (NT_OFFSET + 24)
-#define SECTION_OFFSET (OPTIONAL_OFFSET + 240)
-
-static void write16(uint8_t *data, uint16_t value)
-{
-    value = GUINT16_TO_LE(value);
-    memcpy(data, &value, sizeof(value));
-}
-
-static void write32(uint8_t *data, uint32_t value)
-{
-    value = GUINT32_TO_LE(value);
-    memcpy(data, &value, sizeof(value));
-}
-
-static void write64(uint8_t *data, uint64_t value)
-{
-    value = GUINT64_TO_LE(value);
-    memcpy(data, &value, sizeof(value));
-}
-
-static void section(uint8_t *data, const char name[8], uint32_t rva,
-                     uint32_t virtual_size, uint32_t raw_offset,
-                     uint32_t raw_size, uint32_t characteristics)
-{
-    memcpy(data, name, 8);
-    write32(data + 8, virtual_size);
-    write32(data + 12, rva);
-    write32(data + 16, raw_size);
-    write32(data + 20, raw_offset);
-    write32(data + 36, characteristics);
-}
-
-static void fixture(uint8_t data[FIXTURE_SIZE])
-{
-    memset(data, 0, FIXTURE_SIZE);
-    memcpy(data, "MZ", 2);
-    write32(data + 0x3c, NT_OFFSET);
-    memcpy(data + NT_OFFSET, "PE\0\0", 4);
-    write16(data + NT_OFFSET + 4, 0x8664);
-    write16(data + NT_OFFSET + 6, 3);
-    write16(data + NT_OFFSET + 20, 240);
-    write16(data + NT_OFFSET + 22, 2);
-    uint8_t *optional = data + OPTIONAL_OFFSET;
-    write16(optional, 0x20b);
-    write32(optional + 16, 0x2020);
-    write64(optional + 24, 0x140000000);
-    write32(optional + 32, 0x1000);
-    write32(optional + 36, 0x200);
-    write32(optional + 56, 0x5000);
-    write32(optional + 60, 0x400);
-    write32(optional + 108, 16);
-    section(data + SECTION_OFFSET, "renamed!", 0x2000, 0x180,
-            0x400, 0x200, 0x60000020);
-    section(data + SECTION_OFFSET + 40, ".text\0\0\0", 0x3000, 0x80,
-            0x600, 0x200, 0x40000040);
-    section(data + SECTION_OFFSET + 80, ".data\0\0\0", 0x4000, 0x280,
-            0x800, 0x200, 0x60000020);
-    memset(data + 0x400, 0x90, 0x200);
-    memset(data + 0x800, 0xcc, 0x200);
-}
 
 static int temporary_fd(void)
 {
@@ -94,6 +32,31 @@ static void store(int fd, const uint8_t *data, size_t size)
 {
     assert(!ftruncate(fd, size));
     assert(pwrite(fd, data, size, 0) == (ssize_t)size);
+}
+
+static void image_parser(int fd, uint8_t data[FIXTURE_SIZE])
+{
+    LatPeImageV2 memory, file;
+    char error[256];
+    assert(!lat_pe_image_parse_v2(data, FIXTURE_SIZE, &memory,
+                                 error, sizeof(error)));
+    assert(!lat_pe_image_read_fd_v2(fd, &file, error, sizeof(error)));
+    assert(memory.preferred_base == file.preferred_base &&
+           memory.section_count == file.section_count);
+    assert(lat_pe_image_has_magic_fd_v2(fd));
+    uint64_t offset;
+    size_t available;
+    assert(lat_pe_image_exec_offset_v2(&memory, 0x2020, &offset, &available));
+    assert(offset == 0x420 && available == 0x160);
+    assert(lat_pe_image_exec_offset_v2(&memory, 0x41ff, &offset, &available));
+    assert(offset == 0x9ff && available == 1);
+    assert(!lat_pe_image_exec_offset_v2(&memory, 0x4200, NULL, NULL));
+    assert(!lat_pe_image_exec_offset_v2(&memory, 0x2180, NULL, NULL));
+    assert(!lat_pe_image_exec_offset_v2(&memory, 0x3000, NULL, NULL));
+    for (size_t size = 0; size < FIXTURE_SIZE; size++) {
+        assert(lat_pe_image_parse_v2(data, size, &file, error, sizeof(error)) ==
+               (size < 0xa00 ? -1 : 0));
+    }
 }
 
 static LatGuestPeInfoV2 inspect(int fd, uint64_t start, uint64_t size,
@@ -245,7 +208,7 @@ static void malformed_headers(int fd, uint8_t data[FIXTURE_SIZE])
         {SECTION_OFFSET + 40 + 20, 0x500, 4},
     };
     for (size_t i = 0; i < G_N_ELEMENTS(corrupt); i++) {
-        fixture(data);
+        build_pe_fixture(data);
         if (corrupt[i].width == 2) {
             write16(data + corrupt[i].offset, corrupt[i].value);
         } else {
@@ -254,7 +217,7 @@ static void malformed_headers(int fd, uint8_t data[FIXTURE_SIZE])
         store(fd, data, FIXTURE_SIZE);
         rejects(fd, 0x140002000, 0x200, 0x400);
     }
-    fixture(data);
+    build_pe_fixture(data);
     write64(data + OPTIONAL_OFFSET + 24, UINT64_MAX - 0x10);
     store(fd, data, FIXTURE_SIZE);
     rejects(fd, 0x140002000, 0x200, 0x400);
@@ -263,7 +226,7 @@ static void malformed_headers(int fd, uint8_t data[FIXTURE_SIZE])
                                        OPTIONAL_OFFSET + 111,
                                        SECTION_OFFSET + 119, 0x9ff};
     for (size_t i = 0; i < G_N_ELEMENTS(truncated); i++) {
-        fixture(data);
+        build_pe_fixture(data);
         store(fd, data, truncated[i]);
         rejects(fd, 0x140002000, 0x200, 0x400);
     }
@@ -271,7 +234,7 @@ static void malformed_headers(int fd, uint8_t data[FIXTURE_SIZE])
 
 static void flat_image(int fd, uint8_t data[FIXTURE_SIZE])
 {
-    fixture(data);
+    build_pe_fixture(data);
     write32(data + SECTION_OFFSET + 12, 0x400);
     write32(data + SECTION_OFFSET + 40 + 12, 0x600);
     write32(data + SECTION_OFFSET + 80 + 12, 0x800);
@@ -291,7 +254,7 @@ static void flat_image(int fd, uint8_t data[FIXTURE_SIZE])
     assert(lat_guest_pe_tracker_lookup_v2(tracker, info.guest_base + 0x420, NULL));
     lat_guest_pe_tracker_free_v2(tracker);
 
-    fixture(data);
+    build_pe_fixture(data);
     write32(data + SECTION_OFFSET + 8, 0);
     store(fd, data, FIXTURE_SIZE);
     info = inspect(fd, 0x140002000, 0x200, 0x400);
@@ -302,8 +265,9 @@ int main(void)
 {
     uint8_t data[FIXTURE_SIZE];
     int fd = temporary_fd();
-    fixture(data);
+    build_pe_fixture(data);
     store(fd, data, sizeof(data));
+    image_parser(fd, data);
     mapped_sources(fd, data);
     malformed_headers(fd, data);
     flat_image(fd, data);
