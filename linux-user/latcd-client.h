@@ -17,6 +17,19 @@ int latcd_client_channel_submit_keys_fd(int channel_fd, int source_fd,
                                         uint64_t request_id, uint64_t sequence,
                                         char *error, size_t error_size);
 
+/* Lifecycle operations are intentionally separate from compiler work. They use
+ * short bounded timeouts and failures are non-fatal to the runner. */
+int latcd_client_session_attach(const char *socket_path, uint64_t session_id,
+                                uint64_t participant_id, char *error,
+                                size_t error_size);
+int latcd_client_session_heartbeat(const char *socket_path,
+                                   uint64_t session_id,
+                                   uint64_t participant_id, char *error,
+                                   size_t error_size);
+int latcd_client_session_detach(const char *socket_path, uint64_t session_id,
+                                uint64_t participant_id, char *error,
+                                size_t error_size);
+
 /* Registration retains source/config and returns a random epoch basename.
  * Success is not key acceptance or publication. Output is empty on failure,
  * including a lost reply (which may leave a registered stream on the daemon).

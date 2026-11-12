@@ -42,6 +42,11 @@ static int latcd_client_operation_timeout(uint32_t operation)
     } else if (operation == LATCD_OP_HELLO) {
         name = "LATX_AOT_V2_HELLO_TIMEOUT_MS";
         fallback = 3000;
+    } else if (operation == LATCD_OP_SESSION_ATTACH ||
+               operation == LATCD_OP_SESSION_HEARTBEAT ||
+               operation == LATCD_OP_SESSION_DETACH) {
+        name = "LATX_AOT_V2_SESSION_TIMEOUT_MS";
+        fallback = 500;
     } else {
         return 120000;
     }
@@ -237,6 +242,31 @@ int latcd_client_channel_submit_keys_fd(int channel_fd, int source_fd,
     close(replies[0]);
     errno = saved;
     return result;
+}
+
+int latcd_client_session_attach(const char *socket_path, uint64_t session_id,
+                                uint64_t participant_id, char *error,
+                                size_t error_size)
+{
+    return exchange(socket_path, -1, -1, LATCD_OP_SESSION_ATTACH, 0,
+                    session_id, participant_id, NULL, NULL, error, error_size);
+}
+
+int latcd_client_session_heartbeat(const char *socket_path,
+                                   uint64_t session_id,
+                                   uint64_t participant_id, char *error,
+                                   size_t error_size)
+{
+    return exchange(socket_path, -1, -1, LATCD_OP_SESSION_HEARTBEAT, 0,
+                    session_id, participant_id, NULL, NULL, error, error_size);
+}
+
+int latcd_client_session_detach(const char *socket_path, uint64_t session_id,
+                                uint64_t participant_id, char *error,
+                                size_t error_size)
+{
+    return exchange(socket_path, -1, -1, LATCD_OP_SESSION_DETACH, 0,
+                    session_id, participant_id, NULL, NULL, error, error_size);
 }
 
 static int register_journal(const char *path, int channel, int source, int config,

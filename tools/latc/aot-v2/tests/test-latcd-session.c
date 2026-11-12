@@ -1,0 +1,230 @@
+#define _GNU_SOURCE
+
+#define main latcd_program_main
+#include "../../latcd/main.c"
+#undef main
+
+#include "latcd-client.h"
+
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int test_fail(const char *message)
+{
+    fprintf(stderr, "test-latcd-session: %s\n", message);
+    return 1;
+}
+
+static uint64_t stats_counter(const char *stats, const char *name)
+{
+    char *contents = NULL;
+    if (g_file_get_contents(stats, &contents, NULL, NULL)) {
+        char *field = g_strdup_printf("\"%s\":", name);
+        char *position = strstr(contents, field);
+        uint64_t value = UINT64_MAX;
+        if (position) {
+            position += strlen(field);
+            char *end = NULL;
+            errno = 0;
+            value = g_ascii_strtoull(position, &end, 10);
+            if (errno || end == position) value = UINT64_MAX;
+        }
+        g_free(field);
+        g_free(contents);
+        return value;
+    }
+    return UINT64_MAX;
+}
+
+static bool wait_counter(const char *stats, const char *name, uint64_t expected)
+{
+    for (unsigned attempt = 0; attempt < 120; attempt++) {
+        if (stats_counter(stats, name) == expected) return true;
+        g_usleep(50 * 1000);
+    }
+    fprintf(stderr, "test-latcd-session: timed out waiting for %s=%" PRIu64
+            " (actual=%" PRIu64 ")\n", name, expected,
+            stats_counter(stats, name));
+    return false;
+}
+
+static void sleep_ms(unsigned milliseconds)
+{
+    g_usleep((gulong)milliseconds * 1000);
+}
+
+static pid_t start_daemon(const char *socket_path, const char *cache,
+                          const char *stats)
+{
+    LatcdConfig config = {
+        .socket_path = socket_path,
+        .cache_dir = cache,
+        .compiler = "/bin/true",
+        .runner = "/bin/true",
+        .runtime_dir = "/",
+        .stats_path = stats,
+        .max_input = 4096,
+        .address_space_limit = UINT64_C(1) << 30,
+        .file_size_limit = UINT64_C(1) << 20,
+        .max_queue_bytes = 4096,
+        .max_cache_bytes = UINT64_C(1) << 20,
+        .max_jobs = 8,
+        .workers = 1,
+        .max_negative = 8,
+        .negative_ms = 100,
+        .cpu_seconds = 10,
+        .open_files = 32,
+        .compress_native = true,
+        .session_lease_ms = 800,
+        .session_close_ms = 300,
+    };
+    pid_t daemon = fork();
+    if (daemon < 0) return -1;
+    if (!daemon) {
+        _exit(run_service(&config));
+    }
+    for (unsigned attempt = 0; attempt < 500; attempt++) {
+        if (!access(socket_path, F_OK)) return daemon;
+        if (waitpid(daemon, NULL, WNOHANG) == daemon) return -1;
+        g_usleep(10 * 1000);
+    }
+    kill(daemon, SIGKILL);
+    waitpid(daemon, NULL, 0);
+    return -1;
+}
+
+static void stop_daemon(pid_t daemon)
+{
+    kill(daemon, SIGTERM);
+    int status;
+    while (waitpid(daemon, &status, 0) < 0 && errno == EINTR) {
+    }
+}
+
+static int session_request(uint32_t operation, const char *socket_path,
+                           uint64_t session, uint64_t participant,
+                           bool expected_success)
+{
+    char error[256] = {0};
+    int result;
+    if (operation == LATCD_OP_SESSION_ATTACH) {
+        result = latcd_client_session_attach(socket_path, session, participant,
+                                             error, sizeof(error));
+    } else if (operation == LATCD_OP_SESSION_HEARTBEAT) {
+        result = latcd_client_session_heartbeat(socket_path, session,
+                                                participant, error,
+                                                sizeof(error));
+    } else {
+        result = latcd_client_session_detach(socket_path, session, participant,
+                                             error, sizeof(error));
+    }
+    if ((!result) != expected_success) {
+        fprintf(stderr, "test-latcd-session: operation=%u: %s\n",
+                operation, error[0] ? error : "unexpected result");
+        return -1;
+    }
+    return 0;
+}
+
+int main(void)
+{
+    const char *temporary = getenv("TMPDIR");
+    char *fallback = NULL;
+    if (!temporary || !*temporary) {
+        const char *home = getenv("HOME");
+        if (!home || asprintf(&fallback, "%s/tmp", home) < 0) {
+            return test_fail("cannot locate temporary directory");
+        }
+        temporary = fallback;
+    }
+    char *work = g_strdup_printf("%s/test-latcd-session.XXXXXX", temporary);
+    g_free(fallback);
+    if (!mkdtemp(work) || chmod(work, 0700)) {
+        return test_fail("cannot create test directory");
+    }
+    char *socket_path = g_build_filename(work, "latcd.sock", NULL);
+    char *cache = g_build_filename(work, "cache", NULL);
+    char *stats = g_build_filename(work, "stats.json", NULL);
+    const uint64_t session_a = UINT64_C(0x1111111111111111);
+    const uint64_t session_b = UINT64_C(0x2222222222222222);
+
+    pid_t daemon = start_daemon(socket_path, cache, stats);
+    if (daemon < 0) return test_fail("cannot start session service");
+    if (session_request(LATCD_OP_SESSION_ATTACH, socket_path, session_a, 1, true) ||
+        session_request(LATCD_OP_SESSION_ATTACH, socket_path, session_a, 2, true) ||
+        session_request(LATCD_OP_SESSION_ATTACH, socket_path, session_b, 3, true) ||
+        !wait_counter(stats, "sessions_active", 2) ||
+        !wait_counter(stats, "session_participants", 3)) {
+        return test_fail("initial session attachment accounting failed");
+    }
+    if (session_request(LATCD_OP_SESSION_DETACH, socket_path, session_a, 1, true) ||
+        session_request(LATCD_OP_SESSION_DETACH, socket_path, session_a, 2, true) ||
+        !wait_counter(stats, "session_detaches", 2) ||
+        !wait_counter(stats, "session_participants", 1)) {
+        return test_fail("participant detach accounting failed");
+    }
+
+    /* A late participant cancels the pending close before the close grace. */
+    sleep_ms(100);
+    if (session_request(LATCD_OP_SESSION_ATTACH, socket_path, session_a, 4, true) ||
+        !wait_counter(stats, "sessions_active", 2)) {
+        return test_fail("pending session close was not cancelled");
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        sleep_ms(200);
+        if (session_request(LATCD_OP_SESSION_HEARTBEAT, socket_path,
+                            session_a, 4, true)) {
+            return test_fail("live session heartbeat failed");
+        }
+    }
+    if (stats_counter(stats, "session_close_events") != 0 ||
+        session_request(LATCD_OP_SESSION_DETACH, socket_path,
+                        session_a, 4, true)) {
+        return test_fail("heartbeat did not keep the session open");
+    }
+
+    /* B is never detached or refreshed; A closes normally and B by lease. */
+    if (!wait_counter(stats, "session_close_events", 2) ||
+        !wait_counter(stats, "sessions_active", 0) ||
+        !wait_counter(stats, "sessions_closed", 2) ||
+        stats_counter(stats, "session_leases_expired") < 1) {
+        return test_fail("session close or lease expiry did not converge");
+    }
+    if (session_request(LATCD_OP_SESSION_ATTACH, socket_path,
+                        session_a, 5, false) ||
+        session_request(LATCD_OP_SESSION_DETACH, socket_path,
+                        session_a, 5, true) ||
+        stats_counter(stats, "session_close_events") != 2) {
+        return test_fail("closed session was resurrected or closed twice");
+    }
+    stop_daemon(daemon);
+
+    /* Session state is memory-only: a daemon restart must not reuse tombstones. */
+    daemon = start_daemon(socket_path, cache, stats);
+    if (daemon < 0) return test_fail("cannot restart session service");
+    if (session_request(LATCD_OP_SESSION_ATTACH, socket_path,
+                        session_a, 6, true) ||
+        !wait_counter(stats, "session_attaches", 1) ||
+        !wait_counter(stats, "sessions_active", 1) ||
+        stats_counter(stats, "session_close_events") != 0) {
+        return test_fail("daemon restart reused stale session state");
+    }
+    if (session_request(LATCD_OP_SESSION_DETACH, socket_path,
+                        session_a, 6, true)) {
+        return test_fail("restarted daemon detach failed");
+    }
+    stop_daemon(daemon);
+
+    g_free(stats);
+    g_free(cache);
+    g_free(socket_path);
+    g_free(work);
+    puts("latcd session lifecycle tests: PASS");
+    return 0;
+}

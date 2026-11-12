@@ -45,7 +45,7 @@ FORMAT_OBJ := $(BUILD)/format/bundle.o
 		test-aot-v2-glibc-runner test-aot-v2-signal-runner \
 		test-aot-v2-dynamic-runner test-aot-v2-dlopen-runner \
 		test-aot-v2-dynamic-semantics test-aot-v2-invalidation \
-		test-aot-v2-fork test-latcd-once \
+		test-aot-v2-fork test-aot-v2-session-lifecycle test-latcd-once \
 		test-latcd-service test-latcd-runner test-aot-v2-real-app test-aot-v2-m4 \
 		test-aot-v2-complex-apps test-aot-v2-complex-performance \
 		test-aot-v2-sanitize test-aot-v2-tsan test-aot-v2-libfuzzer \
@@ -182,6 +182,11 @@ $(BUILD)/tests/x86-aot-v2-invalidation: tests/x86-aot-v2-invalidation.c
 	$(X86_CC) -O2 -g -Wall -Wextra -Werror -o $@ $< -ldl -pthread
 
 $(BUILD)/tests/x86-aot-v2-fork: tests/x86-aot-v2-fork.c
+	@mkdir -p $(dir $@)
+	$(X86_CC) -O2 -g -Wall -Wextra -Werror -fPIE -pie \
+	  -Wl,--build-id=none -o $@ $< -pthread
+
+$(BUILD)/tests/x86-aot-v2-session: tests/x86-aot-v2-session.c
 	@mkdir -p $(dir $@)
 	$(X86_CC) -O2 -g -Wall -Wextra -Werror -fPIE -pie \
 	  -Wl,--build-id=none -o $@ $< -pthread
@@ -341,6 +346,7 @@ $(BUILD)/tests/test-native-migration-v12 \
 	$(BUILD)/tests/test-aot-v2-module-pack \
 	$(BUILD)/tests/test-latcd-protocol \
 	$(BUILD)/tests/test-latcd-client \
+	$(BUILD)/tests/test-latcd-session \
 	$(BUILD)/tests/test-precompile \
 	$(BUILD)/tests/test-aot-v2-guest-elf-map \
 	$(BUILD)/tests/test-aot-v2-guest-pe-map \
@@ -390,7 +396,7 @@ $(BUILD)/tests/test-native-migration-v12 \
 	  tests/test-aot-v2-dynamic-runner.sh tests/test-aot-v2-dlopen-runner.sh \
 	  tests/test-aot-v2-dynamic-semantics.sh \
 	  tests/test-aot-v2-invalidation.sh tests/test-latcd-once.sh \
-	  tests/test-aot-v2-fork.sh \
+	  tests/test-aot-v2-fork.sh tests/test-aot-v2-session-lifecycle.sh \
 	  tests/test-aot-v2-cfi-entry.sh \
 	  tests/fake-latc-invalid-module.sh tests/fake-latc-fail.sh \
 	  tests/test-latcd-service.sh \
@@ -456,6 +462,8 @@ $(BUILD)/tests/test-native-migration-v12 \
 	fi
 	$(BUILD)/tests/test-latcd-protocol
 	$(BUILD)/tests/test-latcd-client
+	mkdir -p "$${TMPDIR:-$$HOME/tmp}"
+	TMPDIR="$${TMPDIR:-$$HOME/tmp}" $(BUILD)/tests/test-latcd-session
 	mkdir -p "$${TMPDIR:-$$HOME/tmp}"
 	TMPDIR="$${TMPDIR:-$$HOME/tmp}" $(BUILD)/tests/test-auto-config
 	$(BUILD)/tests/test-precompile
@@ -618,6 +626,20 @@ $(BUILD)/tests/test-latcd-channel $(BUILD)/tests/test-latcd-coverage: \
 		$(BUILD)/latcd/journal-store.o $(BUILD)/aot-v2/common/key-journal.o \
 		$(BUILD)/aot-v2/runtime/pe-image.o \
 		$(BUILD)/aot-v2/common/translation-config.o
+
+$(BUILD)/tests/test-latcd-session: aot-v2/tests/test-latcd-session.c \
+		aot-v2/runtime/latcd-client.c $(BUILD)/latcd/protocol.o \
+		$(BUILD)/latcd/precompile.o $(BUILD)/aot-v2/compiler/module-inspect.o \
+		$(BUILD)/aot-v2/runtime/elf-validate.o \
+		$(BUILD)/aot-v2/common/tb-key-set.o \
+		$(BUILD)/latcd/journal-store.o $(BUILD)/aot-v2/common/key-journal.o \
+		$(BUILD)/aot-v2/common/translation-config.o
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ \
+	  aot-v2/tests/test-latcd-session.c aot-v2/runtime/latcd-client.c \
+	  $(filter %.o,$^) $(LDLIBS) -pthread -ldl
+
+$(BUILD)/tests/test-latcd-session: latcd/main.c
 
 test: $(BUILD)/tests/test-tbset-selection
 test: $(BUILD)/tests/test-tb-closure
@@ -1207,6 +1229,13 @@ test-aot-v2-fork: all $(BUILD)/tests/x86-aot-v2-fork
 	sh tests/test-aot-v2-fork.sh $(BUILD)/latc $(AOT_V2_RUNNER) \
 	  $(AOT_V2_RUNTIME_DIR) $(X86_ROOTFS) \
 	  $(BUILD)/tests/x86-aot-v2-fork $(BUILD)/aot-v2-fork-test
+
+test-aot-v2-session-lifecycle: all $(BUILD)/tests/x86-aot-v2-session
+	@test -n "$(AOT_V2_RUNNER)" -a -n "$(AOT_V2_RUNTIME_DIR)" || \
+	  { echo "usage: make test-aot-v2-session-lifecycle AOT_V2_RUNNER=... AOT_V2_RUNTIME_DIR=..."; exit 2; }
+	sh tests/test-aot-v2-session-lifecycle.sh $(BUILD)/latcd/latcd \
+	  $(BUILD)/latc $(AOT_V2_RUNNER) $(AOT_V2_RUNTIME_DIR) \
+	  $(BUILD)/tests/x86-aot-v2-session $(BUILD)/aot-v2-session-lifecycle-test
 
 $(BUILD)/tests/liblat-good.so: tests/fake-liblat.c
 	@mkdir -p $(dir $@)

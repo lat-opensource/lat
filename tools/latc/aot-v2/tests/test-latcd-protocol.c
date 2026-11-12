@@ -345,6 +345,37 @@ int main(void)
         return fail("valid flush-all request was rejected");
     }
 
+    const uint32_t session_operations[] = {
+        LATCD_OP_SESSION_ATTACH,
+        LATCD_OP_SESSION_HEARTBEAT,
+        LATCD_OP_SESSION_DETACH,
+    };
+    for (size_t i = 0; i < sizeof(session_operations) /
+                           sizeof(session_operations[0]); i++) {
+        sent.operation = session_operations[i];
+        sent.request_id = UINT64_C(0x1111222233334444);
+        sent.sequence = UINT64_C(0x5555666677778888) + i;
+        if (send_raw_request(sockets[0], &sent, NULL, 0) ||
+            latcd_receive_request(sockets[1], &received, &received_fd,
+                                  &received_tbset, error, sizeof(error)) ||
+            received.operation != sent.operation ||
+            received.request_id != sent.request_id ||
+            received.sequence != sent.sequence ||
+            received_fd >= 0 || received_tbset >= 0) {
+            return fail("valid session request was rejected or changed");
+        }
+    }
+    sent.operation = LATCD_OP_SESSION_DETACH;
+    if (send_raw_request(sockets[0], &sent, &source, 1)) {
+        return fail("cannot send session request with an extra descriptor");
+    }
+    error[0] = '\0';
+    if (!latcd_receive_request(sockets[1], &received, &received_fd,
+                               &received_tbset, error, sizeof(error)) ||
+        !strstr(error, "header or descriptor")) {
+        return fail("session request with an extra descriptor was accepted");
+    }
+
     int two_fds[2] = { source, source };
     sent.operation = LATCD_OP_FLUSH_SOURCE;
     if (send_raw_request(sockets[0], &sent, &source, 1)) {

@@ -68,6 +68,10 @@ static long superseded_grace_seconds(void);
 #define LATCD_NATIVE_ZSTD_MAGIC "LATNZ01"
 #define LATCD_MAX_CHANNELS 128u
 #define LATCD_MAX_FLUSHES 128u
+#define LATCD_DEFAULT_SESSION_LEASE_MS 15000u
+#define LATCD_DEFAULT_SESSION_CLOSE_MS 1000u
+#define LATCD_MAX_SESSIONS 4096u
+#define LATCD_MAX_SESSION_PARTICIPANTS 4096u
 
 typedef struct LatcdConfig {
     const char *socket_path;
@@ -91,6 +95,8 @@ typedef struct LatcdConfig {
     bool flush_only;
     bool compress_native;
     uint32_t idle_seconds;
+    uint32_t session_lease_ms;
+    uint32_t session_close_ms;
 } LatcdConfig;
 
 typedef enum LatcdNativeStorage {
@@ -185,6 +191,21 @@ typedef struct LatcdSourceState {
     uint64_t failed_sequence;
 } LatcdSourceState;
 
+typedef struct LatcdSessionParticipant {
+    int64_t last_seen_us;
+} LatcdSessionParticipant;
+
+typedef struct LatcdSession {
+    GHashTable *participants;
+    int64_t empty_since_us;
+    int64_t closed_at_us;
+    uint64_t attaches;
+    uint64_t heartbeats;
+    uint64_t detaches;
+    uint64_t leases_expired;
+    bool closed;
+} LatcdSession;
+
 typedef struct LatcdNegativeEntry {
     uint32_t failures;
     int status;
@@ -214,6 +235,7 @@ typedef struct LatcdService {
     GHashTable *source_states;
     GHashTable *static_barriers;
     GHashTable *journal_receipts;
+    GHashTable *sessions;
     pthread_t *workers;
     int stopping;
     uint64_t next_sequence;
@@ -226,6 +248,13 @@ typedef struct LatcdService {
     uint64_t negative_hits;
     uint64_t queue_full;
     uint64_t queued_bytes;
+    uint64_t session_attaches;
+    uint64_t session_heartbeats;
+    uint64_t session_detaches;
+    uint64_t session_leases_expired;
+    uint64_t session_close_events;
+    uint64_t sessions_active;
+    uint64_t sessions_closed;
 } LatcdService;
 
 typedef struct LatcdWorker {
@@ -3822,6 +3851,38 @@ static int cache_contains_tbset(const LatcdConfig *config,
     return valid;
 }
 
+static guint64 *session_key_new(uint64_t id)
+{
+    guint64 *key = g_new(guint64, 1);
+    *key = id;
+    return key;
+}
+
+static void session_free(gpointer opaque)
+{
+    LatcdSession *session = opaque;
+    if (!session) return;
+    g_hash_table_destroy(session->participants);
+    g_free(session);
+}
+
+static uint64_t session_participant_count_locked(const LatcdService *service)
+{
+    uint64_t count = 0;
+    GHashTableIter iterator;
+    gpointer value;
+
+    if (!service->sessions) return 0;
+    g_hash_table_iter_init(&iterator, service->sessions);
+    while (g_hash_table_iter_next(&iterator, NULL, &value)) {
+        LatcdSession *session = value;
+        if (!session->closed) {
+            count += g_hash_table_size(session->participants);
+        }
+    }
+    return count;
+}
+
 static void write_stats_locked(LatcdService *service)
 {
     if (!service->config->stats_path) {
@@ -3829,7 +3890,7 @@ static void write_stats_locked(LatcdService *service)
     }
     char *temporary = g_strdup_printf("%s.tmp.%ld",
         service->config->stats_path, (long)getpid());
-    char contents[1024];
+    char contents[1536];
     int length = snprintf(contents, sizeof(contents),
         "{\"requests\":%" PRIu64 ",\"queued\":%" PRIu64
         ",\"deduplicated\":%" PRIu64 ",\"cache_hits\":%" PRIu64
@@ -3838,6 +3899,14 @@ static void write_stats_locked(LatcdService *service)
         ",\"queue_depth\":%u,\"queue_bytes\":%" PRIu64
         ",\"active_jobs\":%u,\"running_sources\":%u,\"workers\":%u"
         ",\"max_cache_bytes\":%" PRIu64
+        ",\"session_attaches\":%" PRIu64
+        ",\"session_heartbeats\":%" PRIu64
+        ",\"session_detaches\":%" PRIu64
+        ",\"session_leases_expired\":%" PRIu64
+        ",\"session_close_events\":%" PRIu64
+        ",\"sessions_active\":%" PRIu64
+        ",\"sessions_closed\":%" PRIu64
+        ",\"session_participants\":%" PRIu64
         ",\"cache_owner_pid\":%ld}\n",
         service->requests, service->queued, service->deduplicated,
         service->cache_hits, service->compiled, service->failed,
@@ -3845,7 +3914,12 @@ static void write_stats_locked(LatcdService *service)
         service->queued_bytes,
         g_hash_table_size(service->active),
         g_hash_table_size(service->running_sources), service->config->workers,
-        service->config->max_cache_bytes, (long)getpid());
+        service->config->max_cache_bytes,
+        service->session_attaches, service->session_heartbeats,
+        service->session_detaches, service->session_leases_expired,
+        service->session_close_events, service->sessions_active,
+        service->sessions_closed,
+        session_participant_count_locked(service), (long)getpid());
     int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd >= 0) {
         ssize_t written = write(fd, contents, length);
@@ -4212,6 +4286,210 @@ static void response_init(LatcdResponseV2 *response, uint64_t request_id)
     response->version = LATCD_PROTOCOL_VERSION;
     response->size = sizeof(*response);
     response->request_id = request_id;
+}
+
+static bool session_make_room_locked(LatcdService *service)
+{
+    if (g_hash_table_size(service->sessions) < LATCD_MAX_SESSIONS) {
+        return true;
+    }
+    GHashTableIter iterator;
+    gpointer key = NULL, value = NULL;
+    gpointer oldest_key = NULL;
+    LatcdSession *oldest = NULL;
+    g_hash_table_iter_init(&iterator, service->sessions);
+    while (g_hash_table_iter_next(&iterator, &key, &value)) {
+        LatcdSession *session = value;
+        if (session->closed &&
+            (!oldest || session->closed_at_us < oldest->closed_at_us)) {
+            oldest_key = key;
+            oldest = session;
+        }
+    }
+    if (!oldest) return false;
+    g_hash_table_remove(service->sessions, oldest_key);
+    return true;
+}
+
+static LatcdSession *session_lookup_locked(LatcdService *service, uint64_t id)
+{
+    guint64 key = id;
+    return g_hash_table_lookup(service->sessions, &key);
+}
+
+static LatcdSession *session_get_or_create_locked(LatcdService *service,
+                                                   uint64_t id,
+                                                   int64_t now)
+{
+    LatcdSession *session = session_lookup_locked(service, id);
+    if (!session) {
+        if (!session_make_room_locked(service)) return NULL;
+        session = g_new0(LatcdSession, 1);
+        session->participants = g_hash_table_new_full(
+            g_int64_hash, g_int64_equal, g_free, g_free);
+        session->empty_since_us = now;
+        g_hash_table_insert(service->sessions, session_key_new(id), session);
+        service->sessions_active++;
+    }
+    return session;
+}
+
+static LatcdSessionParticipant *session_participant_lookup_locked(
+    LatcdSession *session, uint64_t id)
+{
+    guint64 key = id;
+    return g_hash_table_lookup(session->participants, &key);
+}
+
+static bool session_participant_add_locked(LatcdSession *session, uint64_t id,
+                                            int64_t now)
+{
+    if (g_hash_table_size(session->participants) >=
+        LATCD_MAX_SESSION_PARTICIPANTS) {
+        return false;
+    }
+    LatcdSessionParticipant *participant = g_new0(LatcdSessionParticipant, 1);
+    participant->last_seen_us = now;
+    g_hash_table_insert(session->participants, session_key_new(id), participant);
+    return true;
+}
+
+static void session_note_empty_locked(LatcdSession *session, int64_t now)
+{
+    if (!g_hash_table_size(session->participants) && !session->empty_since_us) {
+        session->empty_since_us = now;
+    }
+}
+
+static int service_session_request_locked(LatcdService *service,
+                                          const LatcdRequestV2 *request,
+                                          LatcdResponseV2 *response)
+{
+    response->request_id = request->request_id;
+    if (!request->request_id || !request->sequence) {
+        response->status = LATCD_STATUS_BAD_REQUEST;
+        g_strlcpy(response->message, "session and participant ids are required",
+                  sizeof(response->message));
+        return -1;
+    }
+
+    int64_t now = g_get_monotonic_time();
+    LatcdSession *session = session_lookup_locked(service,
+                                                  request->request_id);
+    if (request->operation == LATCD_OP_SESSION_DETACH) {
+        if (!session) {
+            response->status = LATCD_STATUS_OK;
+            g_strlcpy(response->message, "session absent",
+                      sizeof(response->message));
+            return 0;
+        }
+        if (!session->closed &&
+            g_hash_table_remove(session->participants,
+                                &(guint64){ request->sequence })) {
+            session->detaches++;
+            service->session_detaches++;
+        }
+        session_note_empty_locked(session, now);
+        response->status = LATCD_STATUS_OK;
+        response->accepted_sequence = g_hash_table_size(session->participants);
+        response->published_sequence = session->closed;
+        g_strlcpy(response->message, "session detached",
+                  sizeof(response->message));
+        return 0;
+    }
+
+    bool attach = request->operation == LATCD_OP_SESSION_ATTACH;
+    if (!attach && request->operation != LATCD_OP_SESSION_HEARTBEAT) {
+        response->status = LATCD_STATUS_BAD_REQUEST;
+        g_strlcpy(response->message, "invalid session operation",
+                  sizeof(response->message));
+        return -1;
+    }
+    if (!session) {
+        session = session_get_or_create_locked(service, request->request_id, now);
+        if (!session) {
+            response->status = LATCD_STATUS_QUEUE_FULL;
+            g_strlcpy(response->message, "session capacity exhausted",
+                      sizeof(response->message));
+            return -1;
+        }
+    }
+    if (session->closed) {
+        response->status = LATCD_STATUS_BAD_REQUEST;
+        g_strlcpy(response->message, "session is already closed",
+                  sizeof(response->message));
+        return -1;
+    }
+
+    LatcdSessionParticipant *participant =
+        session_participant_lookup_locked(session, request->sequence);
+    if (!participant) {
+        if (!session_participant_add_locked(session, request->sequence, now)) {
+            response->status = LATCD_STATUS_QUEUE_FULL;
+            g_strlcpy(response->message, "session participant capacity exhausted",
+                      sizeof(response->message));
+            return -1;
+        }
+    } else {
+        participant->last_seen_us = now;
+    }
+    if (attach) {
+        session->attaches++;
+        service->session_attaches++;
+    } else {
+        session->heartbeats++;
+        service->session_heartbeats++;
+    }
+    session->empty_since_us = 0;
+    response->status = LATCD_STATUS_OK;
+    response->accepted_sequence = g_hash_table_size(session->participants);
+    response->published_sequence = session->closed;
+    snprintf(response->message, sizeof(response->message),
+             "session %s: participants=%u", attach ? "attached" : "refreshed",
+             g_hash_table_size(session->participants));
+    return 0;
+}
+
+static unsigned session_sweep_locked(LatcdService *service, int64_t now)
+{
+    uint32_t lease_ms = service->config->session_lease_ms ?
+        service->config->session_lease_ms : LATCD_DEFAULT_SESSION_LEASE_MS;
+    int64_t lease_us = (int64_t)lease_ms * 1000;
+    int64_t close_us = (int64_t)service->config->session_close_ms * 1000;
+    unsigned closed = 0;
+    GHashTableIter sessions;
+    gpointer value;
+
+    g_hash_table_iter_init(&sessions, service->sessions);
+    while (g_hash_table_iter_next(&sessions, NULL, &value)) {
+        LatcdSession *session = value;
+        if (session->closed) continue;
+        GHashTableIter participants;
+        gpointer participant_value;
+        g_hash_table_iter_init(&participants, session->participants);
+        while (g_hash_table_iter_next(&participants, NULL, &participant_value)) {
+            LatcdSessionParticipant *participant = participant_value;
+            if (now - participant->last_seen_us >= lease_us) {
+                g_hash_table_iter_remove(&participants);
+                session->leases_expired++;
+                service->session_leases_expired++;
+            }
+        }
+        if (g_hash_table_size(session->participants)) {
+            session->empty_since_us = 0;
+            continue;
+        }
+        session_note_empty_locked(session, now);
+        if (now - session->empty_since_us < close_us) continue;
+        session->closed = true;
+        session->closed_at_us = now;
+        service->sessions_active--;
+        service->sessions_closed++;
+        service->session_close_events++;
+        closed++;
+    }
+    if (closed) write_stats_locked(service);
+    return closed;
 }
 
 static LatcdSourceState *source_state_locked(LatcdService *service,
@@ -5300,6 +5578,8 @@ static int run_service(const LatcdConfig *config)
                                                 g_free, g_free),
         .journal_receipts = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                    g_free, g_free),
+        .sessions = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+                                           g_free, session_free),
         .workers = g_new0(pthread_t, config->workers),
         .stopping = 0,
         .next_sequence = 0,
@@ -5312,6 +5592,13 @@ static int run_service(const LatcdConfig *config)
         .negative_hits = 0,
         .queue_full = 0,
         .queued_bytes = 0,
+        .session_attaches = 0,
+        .session_heartbeats = 0,
+        .session_detaches = 0,
+        .session_leases_expired = 0,
+        .session_close_events = 0,
+        .sessions_active = 0,
+        .sessions_closed = 0,
     };
     load_persisted_source_states(&service);
     LatcdWorker *worker_args = g_new0(LatcdWorker, config->workers);
@@ -5346,6 +5633,7 @@ static int run_service(const LatcdConfig *config)
         g_hash_table_destroy(service.source_states);
         g_hash_table_destroy(service.static_barriers);
         g_hash_table_destroy(service.journal_receipts);
+        g_hash_table_destroy(service.sessions);
         return 1;
     }
     pthread_mutex_lock(&service.lock);
@@ -5394,6 +5682,14 @@ static int run_service(const LatcdConfig *config)
         admit_journal_receipts_periodically(
             config, &service, journal_build, journal_codegen,
             &last_journal_admission, &journal_admission_error);
+        pthread_mutex_lock(&service.lock);
+        unsigned closed_sessions = session_sweep_locked(
+            &service, g_get_monotonic_time());
+        pthread_mutex_unlock(&service.lock);
+        if (closed_sessions) {
+            fprintf(stderr, "latcd: closed %u idle session%s\n",
+                    closed_sessions, closed_sessions == 1 ? "" : "s");
+        }
         int available = poll(channels, channel_count, 250);
         if (available < 0 && errno == EINTR) {
             continue;
@@ -5401,7 +5697,8 @@ static int run_service(const LatcdConfig *config)
         if (available <= 0) {
             pthread_mutex_lock(&service.lock);
             bool busy = channel_count > 1 || pending_flushes->len || service.queue->len ||
-                g_hash_table_size(service.running_sources);
+                g_hash_table_size(service.running_sources) ||
+                service.sessions_active;
             pthread_mutex_unlock(&service.lock);
             busy |= atomic_load(&active_precompiles) ||
                 (precompile_pool && g_thread_pool_unprocessed(precompile_pool));
@@ -5438,6 +5735,13 @@ static int run_service(const LatcdConfig *config)
             } else if (request.operation == LATCD_OP_COLLECT_JOURNALS) {
                 journal_queue_receipts(config, &service, journal_build,
                                        journal_codegen, false, &response);
+            } else if (request.operation == LATCD_OP_SESSION_ATTACH ||
+                       request.operation == LATCD_OP_SESSION_HEARTBEAT ||
+                       request.operation == LATCD_OP_SESSION_DETACH) {
+                pthread_mutex_lock(&service.lock);
+                service_session_request_locked(&service, &request, &response);
+                write_stats_locked(&service);
+                pthread_mutex_unlock(&service.lock);
             } else if (request.operation != LATCD_OP_SUBMIT_KEYS) {
                 response.status = LATCD_STATUS_BAD_REQUEST;
                 g_strlcpy(response.message,
@@ -5525,6 +5829,13 @@ static int run_service(const LatcdConfig *config)
             response_init(&response, request.request_id);
             journal_queue_receipts(config, &service, journal_build,
                                    journal_codegen, false, &response);
+        } else if (request.operation == LATCD_OP_SESSION_ATTACH ||
+                   request.operation == LATCD_OP_SESSION_HEARTBEAT ||
+                   request.operation == LATCD_OP_SESSION_DETACH) {
+            pthread_mutex_lock(&service.lock);
+            service_session_request_locked(&service, &request, &response);
+            write_stats_locked(&service);
+            pthread_mutex_unlock(&service.lock);
         } else if (request.operation == LATCD_OP_PRECOMPILE_SOURCE) {
             LatcdPrecompileRequest *work = g_new0(
                 LatcdPrecompileRequest, 1);
@@ -5630,6 +5941,7 @@ static int run_service(const LatcdConfig *config)
     g_hash_table_destroy(service.source_states);
     g_hash_table_destroy(service.static_barriers);
     g_hash_table_destroy(service.journal_receipts);
+    g_hash_table_destroy(service.sessions);
     g_free(worker_args);
     g_free(service.workers);
     pthread_cond_destroy(&service.ready);
@@ -5722,7 +6034,8 @@ static void usage(const char *name)
             " [--x86-rootfs DIR]"
             " [--max-jobs N] [--negative-ms N] [--max-negative N]"
             " [--max-queue-bytes BYTES] [--max-cache-bytes BYTES]"
-            " [--workers N] [--flush-only] [--idle-seconds N] [--daemonize]"
+            " [--workers N] [--flush-only] [--idle-seconds N]"
+            " [--session-lease-ms N] [--session-close-ms N] [--daemonize]"
             " [--cpu-seconds N] [--address-space BYTES]"
             " [--file-size BYTES] [--open-files N]\n"
             "  %s --submit --socket PATH --tbset FILE [--priority N] X86_SOURCE\n"
@@ -5759,6 +6072,8 @@ int main(int argc, char **argv)
         .cpu_seconds = LATCD_DEFAULT_CPU_SECONDS,
         .open_files = LATCD_DEFAULT_OPEN_FILES,
         .compress_native = true,
+        .session_lease_ms = LATCD_DEFAULT_SESSION_LEASE_MS,
+        .session_close_ms = LATCD_DEFAULT_SESSION_CLOSE_MS,
     };
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--once")) once = 1;
@@ -5774,6 +6089,19 @@ int main(int argc, char **argv)
             uint64_t seconds = g_ascii_strtoull(argv[++i], &end, 10);
             if (!end || *end || seconds > UINT32_MAX) return 2;
             config.idle_seconds = seconds;
+        }
+        else if (!strcmp(argv[i], "--session-lease-ms") && i + 1 < argc) {
+            char *end = NULL;
+            uint64_t milliseconds = g_ascii_strtoull(argv[++i], &end, 10);
+            if (!end || *end || !milliseconds || milliseconds > UINT32_MAX)
+                return 2;
+            config.session_lease_ms = milliseconds;
+        }
+        else if (!strcmp(argv[i], "--session-close-ms") && i + 1 < argc) {
+            char *end = NULL;
+            uint64_t milliseconds = g_ascii_strtoull(argv[++i], &end, 10);
+            if (!end || *end || milliseconds > UINT32_MAX) return 2;
+            config.session_close_ms = milliseconds;
         }
         else if (!strcmp(argv[i], "--socket") && i + 1 < argc)
             config.socket_path = argv[++i];
@@ -5877,7 +6205,7 @@ int main(int argc, char **argv)
         !config.workers || config.workers > LATCD_MAX_WORKERS ||
         !config.max_negative || !config.negative_ms || !config.cpu_seconds ||
         !config.address_space_limit || !config.file_size_limit ||
-        !config.open_files) {
+        !config.open_files || !config.session_lease_ms) {
         usage(argv[0]);
         return 2;
     }

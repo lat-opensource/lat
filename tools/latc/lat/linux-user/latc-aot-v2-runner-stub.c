@@ -98,6 +98,20 @@ void latc_aot_v2_flush_deferred_pending(void)
 {
 }
 
+void latc_aot_v2_session_detach(void)
+{
+}
+
+char **latc_aot_v2_prepare_exec_env(char **envp)
+{
+    return envp;
+}
+
+void latc_aot_v2_release_exec_env(char **original, char **prepared)
+{
+    if (prepared && prepared != original) g_free(prepared);
+}
+
 void latc_aot_v2_start_deferred_submission(void)
 {
 }

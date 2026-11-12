@@ -73,6 +73,9 @@ static int expected_descriptors(const LatcdRequestV2 *request)
     if (request->operation == LATCD_OP_COLLECT_JOURNALS) return 0;
     if (request->operation == LATCD_OP_REGISTER_JOURNAL_CAPABILITY) return 2;
     if (request->operation == LATCD_OP_APPEND_JOURNAL) return 2;
+    if (request->operation == LATCD_OP_SESSION_ATTACH) return 0;
+    if (request->operation == LATCD_OP_SESSION_HEARTBEAT) return 0;
+    if (request->operation == LATCD_OP_SESSION_DETACH) return 0;
     return -1;
 }
 

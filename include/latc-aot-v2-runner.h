@@ -62,6 +62,11 @@ void latc_aot_v2_report_stats(void);
 /* Preserve pending JIT keys before exec replaces the current process image. */
 void latc_aot_v2_flush_pending_keys(void);
 void latc_aot_v2_flush_deferred_pending(void);
+/* Close this process's lifecycle participant without touching compile state. */
+void latc_aot_v2_session_detach(void);
+/* Preserve internal lifecycle identity across a successful guest exec. */
+char **latc_aot_v2_prepare_exec_env(char **envp);
+void latc_aot_v2_release_exec_env(char **original, char **prepared);
 /* Resume asynchronous collection after namespace setup allows host threads. */
 void latc_aot_v2_start_deferred_submission(void);
 /* Authenticate a host connection before guest namespaces hide its pathname. */

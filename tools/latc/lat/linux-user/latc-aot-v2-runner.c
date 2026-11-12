@@ -266,6 +266,295 @@ static size_t protected_object_count;
 static char protected_journal_root[PATH_MAX + 1];
 static bool protected_journal_root_initialized;
 
+#define LATX_AOT_V2_SESSION_ID_ENV "LATX_AOT_V2_SESSION_ID"
+#define LATX_AOT_V2_PARTICIPANT_ID_ENV "LATX_AOT_V2_PARTICIPANT_ID"
+#define LATX_AOT_V2_SESSION_HEARTBEAT_MS_ENV \
+    "LATX_AOT_V2_SESSION_HEARTBEAT_MS"
+#define LATX_AOT_V2_TRACE_SESSION_ENV "LATX_AOT_V2_TRACE_SESSION"
+
+static pthread_mutex_t session_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t session_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic bool session_active;
+static _Atomic bool session_attached;
+static bool session_thread_started;
+static uint64_t session_id;
+static uint64_t session_participant_id;
+static _Atomic uint64_t session_token_counter;
+
+static uint64_t session_token_new(void)
+{
+    uint64_t counter = atomic_fetch_add_explicit(
+        &session_token_counter, 1, memory_order_relaxed) + 1;
+    uint64_t token = ((uint64_t)(uint32_t)g_random_int() << 32) |
+                     (uint32_t)g_random_int();
+    token ^= ((uint64_t)(uint32_t)getpid() << 32) ^
+             (uint64_t)g_get_monotonic_time() ^ counter;
+    return token ? token : counter;
+}
+
+static bool session_env_token(const char *name, uint64_t *value)
+{
+    const char *text = getenv(name);
+    if (!text || !*text) return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long parsed = strtoull(text, &end, 16);
+    if (errno || !end || *end || !parsed) return false;
+    *value = parsed;
+    return true;
+}
+
+static void session_export_environment(void)
+{
+    char value[32];
+    snprintf(value, sizeof(value), "%016llx",
+             (unsigned long long)session_id);
+    if (setenv(LATX_AOT_V2_SESSION_ID_ENV, value, 1)) {
+        return;
+    }
+    snprintf(value, sizeof(value), "%016llx",
+             (unsigned long long)session_participant_id);
+    setenv(LATX_AOT_V2_PARTICIPANT_ID_ENV, value, 1);
+}
+
+static int session_heartbeat_interval_us(void)
+{
+    const char *text = getenv(LATX_AOT_V2_SESSION_HEARTBEAT_MS_ENV);
+    unsigned long long milliseconds = 5000;
+    if (text && *text) {
+        char *end = NULL;
+        errno = 0;
+        unsigned long long parsed = strtoull(text, &end, 10);
+        if (!errno && end && !*end && parsed >= 50 && parsed <= 600000) {
+            milliseconds = parsed;
+        }
+    }
+    return (int)milliseconds * 1000;
+}
+
+static bool session_refresh_once(void)
+{
+    if (!atomic_load_explicit(&session_active, memory_order_acquire)) {
+        return false;
+    }
+    const char *socket = lat_aot_socket_path();
+    if (!socket || !*socket) return false;
+    char error[256] = {0};
+    bool heartbeat = atomic_load_explicit(&session_attached,
+                                            memory_order_acquire);
+    pthread_mutex_lock(&session_rpc_lock);
+    uint64_t current_session = session_id;
+    uint64_t current_participant = session_participant_id;
+    bool current_active = atomic_load_explicit(&session_active,
+                                                memory_order_acquire);
+    int result = -1;
+    if (current_active) {
+        result = heartbeat ?
+            latcd_client_session_heartbeat(socket, current_session,
+                                           current_participant, error,
+                                           sizeof(error)) :
+            latcd_client_session_attach(socket, current_session,
+                                        current_participant, error,
+                                        sizeof(error));
+    }
+    atomic_store_explicit(&session_attached,
+                          !result && current_active, memory_order_release);
+    pthread_mutex_unlock(&session_rpc_lock);
+    if (!result && getenv(LATX_AOT_V2_TRACE_SESSION_ENV)) {
+        fprintf(stderr,
+                "latx: AOT v2 session %s session=%016llx "
+                "participant=%016llx\n",
+                heartbeat ? "heartbeat" : "attach",
+                (unsigned long long)current_session,
+                (unsigned long long)current_participant);
+    }
+    if (result && current_active && getenv("LATX_AOT_V2_REPORT")) {
+        fprintf(stderr,
+                "latx: AOT v2 session %s failed session=%016llx "
+                "participant=%016llx: %s\n",
+                heartbeat ? "heartbeat" : "attach",
+                (unsigned long long)current_session,
+                (unsigned long long)current_participant,
+                error[0] ? error : "unknown error");
+    }
+    return result == 0;
+}
+
+static void *session_heartbeat_thread(void *opaque)
+{
+    (void)opaque;
+    int interval = session_heartbeat_interval_us();
+    while (atomic_load_explicit(&session_active, memory_order_acquire)) {
+        session_refresh_once();
+        struct timespec delay = {
+            .tv_sec = interval / 1000000,
+            .tv_nsec = (long)(interval % 1000000) * 1000,
+        };
+        while (nanosleep(&delay, &delay) && errno == EINTR &&
+               atomic_load_explicit(&session_active, memory_order_acquire)) {
+        }
+    }
+    return NULL;
+}
+
+static void session_start_heartbeat_thread(void)
+{
+    if (session_thread_started ||
+        !atomic_load_explicit(&session_active, memory_order_acquire)) {
+        return;
+    }
+    pthread_t thread;
+    sigset_t set, oldset;
+    sigfillset(&set);
+    sigdelset(&set, SIGSEGV);
+    sigdelset(&set, SIGFPE);
+    sigdelset(&set, SIGILL);
+    int error = pthread_sigmask(SIG_SETMASK, &set, &oldset);
+    if (!error) {
+        error = pthread_create(&thread, NULL, session_heartbeat_thread, NULL);
+        pthread_sigmask(SIG_SETMASK, &oldset, NULL);
+    }
+    if (!error) {
+        session_thread_started = true;
+        pthread_detach(thread);
+    } else if (getenv("LATX_AOT_V2_REPORT")) {
+        fprintf(stderr, "latx: AOT v2 session worker unavailable: %s\n",
+                strerror(error));
+    }
+}
+
+static void session_initialize(void)
+{
+    if (!latc_aot_v2_mapping_enabled()) return;
+    pthread_mutex_lock(&session_state_lock);
+    if (atomic_load_explicit(&session_active, memory_order_acquire)) {
+        pthread_mutex_unlock(&session_state_lock);
+        return;
+    }
+    bool inherited = session_env_token(LATX_AOT_V2_SESSION_ID_ENV,
+                                       &session_id) &&
+                     session_env_token(LATX_AOT_V2_PARTICIPANT_ID_ENV,
+                                       &session_participant_id);
+    if (!inherited) {
+        session_id = session_token_new();
+        session_participant_id = session_token_new();
+    }
+    session_export_environment();
+    atomic_store_explicit(&session_attached, false, memory_order_release);
+    session_thread_started = false;
+    atomic_store_explicit(&session_active, true, memory_order_release);
+    pthread_mutex_unlock(&session_state_lock);
+    if (getenv(LATX_AOT_V2_TRACE_SESSION_ENV)) {
+        fprintf(stderr,
+                "latx: AOT v2 session initialize inherited=%d "
+                "session=%016llx participant=%016llx\n",
+                inherited, (unsigned long long)session_id,
+                (unsigned long long)session_participant_id);
+    }
+    session_start_heartbeat_thread();
+}
+
+static void session_fork_child(void)
+{
+    if (!atomic_load_explicit(&session_active, memory_order_acquire)) return;
+    pthread_mutex_lock(&session_state_lock);
+    session_participant_id = session_token_new();
+    atomic_store_explicit(&session_attached, false, memory_order_release);
+    session_thread_started = false;
+    pthread_mutex_unlock(&session_state_lock);
+    session_start_heartbeat_thread();
+}
+
+void latc_aot_v2_session_detach(void)
+{
+    if (!atomic_exchange_explicit(&session_active, false,
+                                  memory_order_acq_rel)) {
+        return;
+    }
+    const char *socket = lat_aot_socket_path();
+    pthread_mutex_lock(&session_rpc_lock);
+    if (socket && *socket && atomic_load_explicit(
+            &session_attached, memory_order_acquire)) {
+        char error[256] = {0};
+        if (latcd_client_session_detach(socket, session_id,
+                                        session_participant_id, error,
+                                        sizeof(error)) &&
+            getenv("LATX_AOT_V2_REPORT")) {
+            fprintf(stderr,
+                    "latx: AOT v2 session detach failed session=%016llx "
+                    "participant=%016llx: %s\n",
+                    (unsigned long long)session_id,
+                    (unsigned long long)session_participant_id,
+                    error[0] ? error : "unknown error");
+        }
+    }
+    atomic_store_explicit(&session_attached, false, memory_order_release);
+    pthread_mutex_unlock(&session_rpc_lock);
+}
+
+static bool session_env_reserved(const char *entry)
+{
+    const char *names[] = {
+        LATX_AOT_V2_SESSION_ID_ENV,
+        LATX_AOT_V2_PARTICIPANT_ID_ENV,
+        LATX_AOT_V2_SESSION_HEARTBEAT_MS_ENV,
+        LATX_AOT_V2_TRACE_SESSION_ENV,
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(names); i++) {
+        size_t length = strlen(names[i]);
+        if (!strncmp(entry, names[i], length) && entry[length] == '=') {
+            return true;
+        }
+    }
+    return false;
+}
+
+char **latc_aot_v2_prepare_exec_env(char **envp)
+{
+    if (!atomic_load_explicit(&session_active, memory_order_acquire)) {
+        return envp;
+    }
+    size_t count = 0;
+    while (envp && envp[count]) count++;
+    char **prepared = g_new0(char *, count + 5);
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!session_env_reserved(envp[i])) prepared[used++] = envp[i];
+    }
+    uint64_t current_session, current_participant;
+    pthread_mutex_lock(&session_state_lock);
+    current_session = session_id;
+    current_participant = session_participant_id;
+    pthread_mutex_unlock(&session_state_lock);
+    prepared[used++] = g_strdup_printf(
+        LATX_AOT_V2_SESSION_ID_ENV "=%016llx",
+        (unsigned long long)current_session);
+    prepared[used++] = g_strdup_printf(
+        LATX_AOT_V2_PARTICIPANT_ID_ENV "=%016llx",
+        (unsigned long long)current_participant);
+    const char *heartbeat = getenv(LATX_AOT_V2_SESSION_HEARTBEAT_MS_ENV);
+    if (heartbeat && *heartbeat) {
+        prepared[used++] = g_strdup_printf(
+            LATX_AOT_V2_SESSION_HEARTBEAT_MS_ENV "=%s", heartbeat);
+    }
+    const char *trace = getenv(LATX_AOT_V2_TRACE_SESSION_ENV);
+    if (trace && *trace) {
+        prepared[used++] = g_strdup_printf(
+            LATX_AOT_V2_TRACE_SESSION_ENV "=%s", trace);
+    }
+    prepared[used] = NULL;
+    return prepared;
+}
+
+void latc_aot_v2_release_exec_env(char **original, char **prepared)
+{
+    if (!prepared || prepared == original) return;
+    for (size_t i = 0; prepared[i]; i++) {
+        if (session_env_reserved(prepared[i])) g_free(prepared[i]);
+    }
+    g_free(prepared);
+}
+
 static bool add_protected_object_locked(const struct stat *st)
 {
     for (size_t i = 0; i < protected_object_count; i++) {
@@ -614,6 +903,7 @@ static uint64_t discovered_elfs;
 
 void latc_aot_v2_fork_start(void)
 {
+    pthread_mutex_lock(&session_rpc_lock);
     pthread_mutex_lock(&elf_tracker_lock);
     pthread_mutex_lock(&submission_control_lock);
     pthread_mutex_lock(&submission_lock);
@@ -629,6 +919,7 @@ void latc_aot_v2_fork_end(CPUState *cpu, bool child)
         pthread_mutex_unlock(&submission_lock);
         pthread_mutex_unlock(&submission_control_lock);
         pthread_mutex_unlock(&elf_tracker_lock);
+        pthread_mutex_unlock(&session_rpc_lock);
         return;
     }
 
@@ -682,6 +973,8 @@ void latc_aot_v2_fork_end(CPUState *cpu, bool child)
     pthread_mutex_unlock(&submission_lock);
     pthread_mutex_unlock(&submission_control_lock);
     pthread_mutex_unlock(&elf_tracker_lock);
+    pthread_mutex_unlock(&session_rpc_lock);
+    session_fork_child();
 }
 
 enum {
@@ -4989,6 +5282,7 @@ int latc_aot_v2_prepare(CPUArchState *env)
                 strerror(errno));
         return strict ? -1 : 0;
     }
+    session_initialize();
     drain_mappings();
     if (getenv("LATX_AOT_V2_PE_MANIFEST_SEED")) {
         bool mmap_held = have_mmap_lock();

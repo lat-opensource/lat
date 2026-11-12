@@ -15780,6 +15780,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         latc_aot_v2_report_stats();
 #endif
         preexit_cleanup(cpu_env, arg1);
+        latc_aot_v2_session_detach();
 
         /* dump basic block here. TODO */
 
@@ -16099,6 +16100,13 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 
             exec_envp = envp;
 #endif
+            if (x86_file) {
+                char **base_envp = exec_envp;
+                exec_envp = latc_aot_v2_prepare_exec_env(base_envp);
+                if (exec_envp != base_envp && base_envp != envp) {
+                    g_free(base_envp);
+                }
+            }
             exec_argp = argp;
             if (argp[0] && p && pname && strcmp(p, argp[0]) &&
                     strcmp(pname + 1, argp[0]) && x86_file) {
@@ -16229,9 +16237,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             g_free(prctl_mdwe_env);
             g_free(prctl_tsc_env);
 #endif
-            if (exec_envp != envp) {
-                g_free(exec_envp);
-            }
+            latc_aot_v2_release_exec_env(envp, exec_envp);
             g_free(envp);
         }
         return ret;
@@ -16338,6 +16344,13 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 
             exec_envp = envp;
 #endif
+            if (x86_file) {
+                char **base_envp = exec_envp;
+                exec_envp = latc_aot_v2_prepare_exec_env(base_envp);
+                if (exec_envp != base_envp && base_envp != envp) {
+                    g_free(base_envp);
+                }
+            }
             exec_argp = argp;
             if (argp[0] && p && pname && strcmp(p, argp[0]) &&
                     strcmp(pname + 1, argp[0]) && x86_file) {
@@ -16502,9 +16515,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             g_free(prctl_mdwe_env);
             g_free(prctl_tsc_env);
 #endif
-            if (exec_envp != envp) {
-                g_free(exec_envp);
-            }
+            latc_aot_v2_release_exec_env(envp, exec_envp);
             g_free(envp);
         }
         return ret;
@@ -18643,6 +18654,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         latc_aot_v2_report_stats();
 #endif
         preexit_cleanup(cpu_env, arg1);
+        latc_aot_v2_session_detach();
         /* dump basic block here. TODO */
 #ifdef CONFIG_LATX_AOT
         aot_exit_entry(cpu, AOT_EXIT_FINAL);

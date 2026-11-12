@@ -37,6 +37,12 @@ enum LatcdOperation {
      * and sequence is the executable RVA. Daemon commits flags CODE64|PARALLEL.
      */
     LATCD_OP_APPEND_JOURNAL = 11,
+    /* Lifecycle-only requests. request_id is the session token and sequence is
+     * the participant token. Attach and heartbeat are idempotent; detach is
+     * idempotent and never creates a session. */
+    LATCD_OP_SESSION_ATTACH = 12,
+    LATCD_OP_SESSION_HEARTBEAT = 13,
+    LATCD_OP_SESSION_DETACH = 14,
 };
 
 enum LatcdStatus {
