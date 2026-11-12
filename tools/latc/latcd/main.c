@@ -175,6 +175,7 @@ typedef struct LatcdJob {
     uint64_t source_size;
     int64_t batch_started_at_us;
     int64_t ready_at_us;
+    int64_t run_started_at_us;
 } LatcdJob;
 
 typedef struct LatcdSourceState {
@@ -4009,6 +4010,7 @@ static void *compiler_worker(void *opaque)
         }
         write_stats_locked(service);
         job->compile_sequence = job->accepted_sequence;
+        job->run_started_at_us = g_get_monotonic_time();
         pthread_mutex_unlock(&service->lock);
         LatcdResponseV2 response = {
             .magic = LATCD_RESPONSE_MAGIC,
@@ -4138,7 +4140,7 @@ static void *compiler_worker(void *opaque)
                     " published_sequence=%" PRIu64
                     " input_keys=%" PRIi64 " delta_keys=%" PRIi64 "\n",
                     job->source_key, mode, result ? "failed" : "ok",
-                    (g_get_monotonic_time() - job->batch_started_at_us) / 1000,
+                    (g_get_monotonic_time() - job->run_started_at_us) / 1000,
                     job->accepted_sequence, job->compile_sequence,
                     reported_published_sequence, compile_keys, delta_keys);
         }
