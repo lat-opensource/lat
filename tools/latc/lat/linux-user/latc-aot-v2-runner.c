@@ -292,6 +292,12 @@ static uint64_t session_token_new(void)
     return token ? token : counter;
 }
 
+static bool session_heartbeat_deferred(void)
+{
+    return rcu_atfork_child_is_deferred() ||
+        g_strcmp0(g_getenv("SBX_USER_NS"), "1") == 0;
+}
+
 static bool session_env_token(const char *name, uint64_t *value)
 {
     const char *text = getenv(name);
@@ -451,7 +457,9 @@ static void session_initialize(void)
                 inherited, (unsigned long long)session_id,
                 (unsigned long long)session_participant_id);
     }
-    session_start_heartbeat_thread();
+    if (!session_heartbeat_deferred()) {
+        session_start_heartbeat_thread();
+    }
 }
 
 static void session_fork_child(void)
@@ -462,7 +470,9 @@ static void session_fork_child(void)
     atomic_store_explicit(&session_attached, false, memory_order_release);
     session_thread_started = false;
     pthread_mutex_unlock(&session_state_lock);
-    session_start_heartbeat_thread();
+    if (!session_heartbeat_deferred()) {
+        session_start_heartbeat_thread();
+    }
 }
 
 void latc_aot_v2_session_detach(void)
@@ -2619,6 +2629,7 @@ static void schedule_runtime_tbset_submission(void)
 void latc_aot_v2_start_deferred_submission(void)
 {
     if (atomic_load_explicit(&active, memory_order_acquire)) {
+        session_start_heartbeat_thread();
         schedule_runtime_tbset_submission();
     }
 }
