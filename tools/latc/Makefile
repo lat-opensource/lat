@@ -45,7 +45,8 @@ FORMAT_OBJ := $(BUILD)/format/bundle.o
 		test-aot-v2-glibc-runner test-aot-v2-signal-runner \
 		test-aot-v2-dynamic-runner test-aot-v2-dlopen-runner \
 		test-aot-v2-dynamic-semantics test-aot-v2-invalidation \
-		test-aot-v2-fork test-aot-v2-session-lifecycle test-latcd-once \
+test-aot-v2-fork test-aot-v2-session-lifecycle \
+test-aot-v2-deferred-compile test-latcd-once \
 		test-latcd-service test-latcd-runner test-aot-v2-real-app test-aot-v2-m4 \
 		test-aot-v2-complex-apps test-aot-v2-complex-performance \
 		test-aot-v2-sanitize test-aot-v2-tsan test-aot-v2-libfuzzer \
@@ -396,7 +397,8 @@ $(BUILD)/tests/test-native-migration-v12 \
 	  tests/test-aot-v2-dynamic-runner.sh tests/test-aot-v2-dlopen-runner.sh \
 	  tests/test-aot-v2-dynamic-semantics.sh \
 	  tests/test-aot-v2-invalidation.sh tests/test-latcd-once.sh \
-	  tests/test-aot-v2-fork.sh tests/test-aot-v2-session-lifecycle.sh \
+  tests/test-aot-v2-fork.sh tests/test-aot-v2-session-lifecycle.sh \
+  tests/test-aot-v2-deferred-compile.sh \
 	  tests/test-aot-v2-cfi-entry.sh \
 	  tests/fake-latc-invalid-module.sh tests/fake-latc-fail.sh \
 	  tests/test-latcd-service.sh \
@@ -1236,6 +1238,13 @@ test-aot-v2-session-lifecycle: all $(BUILD)/tests/x86-aot-v2-session
 	sh tests/test-aot-v2-session-lifecycle.sh $(BUILD)/latcd/latcd \
 	  $(BUILD)/latc $(AOT_V2_RUNNER) $(AOT_V2_RUNTIME_DIR) \
 	  $(BUILD)/tests/x86-aot-v2-session $(BUILD)/aot-v2-session-lifecycle-test
+
+test-aot-v2-deferred-compile: all $(BUILD)/tests/x86-aot-v2-session
+	@test -n "$(AOT_V2_RUNNER)" -a -n "$(AOT_V2_RUNTIME_DIR)" || \
+	  { echo "usage: make test-aot-v2-deferred-compile AOT_V2_RUNNER=... AOT_V2_RUNTIME_DIR=..."; exit 2; }
+	sh tests/test-aot-v2-deferred-compile.sh $(BUILD)/latcd/latcd \
+	  $(BUILD)/latc $(AOT_V2_RUNNER) $(AOT_V2_RUNTIME_DIR) \
+	  $(BUILD)/tests/x86-aot-v2-session $(BUILD)/aot-v2-deferred-compile-test
 
 $(BUILD)/tests/liblat-good.so: tests/fake-liblat.c
 	@mkdir -p $(dir $@)

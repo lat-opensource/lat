@@ -2372,6 +2372,13 @@ static bool submit_runtime_tbsets(void)
 {
     const char *socket = lat_aot_socket_path();
     if (!socket || !*socket) return true;
+    uint64_t submission_session = 0;
+    if (atomic_load_explicit(&session_active, memory_order_acquire)) {
+        if (!session_refresh_once()) return false;
+        pthread_mutex_lock(&session_state_lock);
+        submission_session = session_id;
+        pthread_mutex_unlock(&session_state_lock);
+    }
     pthread_mutex_lock(&submission_lock);
     bool pending = false;
     pthread_mutex_lock(&tbset_lock);
@@ -2483,10 +2490,15 @@ static bool submit_runtime_tbsets(void)
         int submit_result = -1;
         if (tbset_fd >= 0) {
             if (submission_channel >= 0) {
-                submit_result = latcd_client_channel_submit_keys_fd(
-                    submission_channel, stats->source_fd, tbset_fd,
-                    LATCD_PRIORITY_LIBRARY, request_id, request_id,
-                    error, sizeof(error));
+                submit_result = submission_session ?
+                    latcd_client_channel_submit_session_keys_fd(
+                        submission_channel, submission_session,
+                        stats->source_fd, tbset_fd, LATCD_PRIORITY_LIBRARY,
+                        request_id, error, sizeof(error)) :
+                    latcd_client_channel_submit_keys_fd(
+                        submission_channel, stats->source_fd, tbset_fd,
+                        LATCD_PRIORITY_LIBRARY, request_id, request_id,
+                        error, sizeof(error));
                 if (submit_result && (errno == EPIPE || errno == ECONNRESET)) {
                     int saved = errno;
                     close(submission_channel);
@@ -2494,10 +2506,15 @@ static bool submit_runtime_tbsets(void)
                     errno = saved;
                 }
             } else {
-                submit_result = latcd_client_submit_keys_fd(
-                    socket, stats->source_fd, tbset_fd,
-                    LATCD_PRIORITY_LIBRARY, request_id, request_id,
-                    error, sizeof(error));
+                submit_result = submission_session ?
+                    latcd_client_submit_session_keys_fd(
+                        socket, submission_session, stats->source_fd,
+                        tbset_fd, LATCD_PRIORITY_LIBRARY, request_id,
+                        error, sizeof(error)) :
+                    latcd_client_submit_keys_fd(
+                        socket, stats->source_fd, tbset_fd,
+                        LATCD_PRIORITY_LIBRARY, request_id, request_id,
+                        error, sizeof(error));
             }
         }
         if (submit_result) {

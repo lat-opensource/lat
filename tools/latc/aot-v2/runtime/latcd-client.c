@@ -211,10 +211,11 @@ int latcd_client_open_channel(const char *socket_path, const char *build_id,
     return channel;
 }
 
-int latcd_client_channel_submit_keys_fd(int channel_fd, int source_fd,
-                                        int keys_fd, uint32_t priority,
-                                        uint64_t request_id, uint64_t sequence,
-                                        char *error, size_t error_size)
+static int channel_submit_keys_fd(int channel_fd, uint32_t operation,
+                                  int source_fd, int keys_fd,
+                                  uint32_t priority, uint64_t request_id,
+                                  uint64_t sequence, char *error,
+                                  size_t error_size)
 {
     if (channel_fd < 0) {
         errno = EINVAL;
@@ -228,7 +229,7 @@ int latcd_client_channel_submit_keys_fd(int channel_fd, int source_fd,
     }
     LatcdRequestV2 request = {
         .magic = LATCD_REQUEST_MAGIC, .version = LATCD_PROTOCOL_VERSION,
-        .size = sizeof(request), .operation = LATCD_OP_SUBMIT_KEYS,
+        .size = sizeof(request), .operation = operation,
         .priority = priority, .request_id = request_id, .sequence = sequence,
     };
     int result = latcd_send_channel_request(channel_fd, source_fd, keys_fd,
@@ -242,6 +243,31 @@ int latcd_client_channel_submit_keys_fd(int channel_fd, int source_fd,
     close(replies[0]);
     errno = saved;
     return result;
+}
+
+int latcd_client_channel_submit_keys_fd(int channel_fd, int source_fd,
+                                        int keys_fd, uint32_t priority,
+                                        uint64_t request_id, uint64_t sequence,
+                                        char *error, size_t error_size)
+{
+    return channel_submit_keys_fd(channel_fd, LATCD_OP_SUBMIT_KEYS,
+                                  source_fd, keys_fd, priority, request_id,
+                                  sequence, error, error_size);
+}
+
+int latcd_client_channel_submit_session_keys_fd(
+    int channel_fd, uint64_t session_id, int source_fd, int keys_fd,
+    uint32_t priority, uint64_t request_id, char *error, size_t error_size)
+{
+    if (!session_id || !request_id) {
+        errno = EINVAL;
+        return fail(error, error_size,
+                    "invalid session key submission arguments");
+    }
+    return channel_submit_keys_fd(channel_fd,
+                                  LATCD_OP_SUBMIT_SESSION_KEYS,
+                                  source_fd, keys_fd, priority, session_id,
+                                  request_id, error, error_size);
 }
 
 int latcd_client_session_attach(const char *socket_path, uint64_t session_id,
@@ -454,6 +480,20 @@ int latcd_client_submit_keys_fd(const char *socket_path, int source_fd,
 {
     return exchange(socket_path, source_fd, keys_fd, LATCD_OP_SUBMIT_KEYS,
                     priority, request_id, sequence, NULL, NULL, error, error_size);
+}
+
+int latcd_client_submit_session_keys_fd(
+    const char *socket_path, uint64_t session_id, int source_fd, int keys_fd,
+    uint32_t priority, uint64_t request_id, char *error, size_t error_size)
+{
+    if (!session_id || !request_id) {
+        errno = EINVAL;
+        return fail(error, error_size,
+                    "invalid session key submission arguments");
+    }
+    return exchange(socket_path, source_fd, keys_fd,
+                    LATCD_OP_SUBMIT_SESSION_KEYS, priority, session_id,
+                    request_id, NULL, NULL, error, error_size);
 }
 
 int latcd_client_flush_source(const char *socket_path, int source_fd,

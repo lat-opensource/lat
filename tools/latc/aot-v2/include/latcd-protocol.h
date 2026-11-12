@@ -43,6 +43,11 @@ enum LatcdOperation {
     LATCD_OP_SESSION_ATTACH = 12,
     LATCD_OP_SESSION_HEARTBEAT = 13,
     LATCD_OP_SESSION_DETACH = 14,
+    /* Runtime keys associated with a live runner session. request_id is the
+     * session token and sequence is the per-submission compiler request ID.
+     * The daemon unions the canonical source key set but defers compilation
+     * until session close or an explicit flush barrier. */
+    LATCD_OP_SUBMIT_SESSION_KEYS = 15,
 };
 
 enum LatcdStatus {

@@ -403,6 +403,54 @@ static int test_session_requests(int server, const char *path)
     return 0;
 }
 
+static int test_session_key_submission(int server, const char *path, int source)
+{
+    const uint64_t session_id = UINT64_C(0x1011121314151617);
+    const uint64_t request_id = UINT64_C(0x2021222324252627);
+    pid_t child = fork();
+    if (child < 0) return fail("cannot fork session key client");
+    if (!child) {
+        char error[128] = {0};
+        int result = latcd_client_submit_session_keys_fd(
+            path, session_id, source, source, LATCD_PRIORITY_LIBRARY,
+            request_id, error, sizeof(error));
+        if (result) fprintf(stderr, "session key client: %s\n", error);
+        _exit(result ? 1 : 0);
+    }
+    int client = accept4(server, NULL, NULL, SOCK_CLOEXEC);
+    LatcdRequestV2 request;
+    int received_source = -1, received_keys = -1;
+    char error[128] = {0};
+    if (client < 0 || latcd_receive_request(client, &request,
+                                             &received_source, &received_keys,
+                                             error, sizeof(error)) ||
+        request.operation != LATCD_OP_SUBMIT_SESSION_KEYS ||
+        request.request_id != session_id || request.sequence != request_id ||
+        received_source < 0 || received_keys < 0) {
+        return fail("session key client request changed in transit");
+    }
+    LatcdResponseV2 response = {
+        .magic = LATCD_RESPONSE_MAGIC,
+        .version = LATCD_PROTOCOL_VERSION,
+        .size = sizeof(response),
+        .status = LATCD_STATUS_OK,
+        .request_id = request.request_id,
+    };
+    if (send(client, &response, sizeof(response), MSG_NOSIGNAL) !=
+        sizeof(response)) {
+        return fail("cannot acknowledge session key client");
+    }
+    close(received_source);
+    close(received_keys);
+    close(client);
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+        WEXITSTATUS(status)) {
+        return fail("session key client was not acknowledged");
+    }
+    return 0;
+}
+
 int main(void)
 {
     const char *temporary = getenv("TMPDIR");
@@ -560,6 +608,7 @@ int main(void)
     }
     if (test_channel(server, path, source)) return 1;
     if (test_session_requests(server, path)) return 1;
+    if (test_session_key_submission(server, path, source)) return 1;
     if (test_registration(server, path, source, directory)) return 1;
     if (test_concurrent_registration(server, path, source)) return 1;
     close(source);

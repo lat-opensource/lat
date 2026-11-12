@@ -84,6 +84,41 @@ static int run_hold(void)
     return 0;
 }
 
+static int run_delayed_exit(void)
+{
+    puts("SESSION_DELAYED_READY");
+    fflush(stdout);
+    sleep_ms(2500);
+    puts("SESSION_DELAYED_EXIT");
+    return 0;
+}
+
+__attribute__((noinline, noclone)) static int restart_phase_two(int seed)
+{
+    volatile unsigned values[2048];
+    unsigned value = (unsigned)seed;
+    for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        value = value * 1664525u + 1013904223u;
+        values[i] = value;
+    }
+    for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i += 16) {
+        value ^= values[i];
+    }
+    return (int)value;
+}
+
+static int run_restart(void)
+{
+    puts("SESSION_RESTART_PHASE_ONE");
+    fflush(stdout);
+    sleep_ms(2500);
+    int value = restart_phase_two(17);
+    printf("SESSION_RESTART_PHASE_TWO value=%d\n", value);
+    fflush(stdout);
+    sleep_ms(2500);
+    return value == restart_phase_two(17) ? 0 : 9;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 1;
@@ -99,5 +134,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(argv[1], "hold")) return run_hold();
+    if (!strcmp(argv[1], "delayed-exit")) return run_delayed_exit();
+    if (!strcmp(argv[1], "restart")) return run_restart();
     return 6;
 }

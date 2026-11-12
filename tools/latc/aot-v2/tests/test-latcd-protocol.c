@@ -345,6 +345,22 @@ int main(void)
         return fail("valid flush-all request was rejected");
     }
 
+    int session_fds[2] = { source, source };
+    sent.operation = LATCD_OP_SUBMIT_SESSION_KEYS;
+    sent.request_id = UINT64_C(0xaaaabbbbccccdddd);
+    sent.sequence = UINT64_C(0x123456789abcdef0);
+    if (send_raw_request(sockets[0], &sent, session_fds, 2) ||
+        latcd_receive_request(sockets[1], &received, &received_fd,
+                              &received_tbset, error, sizeof(error)) ||
+        received.operation != LATCD_OP_SUBMIT_SESSION_KEYS ||
+        received.request_id != sent.request_id ||
+        received.sequence != sent.sequence ||
+        received_fd < 0 || received_tbset < 0) {
+        return fail("valid session key request was rejected or changed");
+    }
+    close(received_fd);
+    close(received_tbset);
+
     const uint32_t session_operations[] = {
         LATCD_OP_SESSION_ATTACH,
         LATCD_OP_SESSION_HEARTBEAT,

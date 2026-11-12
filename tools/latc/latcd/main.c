@@ -197,6 +197,7 @@ typedef struct LatcdSessionParticipant {
 
 typedef struct LatcdSession {
     GHashTable *participants;
+    GHashTable *sources;
     int64_t empty_since_us;
     int64_t closed_at_us;
     uint64_t attaches;
@@ -236,6 +237,7 @@ typedef struct LatcdService {
     GHashTable *static_barriers;
     GHashTable *journal_receipts;
     GHashTable *sessions;
+    GHashTable *deferred;
     pthread_t *workers;
     int stopping;
     uint64_t next_sequence;
@@ -255,6 +257,7 @@ typedef struct LatcdService {
     uint64_t session_close_events;
     uint64_t sessions_active;
     uint64_t sessions_closed;
+    uint64_t deferred_bytes;
 } LatcdService;
 
 typedef struct LatcdWorker {
@@ -3863,6 +3866,7 @@ static void session_free(gpointer opaque)
     LatcdSession *session = opaque;
     if (!session) return;
     g_hash_table_destroy(session->participants);
+    g_hash_table_destroy(session->sources);
     g_free(session);
 }
 
@@ -3907,6 +3911,8 @@ static void write_stats_locked(LatcdService *service)
         ",\"sessions_active\":%" PRIu64
         ",\"sessions_closed\":%" PRIu64
         ",\"session_participants\":%" PRIu64
+        ",\"deferred_sources\":%u"
+        ",\"deferred_bytes\":%" PRIu64
         ",\"cache_owner_pid\":%ld}\n",
         service->requests, service->queued, service->deduplicated,
         service->cache_hits, service->compiled, service->failed,
@@ -3919,7 +3925,10 @@ static void write_stats_locked(LatcdService *service)
         service->session_detaches, service->session_leases_expired,
         service->session_close_events, service->sessions_active,
         service->sessions_closed,
-        session_participant_count_locked(service), (long)getpid());
+        session_participant_count_locked(service),
+        service->deferred ? g_hash_table_size(service->deferred) : 0,
+        service->deferred_bytes,
+        (long)getpid());
     int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd >= 0) {
         ssize_t written = write(fd, contents, length);
@@ -4327,6 +4336,8 @@ static LatcdSession *session_get_or_create_locked(LatcdService *service,
         session = g_new0(LatcdSession, 1);
         session->participants = g_hash_table_new_full(
             g_int64_hash, g_int64_equal, g_free, g_free);
+        session->sources = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                  g_free, NULL);
         session->empty_since_us = now;
         g_hash_table_insert(service->sessions, session_key_new(id), session);
         service->sessions_active++;
@@ -4358,6 +4369,34 @@ static void session_note_empty_locked(LatcdSession *session, int64_t now)
 {
     if (!g_hash_table_size(session->participants) && !session->empty_since_us) {
         session->empty_since_us = now;
+    }
+}
+
+static void session_note_source_locked(LatcdSession *session,
+                                       const char *source_key)
+{
+    if (!g_hash_table_contains(session->sources, source_key)) {
+        g_hash_table_add(session->sources, g_strdup(source_key));
+    }
+}
+
+static void mark_deferred_source_ready_locked(LatcdService *service,
+                                              const char *source_key)
+{
+    char key[130];
+    snprintf(key, sizeof(key), "%s-tbset", source_key);
+    LatcdJob *job = g_hash_table_lookup(service->deferred, key);
+    if (job) job->ready_at_us = 0;
+}
+
+static void mark_session_sources_ready_locked(LatcdService *service,
+                                              LatcdSession *session)
+{
+    GHashTableIter iterator;
+    gpointer source_key;
+    g_hash_table_iter_init(&iterator, session->sources);
+    while (g_hash_table_iter_next(&iterator, &source_key, NULL)) {
+        mark_deferred_source_ready_locked(service, source_key);
     }
 }
 
@@ -4481,6 +4520,7 @@ static unsigned session_sweep_locked(LatcdService *service, int64_t now)
         }
         session_note_empty_locked(session, now);
         if (now - session->empty_since_us < close_us) continue;
+        mark_session_sources_ready_locked(service, session);
         session->closed = true;
         session->closed_at_us = now;
         service->sessions_active--;
@@ -4665,6 +4705,68 @@ static char *reuse_active_source(LatcdService *service, int source_fd,
     return path;
 }
 
+static void service_defer_request_locked(
+    LatcdService *service, uint64_t session_id, const char key[130],
+    const char source_key[65], const struct stat *identity, char *snapshot,
+    char *tbset, bool tbset_canonical,
+    uint64_t source_size, uint64_t accepted_sequence,
+    const LatcdRequestV2 *request, LatcdResponseV2 *response)
+{
+    LatcdSourceState *source_state = source_state_locked(service, source_key);
+    source_state->runtime_accepted_sequence = accepted_sequence;
+
+    bool ready = true;
+    if (session_id) {
+        LatcdSession *session = session_lookup_locked(service, session_id);
+        if (session && !session->closed) {
+            session_note_source_locked(session, source_key);
+            ready = false;
+        }
+    }
+
+    LatcdJob *deferred = g_hash_table_lookup(service->deferred, key);
+    if (deferred) {
+        uint64_t previous_size = deferred->source_size;
+        deferred->accepted_sequence = MAX(deferred->accepted_sequence,
+                                           accepted_sequence);
+        deferred->source_size = MAX(deferred->source_size, source_size);
+        if (deferred->source_size > previous_size) {
+            service->deferred_bytes += deferred->source_size - previous_size;
+        }
+        deferred->priority = MAX(deferred->priority, request->priority);
+        deferred->ready_at_us = ready ? 0 : INT64_MAX;
+        service->deduplicated++;
+        unlink(snapshot);
+        if (tbset && !tbset_canonical) unlink(tbset);
+        g_free(snapshot);
+        g_free(tbset);
+    } else {
+        deferred = g_new0(LatcdJob, 1);
+        deferred->snapshot = snapshot;
+        deferred->source_identity = *identity;
+        deferred->tbset = tbset;
+        deferred->tbset_canonical = tbset_canonical;
+        g_strlcpy(deferred->key, key, sizeof(deferred->key));
+        g_strlcpy(deferred->source_key, source_key,
+                  sizeof(deferred->source_key));
+        memcpy(deferred->digest, response->source_sha256,
+               sizeof(deferred->digest));
+        deferred->priority = request->priority;
+        deferred->sequence = accepted_sequence;
+        deferred->accepted_sequence = accepted_sequence;
+        deferred->source_size = source_size;
+        deferred->batch_started_at_us = g_get_monotonic_time();
+        deferred->ready_at_us = ready ? 0 : INT64_MAX;
+        g_hash_table_insert(service->deferred, g_strdup(key), deferred);
+        service->deferred_bytes += source_size;
+    }
+    response->status = LATCD_STATUS_OK;
+    response->published_sequence = source_state->published_sequence;
+    snprintf(response->message, sizeof(response->message),
+             "deferred: %s%s", key, ready ? " ready" : "");
+    write_stats_locked(service);
+}
+
 static int service_queue_request(LatcdService *service, int source_fd,
                                  int tbset_fd,
                                  const LatcdRequestV2 *request,
@@ -4803,6 +4905,14 @@ static int service_queue_request(LatcdService *service, int source_fd,
         g_free(tbset);
         return 0;
     }
+    if (request->operation == LATCD_OP_SUBMIT_SESSION_KEYS) {
+        service_defer_request_locked(
+            service, request->request_id, key, source_key, &identity,
+            snapshot, tbset, tbset_canonical, source_size, accepted_sequence,
+            request, response);
+        pthread_mutex_unlock(&service->lock);
+        return 0;
+    }
     if (g_hash_table_contains(service->active, key)) {
         LatcdJob *active = g_hash_table_lookup(service->active, key);
         if (tbset_canonical && tbset_changed && active) {
@@ -4931,6 +5041,110 @@ static int service_queue_request(LatcdService *service, int source_fd,
     pthread_cond_signal(&service->ready);
     pthread_mutex_unlock(&service->lock);
     return 0;
+}
+
+static bool deferred_remove_locked(LatcdService *service, const char *key,
+                                   LatcdJob **job)
+{
+    gpointer stored_key = NULL;
+    gpointer stored_job = NULL;
+    if (!g_hash_table_lookup_extended(service->deferred, key, &stored_key,
+                                      &stored_job)) {
+        return false;
+    }
+    g_hash_table_steal(service->deferred, key);
+    g_free(stored_key);
+    *job = stored_job;
+    return true;
+}
+
+static bool schedule_one_deferred_locked(LatcdService *service,
+                                         LatcdJob *deferred)
+{
+    if (deferred->ready_at_us != 0) return false;
+    LatcdNegativeEntry *negative = g_hash_table_lookup(service->negative,
+                                                       deferred->key);
+    if (negative && negative->retry_at_us > g_get_monotonic_time()) {
+        return false;
+    }
+
+    LatcdSourceState *state = source_state_locked(service,
+                                                   deferred->source_key);
+    LatcdJob *active = g_hash_table_lookup(service->active, deferred->key);
+    if (active) {
+        if (deferred->accepted_sequence > active->accepted_sequence) {
+            active->accepted_sequence = deferred->accepted_sequence;
+            active->dirty = true;
+        }
+        active->source_size = MAX(active->source_size, deferred->source_size);
+        active->priority = MAX(active->priority, deferred->priority);
+        if (!active->running) active->ready_at_us = 0;
+        state->runtime_accepted_sequence = MAX(
+            state->runtime_accepted_sequence, deferred->accepted_sequence);
+        if (deferred_remove_locked(service, deferred->key, &deferred)) {
+            service->deferred_bytes -= deferred->source_size;
+            job_free(deferred);
+        }
+        return true;
+    }
+
+    if (service->queue->len >= service->config->max_jobs ||
+        service->queued_bytes > service->config->max_queue_bytes ||
+        deferred->source_size > service->config->max_queue_bytes -
+                               service->queued_bytes) {
+        return false;
+    }
+    if (!deferred_remove_locked(service, deferred->key, &deferred)) {
+        return false;
+    }
+    service->deferred_bytes -= deferred->source_size;
+    deferred->ready_at_us = 0;
+    deferred->batch_started_at_us = g_get_monotonic_time();
+    state->runtime_accepted_sequence = MAX(
+        state->runtime_accepted_sequence, deferred->accepted_sequence);
+    g_ptr_array_add(service->queue, deferred);
+    service->queued_bytes += deferred->source_size;
+    g_hash_table_insert(service->active, g_strdup(deferred->key), deferred);
+    service->queued++;
+    pthread_cond_broadcast(&service->ready);
+    return true;
+}
+
+static unsigned schedule_ready_deferred_locked(LatcdService *service)
+{
+    unsigned scheduled = 0;
+    if (!service->deferred) return 0;
+    for (;;) {
+        bool progress = false;
+        GHashTableIter iterator;
+        gpointer value;
+        g_hash_table_iter_init(&iterator, service->deferred);
+        while (g_hash_table_iter_next(&iterator, NULL, &value)) {
+            LatcdJob *job = value;
+            if (job->ready_at_us) continue;
+            if (schedule_one_deferred_locked(service, job)) {
+                scheduled++;
+                progress = true;
+                break;
+            }
+        }
+        if (!progress) break;
+    }
+    if (scheduled) write_stats_locked(service);
+    return scheduled;
+}
+
+static void deferred_clear_locked(LatcdService *service)
+{
+    if (!service->deferred) return;
+    GHashTableIter iterator;
+    gpointer value;
+    g_hash_table_iter_init(&iterator, service->deferred);
+    while (g_hash_table_iter_next(&iterator, NULL, &value)) {
+        job_free(value);
+        g_hash_table_iter_remove(&iterator);
+    }
+    service->deferred_bytes = 0;
 }
 
 static bool receipt_digest(int fd, char digest[65])
@@ -5188,6 +5402,20 @@ static int prepare_flush_request(LatcdService *service, int source_fd,
             job->flush_sequence = job->accepted_sequence;
             job->ready_at_us = 0;
         }
+    }
+    if (service->deferred) {
+        GHashTableIter deferred_iterator;
+        gpointer deferred_value;
+        g_hash_table_iter_init(&deferred_iterator, service->deferred);
+        while (g_hash_table_iter_next(&deferred_iterator, NULL,
+                                      &deferred_value)) {
+            LatcdJob *job = deferred_value;
+            if (request->operation == LATCD_OP_FLUSH_ALL ||
+                !strcmp(job->source_key, source_key)) {
+                job->ready_at_us = 0;
+            }
+        }
+        schedule_ready_deferred_locked(service);
     }
     pthread_cond_broadcast(&service->ready);
     pthread_mutex_unlock(&service->lock);
@@ -5580,6 +5808,8 @@ static int run_service(const LatcdConfig *config)
                                                    g_free, g_free),
         .sessions = g_hash_table_new_full(g_int64_hash, g_int64_equal,
                                            g_free, session_free),
+        .deferred = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                           g_free, NULL),
         .workers = g_new0(pthread_t, config->workers),
         .stopping = 0,
         .next_sequence = 0,
@@ -5599,6 +5829,7 @@ static int run_service(const LatcdConfig *config)
         .session_close_events = 0,
         .sessions_active = 0,
         .sessions_closed = 0,
+        .deferred_bytes = 0,
     };
     load_persisted_source_states(&service);
     LatcdWorker *worker_args = g_new0(LatcdWorker, config->workers);
@@ -5633,6 +5864,7 @@ static int run_service(const LatcdConfig *config)
         g_hash_table_destroy(service.source_states);
         g_hash_table_destroy(service.static_barriers);
         g_hash_table_destroy(service.journal_receipts);
+        g_hash_table_destroy(service.deferred);
         g_hash_table_destroy(service.sessions);
         return 1;
     }
@@ -5685,6 +5917,7 @@ static int run_service(const LatcdConfig *config)
         pthread_mutex_lock(&service.lock);
         unsigned closed_sessions = session_sweep_locked(
             &service, g_get_monotonic_time());
+        schedule_ready_deferred_locked(&service);
         pthread_mutex_unlock(&service.lock);
         if (closed_sessions) {
             fprintf(stderr, "latcd: closed %u idle session%s\n",
@@ -5698,7 +5931,7 @@ static int run_service(const LatcdConfig *config)
             pthread_mutex_lock(&service.lock);
             bool busy = channel_count > 1 || pending_flushes->len || service.queue->len ||
                 g_hash_table_size(service.running_sources) ||
-                service.sessions_active;
+                service.sessions_active || g_hash_table_size(service.deferred);
             pthread_mutex_unlock(&service.lock);
             busy |= atomic_load(&active_precompiles) ||
                 (precompile_pool && g_thread_pool_unprocessed(precompile_pool));
@@ -5742,7 +5975,8 @@ static int run_service(const LatcdConfig *config)
                 service_session_request_locked(&service, &request, &response);
                 write_stats_locked(&service);
                 pthread_mutex_unlock(&service.lock);
-            } else if (request.operation != LATCD_OP_SUBMIT_KEYS) {
+            } else if (request.operation != LATCD_OP_SUBMIT_KEYS &&
+                       request.operation != LATCD_OP_SUBMIT_SESSION_KEYS) {
                 response.status = LATCD_STATUS_BAD_REQUEST;
                 g_strlcpy(response.message,
                           "channel only accepts runtime keys or journal operations",
@@ -5817,6 +6051,7 @@ static int run_service(const LatcdConfig *config)
                 }
             }
         } else if (request.operation == LATCD_OP_SUBMIT_KEYS ||
+                   request.operation == LATCD_OP_SUBMIT_SESSION_KEYS ||
                    request.operation == LATCD_OP_SUBMIT_STATIC_KEYS) {
             service_queue_request(&service, source, tbset, &request,
                                   &response);
@@ -5930,6 +6165,7 @@ static int run_service(const LatcdConfig *config)
     }
     pthread_mutex_lock(&service.lock);
     write_stats_locked(&service);
+    deferred_clear_locked(&service);
     pthread_mutex_unlock(&service.lock);
     for (guint i = 0; i < service.queue->len; i++) {
         job_free(g_ptr_array_index(service.queue, i));
@@ -5941,6 +6177,7 @@ static int run_service(const LatcdConfig *config)
     g_hash_table_destroy(service.source_states);
     g_hash_table_destroy(service.static_barriers);
     g_hash_table_destroy(service.journal_receipts);
+    g_hash_table_destroy(service.deferred);
     g_hash_table_destroy(service.sessions);
     g_free(worker_args);
     g_free(service.workers);

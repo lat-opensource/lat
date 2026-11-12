@@ -59,13 +59,15 @@ static void sleep_ms(unsigned milliseconds)
     g_usleep((gulong)milliseconds * 1000);
 }
 
-static pid_t start_daemon(const char *socket_path, const char *cache,
-                          const char *stats)
+static pid_t start_daemon_with_compiler(const char *socket_path,
+                                        const char *cache,
+                                        const char *stats,
+                                        const char *compiler)
 {
     LatcdConfig config = {
         .socket_path = socket_path,
         .cache_dir = cache,
-        .compiler = "/bin/true",
+        .compiler = compiler,
         .runner = "/bin/true",
         .runtime_dir = "/",
         .stats_path = stats,
@@ -99,6 +101,12 @@ static pid_t start_daemon(const char *socket_path, const char *cache,
     return -1;
 }
 
+static pid_t start_daemon(const char *socket_path, const char *cache,
+                          const char *stats)
+{
+    return start_daemon_with_compiler(socket_path, cache, stats, "/bin/true");
+}
+
 static void stop_daemon(pid_t daemon)
 {
     kill(daemon, SIGTERM);
@@ -129,6 +137,117 @@ static int session_request(uint32_t operation, const char *socket_path,
                 operation, error[0] ? error : "unexpected result");
         return -1;
     }
+    return 0;
+}
+
+static int write_test_tbset(const char *path, const uint8_t digest[32],
+                            uint64_t rva)
+{
+    LatTbKey key = { .guest_rva = rva, .flags = 3 };
+    LatTbKeySet set = { .keys = &key, .count = 1 };
+    memcpy(set.source_sha256, digest, sizeof(set.source_sha256));
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    char error[128] = {0};
+    int result = lat_tb_key_set_write_fd(fd, &set, error, sizeof(error));
+    if (!result && close(fd)) result = -1;
+    else if (result) close(fd);
+    return result;
+}
+
+static int test_deferred_request(const char *work)
+{
+    char *socket_path = g_build_filename(work, "deferred.sock", NULL);
+    char *cache = g_build_filename(work, "deferred-cache", NULL);
+    char *stats = g_build_filename(work, "deferred-stats.json", NULL);
+    char *compiler = g_build_filename(work, "deferred-compiler", NULL);
+    char *source_path = g_build_filename(work, "deferred-source", NULL);
+    char *keys1 = g_build_filename(work, "deferred-1.tbset", NULL);
+    char *keys2 = g_build_filename(work, "deferred-2.tbset", NULL);
+    const char script[] = "#!/bin/sh\nsleep 3\nexit 1\n";
+    if (!g_file_set_contents(compiler, script, sizeof(script) - 1, NULL) ||
+        chmod(compiler, 0700)) {
+        return test_fail("cannot create deferred compiler");
+    }
+
+    struct {
+        Elf64_Ehdr header;
+        Elf64_Phdr load;
+    } elf = {0};
+    memcpy(elf.header.e_ident, ELFMAG, SELFMAG);
+    elf.header.e_ident[EI_CLASS] = ELFCLASS64;
+    elf.header.e_ident[EI_DATA] = ELFDATA2LSB;
+    elf.header.e_machine = EM_X86_64;
+    elf.header.e_type = ET_EXEC;
+    elf.header.e_phoff = sizeof(Elf64_Ehdr);
+    elf.header.e_phentsize = sizeof(Elf64_Phdr);
+    elf.header.e_phnum = 1;
+    elf.load.p_type = PT_LOAD;
+    elf.load.p_flags = PF_R | PF_X;
+    elf.load.p_filesz = sizeof(elf);
+    elf.load.p_memsz = sizeof(elf);
+    if (!g_file_set_contents(source_path, (void *)&elf, sizeof(elf), NULL)) {
+        return test_fail("cannot create deferred source");
+    }
+    char *digest_text = g_compute_checksum_for_data(
+        G_CHECKSUM_SHA256, (const guchar *)&elf, sizeof(elf));
+    uint8_t digest[32];
+    if (!digest_text || hex_digest(digest_text, digest)) {
+        g_free(digest_text);
+        return test_fail("cannot hash deferred source");
+    }
+    g_free(digest_text);
+    if (write_test_tbset(keys1, digest, 0x10) ||
+        write_test_tbset(keys2, digest, 0x20)) {
+        return test_fail("cannot create deferred key sets");
+    }
+
+    pid_t daemon = start_daemon_with_compiler(socket_path, cache, stats,
+                                               compiler);
+    if (daemon < 0) return test_fail("cannot start deferred service");
+    const uint64_t session = UINT64_C(0x3333333333333333);
+    if (session_request(LATCD_OP_SESSION_ATTACH, socket_path, session, 7, true)) {
+        return test_fail("cannot attach deferred session");
+    }
+    int source_fd = open(source_path, O_RDONLY | O_CLOEXEC);
+    int keys1_fd = open(keys1, O_RDONLY | O_CLOEXEC);
+    int keys2_fd = open(keys2, O_RDONLY | O_CLOEXEC);
+    char error[256] = {0};
+    if (source_fd < 0 || keys1_fd < 0 || keys2_fd < 0 ||
+        latcd_client_submit_session_keys_fd(
+            socket_path, session, source_fd, keys1_fd,
+            LATCD_PRIORITY_LIBRARY, 1001, error, sizeof(error)) ||
+        latcd_client_submit_session_keys_fd(
+            socket_path, session, source_fd, keys2_fd,
+            LATCD_PRIORITY_LIBRARY, 1002, error, sizeof(error))) {
+        fprintf(stderr, "test-latcd-session: deferred submit: %s\n", error);
+        return test_fail("cannot submit deferred keys");
+    }
+    close(keys1_fd);
+    close(keys2_fd);
+    close(source_fd);
+    if (!wait_counter(stats, "deferred_sources", 1) ||
+        !wait_counter(stats, "queued", 0) ||
+        !wait_counter(stats, "active_jobs", 0) ||
+        !wait_counter(stats, "compiled", 0) ||
+        !wait_counter(stats, "deduplicated", 1)) {
+        return test_fail("session keys were compiled before close");
+    }
+    if (session_request(LATCD_OP_SESSION_DETACH, socket_path, session, 7, true) ||
+        !wait_counter(stats, "session_close_events", 1) ||
+        !wait_counter(stats, "deferred_sources", 0) ||
+        !wait_counter(stats, "queued", 1) ||
+        !wait_counter(stats, "active_jobs", 1)) {
+        return test_fail("session close did not schedule exactly one job");
+    }
+    stop_daemon(daemon);
+    g_free(keys2);
+    g_free(keys1);
+    g_free(source_path);
+    g_free(compiler);
+    g_free(stats);
+    g_free(cache);
+    g_free(socket_path);
     return 0;
 }
 
@@ -220,6 +339,8 @@ int main(void)
         return test_fail("restarted daemon detach failed");
     }
     stop_daemon(daemon);
+
+    if (test_deferred_request(work)) return 1;
 
     g_free(stats);
     g_free(cache);
