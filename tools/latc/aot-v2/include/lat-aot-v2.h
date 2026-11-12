@@ -45,6 +45,8 @@ enum LatAotModuleFlagV2 {
     LAT_AOT_MODULE_THREE_LEVEL_GUEST_SLOTS = 1u << 4,
     /* Guest addresses are slots relative to each instance load bias. */
     LAT_AOT_MODULE_RELOCATABLE_GUEST = 1u << 5,
+    /* .rodata.lat.tb contains LatAotTbCompactV1 records. */
+    LAT_AOT_MODULE_COMPACT_TB_TABLE = 1u << 6,
     /* .rodata.lat.map contains LatAotPcMapCompactV1 records. */
     LAT_AOT_MODULE_COMPACT_PC_MAP = 1u << 7,
 };
@@ -80,6 +82,13 @@ typedef struct LatAotTbV2 {
     uint32_t host_size;
     uint32_t flags;
 } LatAotTbV2;
+
+typedef struct LatAotTbCompactV1 {
+    uint64_t guest_rva;
+    uint32_t host_offset;
+    uint16_t host_size;
+    uint16_t flags;
+} LatAotTbCompactV1;
 
 typedef struct LatAotPcMapV2 {
     uint64_t guest_rva;
@@ -235,6 +244,16 @@ _Static_assert(sizeof(LatAotNoteV2) == 128,
                "AOT v2 note ABI size changed");
 _Static_assert(sizeof(LatAotTbV2) == 24,
                "AOT v2 TB ABI size changed");
+_Static_assert(sizeof(LatAotTbCompactV1) == 16,
+               "AOT v2 compact TB ABI size changed");
+_Static_assert(offsetof(LatAotTbCompactV1, guest_rva) == 0,
+               "AOT v2 compact TB guest offset changed");
+_Static_assert(offsetof(LatAotTbCompactV1, host_offset) == 8,
+               "AOT v2 compact TB host offset changed");
+_Static_assert(offsetof(LatAotTbCompactV1, host_size) == 12,
+               "AOT v2 compact TB host size changed");
+_Static_assert(offsetof(LatAotTbCompactV1, flags) == 14,
+               "AOT v2 compact TB flags changed");
 _Static_assert(sizeof(LatAotPcMapV2) == 32,
                "AOT v2 PC map ABI size changed");
 _Static_assert(sizeof(LatAotPcMapCompactV1) == 16,

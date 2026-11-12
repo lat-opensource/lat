@@ -5044,8 +5044,12 @@ int latc_aot_v2_prepare(CPUArchState *env)
     }
 
     if (getenv("LATX_AOT_V2_REPORT")) {
-        size_t count = (size_t)(module->loaded.descriptor->tb_end -
-                                module->loaded.descriptor->tb_begin);
+        const LatAotModuleV2 *descriptor = module->loaded.descriptor;
+        size_t tb_entry_size = descriptor->module_flags &
+            LAT_AOT_MODULE_COMPACT_TB_TABLE ?
+            sizeof(LatAotTbCompactV1) : sizeof(LatAotTbV2);
+        size_t count = ((uintptr_t)descriptor->tb_end -
+                        (uintptr_t)descriptor->tb_begin) / tb_entry_size;
         fprintf(stderr, "latx: AOT v2 registered module with %zu TBs from %s\n",
                 count, module_path);
     }

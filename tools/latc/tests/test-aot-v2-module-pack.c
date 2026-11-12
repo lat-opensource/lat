@@ -139,12 +139,14 @@ static int write_fixture(const char *path, int overlap, int incomplete_map,
     LatNativeTbV1 *tbs = (void *)(image + header->tb_table_offset);
     tbs[0] = (LatNativeTbV1){
         .guest_pc = 0x401000, .code_offset = 0, .code_size = 24,
+        .flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL,
     };
     if (!missing_target) {
         tbs[1] = (LatNativeTbV1){
             .guest_pc = 0x402000,
             .code_offset = overlap ? 20 : 24,
             .code_size = overlap ? 8 : 4,
+            .flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL,
         };
     }
 
@@ -392,6 +394,75 @@ static int test_pc_map_compact_fallback(const char *directory)
     return failed ? -1 : 0;
 }
 
+static int test_tb_compact_fallback(const char *directory)
+{
+    g_autofree char *image_path = g_build_filename(
+        directory, "tb-outlier.native", NULL);
+    g_autofree char *tbs_path = g_build_filename(
+        directory, "tbs.bin", NULL);
+    g_autofree char *metadata_path = g_build_filename(
+        directory, "module.c", NULL);
+    const uint32_t code_size = UINT16_MAX + 1u;
+    const size_t guest_size = 8;
+    const size_t code_offset = sizeof(LatNativeImageHeaderV2) + guest_size;
+    const size_t tb_offset = code_offset + code_size;
+    const size_t map_offset = tb_offset + sizeof(LatNativeTbV1);
+    const size_t image_size = map_offset + sizeof(LatNativePcMapV2);
+    unsigned char *image = g_malloc0(image_size);
+    LatNativeImageHeaderV2 *header = (void *)image;
+    memcpy(header->magic, LAT_NATIVE_IMAGE_MAGIC, 8);
+    header->version = LAT_NATIVE_IMAGE_VERSION;
+    header->header_size = sizeof(*header);
+    header->flags = LAT_NATIVE_IMAGE_X86_STATIC_EXEC;
+    header->guest_entry = 0x401000;
+    header->preferred_guest_base = 0x400000;
+    header->guest_image_offset = sizeof(*header);
+    header->guest_image_size = guest_size;
+    header->code_offset = code_offset;
+    header->code_size = code_size;
+    header->tb_table_offset = tb_offset;
+    header->tb_count = 1;
+    header->relocation_offset = map_offset;
+    header->relocation_count = 0;
+    header->pc_map_offset = map_offset;
+    header->pc_map_count = 1;
+    header->tu_table_offset = image_size;
+    header->tu_count = 0;
+    strcpy(header->lat_build_id, "aot-v2-tb-compact-test-v1");
+    ((LatNativeTbV1 *)(image + tb_offset))[0] = (LatNativeTbV1) {
+        .guest_pc = 0x401000,
+        .code_size = code_size,
+        .flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL,
+    };
+    ((LatNativePcMapV2 *)(image + map_offset))[0] = (LatNativePcMapV2) {
+        .guest_pc = 0x401000,
+        .host_offset_end = code_size,
+        .flags = LAT_NATIVE_PC_MAP_DYNAMIC_STATE,
+    };
+    char error[256] = {0};
+    gchar *tbs = NULL;
+    gchar *metadata = NULL;
+    gsize tbs_size = 0;
+    int failed = !g_file_set_contents(image_path, (const char *)image,
+                                      image_size, NULL) ||
+        lat_aot_v2_emit_module_sources(image_path, directory,
+                                       error, sizeof(error)) ||
+        !g_file_get_contents(tbs_path, &tbs, &tbs_size, NULL) ||
+        !g_file_get_contents(metadata_path, &metadata, NULL, NULL) ||
+        tbs_size != sizeof(LatAotTbV2) ||
+        strstr(metadata, "LAT_AOT_MODULE_COMPACT_TB_TABLE") ||
+        ((const LatAotTbV2 *)tbs)[0].host_size != code_size;
+    if (failed) {
+        fprintf(stderr, "TB compact fallback failed: %s\n",
+                error[0] ? error : "invalid output");
+    }
+    g_free(metadata);
+    g_free(tbs);
+    g_free(image);
+    g_remove(image_path);
+    return failed ? -1 : 0;
+}
+
 static int test_unrelated_physical_target(const char *directory)
 {
     char *path = g_build_filename(directory, "unrelated-physical.native", NULL);
@@ -531,7 +602,7 @@ static int test_primary_tb_aliases(const char *directory)
                                        error, sizeof(error)) ||
         !g_file_get_contents(text_path, &text, &text_size, NULL) ||
         !g_file_get_contents(tbs_path, &tb_data, &tb_size, NULL);
-    const LatAotTbV2 *output_tbs = (const void *)tb_data;
+    const LatAotTbCompactV1 *output_tbs = (const void *)tb_data;
     const uint32_t *words = (const void *)text;
     if (!failed) {
         failed = text_size != header->code_size ||
@@ -1203,7 +1274,7 @@ static int test_profiled_layout(const char *directory)
         !g_file_get_contents(text_path, &text, &text_size, NULL) ||
         !g_file_get_contents(tbs_path, &tb_data, &tb_size, NULL) ||
         !g_file_get_contents(maps_path, &map_data, &map_size, NULL);
-    const LatAotTbV2 *output_tbs = (const void *)tb_data;
+    const LatAotTbCompactV1 *output_tbs = (const void *)tb_data;
     const LatAotPcMapCompactV1 *output_maps = (const void *)map_data;
     const uint64_t expected_tb_offsets[] = {20, 64, 96, 32};
     const uint64_t expected_map_rvas[] = {0x1000, 0x4000, 0x2000, 0x3000};
@@ -1313,7 +1384,7 @@ static int test_profiled_layout_fallback(const char *directory)
             error, sizeof(error)) ||
         !g_file_get_contents(text_path, &text, &text_size, NULL) ||
         !g_file_get_contents(tbs_path, &tb_data, &tb_size, NULL);
-    const LatAotTbV2 *output_tbs = (const void *)tb_data;
+    const LatAotTbCompactV1 *output_tbs = (const void *)tb_data;
     if (!failed) {
         failed = text_size != code_size ||
                  memcmp(text, code, code_size) ||
@@ -1741,7 +1812,8 @@ static int test_distant_runtime_exit(const char *directory)
         !g_file_get_contents(text_path, &text, &text_size, NULL);
     if (!failed) {
         const uint32_t *words = (const void *)text;
-        failed = tb_size != 3 * sizeof(LatAotTbV2) || text_size != code_size ||
+        failed = tb_size != 3 * sizeof(LatAotTbCompactV1) ||
+            text_size != code_size ||
             (words[0] & 0xfc0003ffu) != 0x58000000u ||
             ((words[0] >> 10) & 0xffffu) != 1 ||
             (words[1] & 0xfe00001fu) != 0x1e00000cu ||
@@ -1775,6 +1847,7 @@ int main(void)
     }
     if (test_unrelated_physical_target(directory) ||
         test_pc_map_compact_fallback(directory) ||
+        test_tb_compact_fallback(directory) ||
         test_primary_tb_aliases(directory)) {
         g_free(image_path);
         return 1;
@@ -1819,8 +1892,9 @@ int main(void)
     }
     gchar *metadata = NULL;
     if (!g_file_get_contents(metadata_path, &metadata, NULL, NULL) ||
-        !strstr(metadata, "LAT_AOT_MODULE_COMPACT_PC_MAP")) {
-        fprintf(stderr, "compact PC map module flag was not emitted\n");
+        !strstr(metadata, "LAT_AOT_MODULE_COMPACT_PC_MAP") ||
+        !strstr(metadata, "LAT_AOT_MODULE_COMPACT_TB_TABLE")) {
+        fprintf(stderr, "compact module flags were not emitted\n");
         g_free(metadata);
         g_free(maps);
         g_free(text);
@@ -2109,7 +2183,7 @@ int main(void)
                              NULL, NULL) ||
         !g_file_get_contents(tbs_path, &incomplete_tbs,
                              &incomplete_tbs_size, NULL) ||
-        incomplete_tbs_size != sizeof(LatAotTbV2)) {
+        incomplete_tbs_size != sizeof(LatAotTbCompactV1)) {
         fprintf(stderr, "incomplete PC-map TB was not isolated: %s\n",
                 error);
         g_free(incomplete_metadata);

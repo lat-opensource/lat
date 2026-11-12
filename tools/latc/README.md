@@ -588,6 +588,11 @@ and stack delta fits the compact widths; otherwise the complete module falls
 back to the legacy 32-byte records. The runner and module validator accept both
 encodings based on `LAT_AOT_MODULE_COMPACT_PC_MAP`.
 
+The module TB index has the same per-module selection rule: 16-byte records are
+used when all host offsets, host sizes and flags fit, otherwise the complete
+table falls back to 24-byte `LatAotTbV2` entries. The selected encoding is
+recorded by `LAT_AOT_MODULE_COMPACT_TB_TABLE`.
+
 Run all twelve official SPECint2000 train workloads on LoongArch with:
 
 ```sh

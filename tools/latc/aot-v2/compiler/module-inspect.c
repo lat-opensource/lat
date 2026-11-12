@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <glib.h>
 #include <inttypes.h>
+#include <stdbool.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -81,11 +82,14 @@ static int module_inspect_memory(const unsigned char *file, size_t size,
         names_section->sh_size, ".rodata.lat.map");
     const Elf64_Shdr *slots = find_section(file, header, names,
         names_section->sh_size, ".rodata.lat.guest");
+    const size_t tb_entry_size = info->note.module_flags &
+        LAT_AOT_MODULE_COMPACT_TB_TABLE ?
+        sizeof(LatAotTbCompactV1) : sizeof(LatAotTbV2);
     const size_t pc_map_size = info->note.module_flags &
         LAT_AOT_MODULE_COMPACT_PC_MAP ?
         sizeof(LatAotPcMapCompactV1) : sizeof(LatAotPcMapV2);
     if (!text || !text->sh_size || !tbs || !tbs->sh_size ||
-        tbs->sh_size % sizeof(LatAotTbV2) || !maps ||
+        tbs->sh_size % tb_entry_size || !maps ||
         maps->sh_size % pc_map_size || !slots ||
         slots->sh_size % sizeof(LatAotGuestSlotV2) ||
         text->sh_offset > size || text->sh_size > size - text->sh_offset ||
@@ -97,7 +101,7 @@ static int module_inspect_memory(const unsigned char *file, size_t size,
         return fail(error, error_size, "AOT module sections are incomplete");
     }
     info->text_size = text->sh_size;
-    info->tb_count = tbs->sh_size / sizeof(LatAotTbV2);
+    info->tb_count = tbs->sh_size / tb_entry_size;
     info->pc_map_count = maps->sh_size / pc_map_size;
     info->guest_slot_records = slots->sh_size / sizeof(LatAotGuestSlotV2);
     return 0;
@@ -164,12 +168,25 @@ typedef struct ModuleTbView {
     GMappedFile *mapping;
     const unsigned char *records;
     size_t count;
+    bool compact;
 } ModuleTbView;
 
 static void module_tb_at(const ModuleTbView *view, size_t index,
                           LatAotTbV2 *tb)
 {
-    memcpy(tb, view->records + index * sizeof(*tb), sizeof(*tb));
+    if (view->compact) {
+        LatAotTbCompactV1 compact;
+        memcpy(&compact, view->records + index * sizeof(compact),
+               sizeof(compact));
+        *tb = (LatAotTbV2) {
+            .guest_rva = compact.guest_rva,
+            .host_offset = compact.host_offset,
+            .host_size = compact.host_size,
+            .flags = compact.flags,
+        };
+    } else {
+        memcpy(tb, view->records + index * sizeof(*tb), sizeof(*tb));
+    }
 }
 
 static int module_tb_key_compare(const LatAotTbV2 *a, const LatAotTbV2 *b)
@@ -206,7 +223,10 @@ static int module_tb_view_open(const char *path, LatAotModuleInfoV2 *info,
     *view = (ModuleTbView) {
         .mapping = mapping,
         .records = file + section->sh_offset,
-        .count = section->sh_size / sizeof(LatAotTbV2),
+        .compact = info->note.module_flags & LAT_AOT_MODULE_COMPACT_TB_TABLE,
+        .count = section->sh_size / (info->note.module_flags &
+            LAT_AOT_MODULE_COMPACT_TB_TABLE ? sizeof(LatAotTbCompactV1) :
+            sizeof(LatAotTbV2)),
     };
     LatAotTbV2 previous = {0};
     for (size_t i = 0; i < view->count; i++) {

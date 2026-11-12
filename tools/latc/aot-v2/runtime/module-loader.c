@@ -71,10 +71,14 @@ static int descriptor_matches_note(const LatAotModuleV2 *descriptor,
     uintptr_t slot_end = (uintptr_t)descriptor->guest_slot_end;
     const int compact_pc_map = descriptor->module_flags &
         LAT_AOT_MODULE_COMPACT_PC_MAP;
+    const int compact_tb_table = descriptor->module_flags &
+        LAT_AOT_MODULE_COMPACT_TB_TABLE;
+    const size_t tb_entry_size = compact_tb_table ?
+        sizeof(LatAotTbCompactV1) : sizeof(LatAotTbV2);
     const size_t pc_entry_size = compact_pc_map ?
         sizeof(LatAotPcMapCompactV1) : sizeof(LatAotPcMapV2);
     if (!text_begin || text_end <= text_begin || !tb_begin || tb_end < tb_begin ||
-        (tb_end - tb_begin) % sizeof(LatAotTbV2) || pc_end < pc_begin ||
+        (tb_end - tb_begin) % tb_entry_size || pc_end < pc_begin ||
         (pc_end - pc_begin) % pc_entry_size || slot_end < slot_begin ||
         (slot_end - slot_begin) % sizeof(LatAotGuestSlotV2)) {
         return fail(error, error_size, "AOT descriptor ranges are invalid");
@@ -114,6 +118,36 @@ static int descriptor_matches_note(const LatAotModuleV2 *descriptor,
                     "AOT descriptor points outside permitted segments");
     }
     uint64_t text_size = text_end - text_begin;
+    size_t tb_count = (tb_end - tb_begin) / tb_entry_size;
+    uint64_t previous_guest_rva = 0;
+    uint32_t previous_tb_flags = 0;
+    for (size_t i = 0; i < tb_count; i++) {
+        LatAotTbV2 tb;
+        if (compact_tb_table) {
+            const LatAotTbCompactV1 *compact =
+                (const LatAotTbCompactV1 *)tb_begin;
+            tb = (LatAotTbV2) {
+                .guest_rva = compact[i].guest_rva,
+                .host_offset = compact[i].host_offset,
+                .host_size = compact[i].host_size,
+                .flags = compact[i].flags,
+            };
+        } else {
+            memcpy(&tb, (const void *)(tb_begin + i * tb_entry_size),
+                   sizeof(tb));
+        }
+        if (!tb.host_size || tb.host_offset >= text_size ||
+            tb.host_size > text_size - tb.host_offset ||
+            tb.flags != (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL) ||
+            (i && (tb.guest_rva < previous_guest_rva ||
+                   (tb.guest_rva == previous_guest_rva &&
+                    tb.flags <= previous_tb_flags)))) {
+            return fail(error, error_size,
+                        "AOT TB entry %zu is invalid or unordered", i);
+        }
+        previous_guest_rva = tb.guest_rva;
+        previous_tb_flags = tb.flags;
+    }
     size_t pc_count = (pc_end - pc_begin) / pc_entry_size;
     if (compact_pc_map) {
         const LatAotPcMapCompactV1 *maps =

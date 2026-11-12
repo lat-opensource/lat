@@ -51,6 +51,7 @@ typedef struct ModulePack {
     bool profiled_layout;
     bool dense_profile;
     bool compact_layout;
+    bool compact_tb_table;
     bool compact_pc_map;
     bool preserve_native_layout;
     bool local_dispatch_sentinel;
@@ -223,6 +224,13 @@ static int pc_map_compact_eligible(const LatNativePcMapV2 *map)
         (has_stack_delta ?
             state >= INT16_MIN && state <= INT16_MAX && state != 0 :
             state == 0);
+}
+
+static int tb_compact_eligible(const LatNativeTbV1 *tb)
+{
+    return tb->code_size && tb->code_size <= UINT16_MAX &&
+        tb->code_offset <= UINT32_MAX &&
+        tb->flags == (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL);
 }
 
 static size_t selected_pc_map_count(const ModulePack *pack)
@@ -1968,6 +1976,8 @@ static int emit_metadata(const char *path, const ModulePack *pack,
         "LAT_AOT_MODULE_RELOCATABLE_GUEST|" : "";
     const char *compact_pc_map_flag = pack->compact_pc_map ?
         "LAT_AOT_MODULE_COMPACT_PC_MAP|" : "";
+    const char *compact_tb_flag = pack->compact_tb_table ?
+        "LAT_AOT_MODULE_COMPACT_TB_TABLE|" : "";
     fprintf(file,
         "#include \"lat-aot-v2.h\"\n#include <elf.h>\n"
         "#define MAGIC { 'L','A','T','A','O','T','2',0 }\n"
@@ -1978,9 +1988,9 @@ static int emit_metadata(const char *path, const ModulePack *pack,
         "static const Note note = { {4,sizeof(LatAotNoteV2),0x4c415432},"
         "\"LAT\", { MAGIC,2,sizeof(LatAotNoteV2),"
         "LAT_AOT_MODULE_PARTIAL|LAT_AOT_MODULE_READONLY_TEXT|"
-        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s%s,"
+        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s%s%s,"
         "LAT_AOT_V2_REQUIRED_BASE_FEATURES|LAT_AOT_FEATURE_LASX,{ ",
-        relocatable_flag, compact_pc_map_flag, guest_slot_flag);
+        relocatable_flag, compact_tb_flag, compact_pc_map_flag, guest_slot_flag);
     print_bytes(file, pack->header->guest_sha256);
     fprintf(file, " },{ ");
     print_bytes(file, codegen);
@@ -1998,9 +2008,9 @@ static int emit_metadata(const char *path, const ModulePack *pack,
         "const LatAotModuleV2 lat_aot_module_v2 = {"
         "MAGIC,2,sizeof(LatAotModuleV2),"
         "LAT_AOT_MODULE_PARTIAL|LAT_AOT_MODULE_READONLY_TEXT|"
-        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s%s,"
+        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s%s%s,"
         "LAT_AOT_V2_REQUIRED_BASE_FEATURES|LAT_AOT_FEATURE_LASX,{ ",
-        relocatable_flag, compact_pc_map_flag, guest_slot_flag);
+        relocatable_flag, compact_tb_flag, compact_pc_map_flag, guest_slot_flag);
     print_bytes(file, pack->header->guest_sha256);
     fprintf(file, " },{ ");
     print_bytes(file, codegen);
@@ -2051,21 +2061,48 @@ static int emit_tables(const char *directory, ModulePack *pack,
         result = fail(error, error_size, "cannot create binary module tables");
         goto out;
     }
+    pack->compact_tb_table = true;
     for (uint64_t i = 0; i < pack->header->tb_count; i++) {
         if (!pack->supported[i] ||
             pack->tb_primary_index[i] != (int)i) {
             continue;
         }
-        LatAotTbV2 tb = {
-            .guest_rva = pack->tbs[i].guest_pc -
-                         pack->header->preferred_guest_base,
-            .host_offset = pack->tbs[i].code_offset,
-            .host_size = pack->tbs[i].code_size,
-            .flags = pack->tbs[i].flags,
-        };
-        if (fwrite(&tb, sizeof(tb), 1, tb_file) != 1) {
-            result = fail(error, error_size, "cannot write binary TB table");
-            goto out;
+        if (!tb_compact_eligible(&pack->tbs[i])) {
+            pack->compact_tb_table = false;
+            break;
+        }
+    }
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        if (!pack->supported[i] ||
+            pack->tb_primary_index[i] != (int)i) {
+            continue;
+        }
+        if (pack->compact_tb_table) {
+            LatAotTbCompactV1 tb = {
+                .guest_rva = pack->tbs[i].guest_pc -
+                             pack->header->preferred_guest_base,
+                .host_offset = pack->tbs[i].code_offset,
+                .host_size = pack->tbs[i].code_size,
+                .flags = pack->tbs[i].flags,
+            };
+            if (fwrite(&tb, sizeof(tb), 1, tb_file) != 1) {
+                result = fail(error, error_size,
+                              "cannot write compact binary TB table");
+                goto out;
+            }
+        } else {
+            LatAotTbV2 tb = {
+                .guest_rva = pack->tbs[i].guest_pc -
+                             pack->header->preferred_guest_base,
+                .host_offset = pack->tbs[i].code_offset,
+                .host_size = pack->tbs[i].code_size,
+                .flags = pack->tbs[i].flags,
+            };
+            if (fwrite(&tb, sizeof(tb), 1, tb_file) != 1) {
+                result = fail(error, error_size,
+                              "cannot write binary TB table");
+                goto out;
+            }
         }
     }
     for (uint64_t i = 0; i < pack->header->pc_map_count; i++) {

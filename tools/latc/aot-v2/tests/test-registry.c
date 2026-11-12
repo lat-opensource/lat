@@ -66,6 +66,20 @@ int main(void)
     static const LatAotLoadedModuleV2 shard_module = {
         .descriptor = &shard_descriptor,
     };
+    static const LatAotTbCompactV1 compact_tbs[] = {
+        { .guest_rva = 0x3000, .host_offset = 8, .host_size = 4,
+          .flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL },
+    };
+    static const LatAotModuleV2 compact_descriptor = {
+        .module_flags = LAT_AOT_MODULE_COMPACT_TB_TABLE,
+        .text_begin = text,
+        .text_end = text + sizeof(text),
+        .tb_begin = (const LatAotTbV2 *)compact_tbs,
+        .tb_end = (const LatAotTbV2 *)(compact_tbs + 1),
+    };
+    static const LatAotLoadedModuleV2 compact_module = {
+        .descriptor = &compact_descriptor,
+    };
     LatAotModuleInstanceV2 first = {
         .module = &module,
         .guest_load_bias = 0x400000,
@@ -96,14 +110,31 @@ int main(void)
         .exec_range_count = 1,
         .exec_ranges = { { .begin = 0x401000, .end = 0x410000 } },
     };
+    LatAotModuleInstanceV2 compact = {
+        .module = &compact_module,
+        .guest_load_bias = 0x300000,
+        .guest_begin = 0x300000,
+        .guest_end = 0x400000,
+        .exec_range_count = 1,
+        .exec_ranges = { { .begin = 0x303000, .end = 0x304000 } },
+    };
     LatAotRegistryV2 registry;
     if (lat_aot_v2_registry_init(&registry) ||
         lat_aot_v2_registry_register(&registry, &first) ||
-        lat_aot_v2_registry_register(&registry, &second)) {
+        lat_aot_v2_registry_register(&registry, &second) ||
+        lat_aot_v2_registry_register(&registry, &compact)) {
         perror("registry setup");
         return 1;
     }
     LatAotTargetV2 target;
+    if (lat_aot_v2_registry_lookup(&registry, 0x303000,
+                                   LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL,
+                                   &target) ||
+        target.host_address != text + 8 || target.instance != &compact) {
+        fprintf(stderr, "registry compact TB lookup failed\n");
+        return 1;
+    }
+    lat_aot_v2_registry_target_release(&target);
     if (lat_aot_v2_registry_lookup(&registry, 0x401000,
                                    LAT_AOT_TB_CODE64, &target) == 0) {
         lat_aot_v2_registry_target_release(&target);

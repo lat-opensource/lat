@@ -114,6 +114,13 @@ Modules may encode `.rodata.lat.map` as either the original 32-byte
 selected map exceeds those widths, the compiler emits the complete legacy table
 for that module. The loader and signal lookup accept both forms.
 
+The `.rodata.lat.tb` index similarly supports 16-byte `LatAotTbCompactV1`
+records selected by `LAT_AOT_MODULE_COMPACT_TB_TABLE`. Its fields are a 64-bit
+guest RVA, 32-bit host offset, 16-bit host size and 16-bit flags. If any output
+TB exceeds those widths, the compiler emits the complete 24-byte
+`LatAotTbV2` table. Module validation, inspection and registry lookup decode
+both encodings without runtime allocations.
+
 ## 4. Address model and relocation
 
 All guest addresses in an artifact are module-relative virtual addresses

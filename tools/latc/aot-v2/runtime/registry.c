@@ -58,33 +58,63 @@ static void snapshot_build_range_index(LatAotRegistrySnapshotV2 *snapshot)
     }
 }
 
-static const LatAotTbV2 *instance_find_tb(
-    const LatAotModuleInstanceV2 *instance, uint64_t guest_pc, uint32_t flags)
+static size_t module_tb_count(const LatAotModuleV2 *module)
+{
+    size_t entry_size = module->module_flags & LAT_AOT_MODULE_COMPACT_TB_TABLE ?
+        sizeof(LatAotTbCompactV1) : sizeof(LatAotTbV2);
+    return ((uintptr_t)module->tb_end - (uintptr_t)module->tb_begin) /
+        entry_size;
+}
+
+static void module_tb_at(const LatAotModuleV2 *module, size_t index,
+                         LatAotTbV2 *tb)
+{
+    if (module->module_flags & LAT_AOT_MODULE_COMPACT_TB_TABLE) {
+        const LatAotTbCompactV1 *records =
+            (const LatAotTbCompactV1 *)module->tb_begin;
+        *tb = (LatAotTbV2) {
+            .guest_rva = records[index].guest_rva,
+            .host_offset = records[index].host_offset,
+            .host_size = records[index].host_size,
+            .flags = records[index].flags,
+        };
+    } else {
+        *tb = module->tb_begin[index];
+    }
+}
+
+static bool instance_find_tb(const LatAotModuleInstanceV2 *instance,
+                             uint64_t guest_pc, uint32_t flags,
+                             LatAotTbV2 *result)
 {
     if (guest_pc < instance->guest_load_bias) {
-        return NULL;
+        return false;
     }
     uint64_t guest_rva = guest_pc - instance->guest_load_bias;
     const LatAotModuleV2 *module = instance->module->descriptor;
+    size_t count = module_tb_count(module);
     size_t left = 0;
-    size_t right = (size_t)(module->tb_end - module->tb_begin);
+    size_t right = count;
     while (left < right) {
         size_t middle = left + (right - left) / 2;
-        const LatAotTbV2 *tb = &module->tb_begin[middle];
-        if (tb->guest_rva < guest_rva ||
-            (tb->guest_rva == guest_rva && tb->flags < flags)) {
+        LatAotTbV2 tb;
+        module_tb_at(module, middle, &tb);
+        if (tb.guest_rva < guest_rva ||
+            (tb.guest_rva == guest_rva && tb.flags < flags)) {
             left = middle + 1;
         } else {
             right = middle;
         }
     }
-    if (left < (size_t)(module->tb_end - module->tb_begin)) {
-        const LatAotTbV2 *tb = &module->tb_begin[left];
-        if (tb->guest_rva == guest_rva && tb->flags == flags) {
-            return tb;
+    if (left < count) {
+        LatAotTbV2 tb;
+        module_tb_at(module, left, &tb);
+        if (tb.guest_rva == guest_rva && tb.flags == flags) {
+            *result = tb;
+            return true;
         }
     }
-    return NULL;
+    return false;
 }
 
 static void snapshot_free(LatAotRegistrySnapshotV2 *snapshot)
@@ -351,8 +381,8 @@ int lat_aot_v2_registry_lookup(LatAotRegistryV2 *registry,
             if (instance_active) active_overlaps++;
         }
         if (guest_pc < instance->guest_end && instance_active) {
-            const LatAotTbV2 *tb = instance_find_tb(instance, guest_pc, flags);
-            if (tb) {
+            LatAotTbV2 tb;
+            if (instance_find_tb(instance, guest_pc, flags, &tb)) {
                 atomic_fetch_add_explicit(&instance->readers, 1,
                                           memory_order_seq_cst);
                 if (!atomic_load_explicit(&instance->active,
@@ -362,7 +392,7 @@ int lat_aot_v2_registry_lookup(LatAotRegistryV2 *registry,
                 } else {
                     target->host_address =
                         instance->module->descriptor->text_begin +
-                        tb->host_offset;
+                        tb.host_offset;
                     target->instance = instance;
                     target->generation = atomic_load_explicit(
                         &instance->generation, memory_order_acquire);

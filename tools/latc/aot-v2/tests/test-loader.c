@@ -15,9 +15,13 @@ int main(int argc, char **argv)
     int expect_reject = argc == 3 && !strcmp(argv[1], "--expect-reject");
     int expect_pc_reject =
         argc == 3 && !strcmp(argv[1], "--expect-pc-map-reject");
-    if (argc != 2 && !expect_reject && !expect_pc_reject) {
+    int expect_tb_reject =
+        argc == 3 && !strcmp(argv[1], "--expect-tb-reject");
+    if (argc != 2 && !expect_reject && !expect_pc_reject &&
+        !expect_tb_reject) {
         fprintf(stderr,
-                "usage: %s [--expect-reject|--expect-pc-map-reject] "
+                "usage: %s [--expect-reject|--expect-pc-map-reject|"
+                "--expect-tb-reject] "
                 "AOT_MODULE\n", argv[0]);
         return 2;
     }
@@ -32,7 +36,8 @@ int main(int argc, char **argv)
     fill(0x22, expected.codegen_id);
     LatAotLoadedModuleV2 module;
     char error[256] = {0};
-    const char *module_path = argv[expect_reject || expect_pc_reject ? 2 : 1];
+    const char *module_path = argv[
+        expect_reject || expect_pc_reject || expect_tb_reject ? 2 : 1];
     int open_result = lat_aot_v2_module_open(module_path, &expected, &module,
                                              error, sizeof(error));
     if (expect_reject) {
@@ -49,6 +54,14 @@ int main(int argc, char **argv)
             return 1;
         }
         puts("test-aot-v2-loader-pc-map-reject: PASS");
+        return 0;
+    }
+    if (expect_tb_reject) {
+        if (!open_result || !strstr(error, "TB")) {
+            fprintf(stderr, "bad TB table was not rejected: %s\n", error);
+            return 1;
+        }
+        puts("test-aot-v2-loader-tb-reject: PASS");
         return 0;
     }
     if (open_result) {

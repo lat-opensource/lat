@@ -872,6 +872,41 @@ $(BUILD)/aot-v2/fixture-compact-bad-pc-map.so: aot-v2/tests/fixture.c \
 	  aot-v2/tests/fixture.c aot-v2/tests/fixture-entry.S
 	chmod go-w $@
 
+$(BUILD)/aot-v2/fixture-compact-tb.so: aot-v2/tests/fixture.c \
+		aot-v2/tests/fixture-entry.S aot-v2/tests/module.map \
+		$(BUILD)/aot-v2/liblat-aot-runtime.so.2
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) -O2 -fPIC -shared -nostdlib \
+	  -DLAT_AOT_FIXTURE_COMPACT_TB_TABLE=1 \
+	  -Wl,-z,defs -Wl,-z,now -Wl,-z,relro \
+	  -Wl,--unique=.text.lat.tu -Wl,--unique=.rodata.lat.tb \
+	  -Wl,--unique=.rodata.lat.map \
+	  -Wl,--unique=.data.rel.ro.lat.module \
+	  -Wl,--version-script=aot-v2/tests/module.map \
+	  -Wl,--build-id=sha1 \
+	  -L$(BUILD)/aot-v2 -Wl,--no-as-needed \
+	  -l:liblat-aot-runtime.so.2 -o $@ \
+	  aot-v2/tests/fixture.c aot-v2/tests/fixture-entry.S
+	chmod go-w $@
+
+$(BUILD)/aot-v2/fixture-compact-bad-tb.so: aot-v2/tests/fixture.c \
+		aot-v2/tests/fixture-entry.S aot-v2/tests/module.map \
+		$(BUILD)/aot-v2/liblat-aot-runtime.so.2
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) -O2 -fPIC -shared -nostdlib \
+	  -DLAT_AOT_FIXTURE_COMPACT_TB_TABLE=1 \
+	  -DLAT_AOT_FIXTURE_COMPACT_BAD_TB=1 \
+	  -Wl,-z,defs -Wl,-z,now -Wl,-z,relro \
+	  -Wl,--unique=.text.lat.tu -Wl,--unique=.rodata.lat.tb \
+	  -Wl,--unique=.rodata.lat.map \
+	  -Wl,--unique=.data.rel.ro.lat.module \
+	  -Wl,--version-script=aot-v2/tests/module.map \
+	  -Wl,--build-id=sha1 \
+	  -L$(BUILD)/aot-v2 -Wl,--no-as-needed \
+	  -l:liblat-aot-runtime.so.2 -o $@ \
+	  aot-v2/tests/fixture.c aot-v2/tests/fixture-entry.S
+	chmod go-w $@
+
 $(BUILD)/tests/test-aot-v2-loader: aot-v2/tests/test-loader.c \
 		$(BUILD)/aot-v2/runtime/module-loader.o \
 		$(BUILD)/aot-v2/runtime/elf-validate.o \
@@ -917,6 +952,8 @@ AOT_V2_NATIVE_TESTS := $(BUILD)/aot-v2/liblat-aot-runtime.so.2 \
 	$(BUILD)/aot-v2/fixture-bad-pc-map.so \
 	$(BUILD)/aot-v2/fixture-stack-delta.so \
 		$(BUILD)/aot-v2/fixture-compact.so \
+		$(BUILD)/aot-v2/fixture-compact-tb.so \
+		$(BUILD)/aot-v2/fixture-compact-bad-tb.so \
 		$(BUILD)/aot-v2/fixture-compact-bad-pc-map.so \
 	$(BUILD)/tests/test-aot-v2-loader
 endif
@@ -950,6 +987,12 @@ ifeq ($(HOST_ARCH),loongarch64)
 	LD_LIBRARY_PATH=$(abspath $(BUILD)/aot-v2) \
 	  $(BUILD)/tests/test-aot-v2-loader \
 	  $(abspath $(BUILD)/aot-v2/fixture-compact.so)
+	LD_LIBRARY_PATH=$(abspath $(BUILD)/aot-v2) \
+	  $(BUILD)/tests/test-aot-v2-loader \
+	  $(abspath $(BUILD)/aot-v2/fixture-compact-tb.so)
+	LD_LIBRARY_PATH=$(abspath $(BUILD)/aot-v2) \
+	  $(BUILD)/tests/test-aot-v2-loader --expect-tb-reject \
+	  $(abspath $(BUILD)/aot-v2/fixture-compact-bad-tb.so)
 	LD_LIBRARY_PATH=$(abspath $(BUILD)/aot-v2) \
 	  $(BUILD)/tests/test-aot-v2-loader --expect-reject \
 	  $(abspath $(BUILD)/aot-v2/fixture-bad-descriptor.so)
