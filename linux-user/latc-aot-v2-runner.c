@@ -346,13 +346,14 @@ static bool session_refresh_once(void)
     const char *socket = lat_aot_socket_path();
     if (!socket || !*socket) return false;
     char error[256] = {0};
+    pthread_mutex_lock(&session_rpc_lock);
     bool heartbeat = atomic_load_explicit(&session_attached,
                                             memory_order_acquire);
-    pthread_mutex_lock(&session_rpc_lock);
     uint64_t current_session = session_id;
     uint64_t current_participant = session_participant_id;
     bool current_active = atomic_load_explicit(&session_active,
                                                 memory_order_acquire);
+    pthread_mutex_unlock(&session_rpc_lock);
     int result = -1;
     if (current_active) {
         result = heartbeat ?
@@ -363,6 +364,7 @@ static bool session_refresh_once(void)
                                         current_participant, error,
                                         sizeof(error));
     }
+    pthread_mutex_lock(&session_rpc_lock);
     atomic_store_explicit(&session_attached,
                           !result && current_active, memory_order_release);
     pthread_mutex_unlock(&session_rpc_lock);
