@@ -189,7 +189,8 @@ static bool atfork_child_deferred;
 
 static bool sandbox_user_ns_mode(void)
 {
-    return g_strcmp0(g_getenv("SBX_USER_NS"), "1") == 0;
+    return g_strcmp0(g_getenv("SBX_USER_NS"), "1") == 0 ||
+        g_strcmp0(g_getenv("LATX_AOT_V2_DEFER_WORKERS"), "1") == 0;
 }
 static bool call_rcu_thread_started;
 

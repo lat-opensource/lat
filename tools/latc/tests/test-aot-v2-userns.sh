@@ -36,18 +36,33 @@ if [ -z "$nested_guest" ]; then
         -Wl,--build-id=none "$sources/cef-userns-nested.S" -o "$nested_guest"
 fi
 test -f "$exec_guest" -a -f "$nested_guest"
-for mode in 0 1; do
-    for name in exec nested; do
-        guest=$exec_guest
-        if [ "$name" = nested ]; then
-            guest=$nested_guest
-        fi
-        env SBX_USER_NS=1 LATX_AOT=0 LATX_AOT_V2="$mode" \
-            HOME="$work/home" LATX_AOT_V2_AUTOSTART=0 \
-            LATX_AOT_V2_CACHE_DIR="$work/cache" \
-            LATX_AOT_V2_LATCD_SOCKET="$work/unavailable.sock" \
-            timeout -k 2s 30s "$runner" "$guest" \
-            >"$work/$name-$mode.stdout" 2>"$work/$name-$mode.stderr"
+for trigger in SBX_USER_NS LATX_AOT_V2_DEFER_WORKERS; do
+    for mode in 0 1; do
+        for name in exec nested; do
+            guest=$exec_guest
+            if [ "$name" = nested ]; then
+                guest=$nested_guest
+            fi
+            if [ "$trigger" = SBX_USER_NS ]; then
+                env -u LATX_AOT_V2_DEFER_WORKERS SBX_USER_NS=1 \
+                    LATX_AOT=0 LATX_AOT_V2="$mode" \
+                    HOME="$work/home" LATX_AOT_V2_AUTOSTART=0 \
+                    LATX_AOT_V2_CACHE_DIR="$work/cache" \
+                    LATX_AOT_V2_LATCD_SOCKET="$work/unavailable.sock" \
+                    timeout -k 2s 30s "$runner" "$guest" \
+                    >"$work/$name-$mode-$trigger.stdout" \
+                    2>"$work/$name-$mode-$trigger.stderr"
+            else
+                env -u SBX_USER_NS LATX_AOT_V2_DEFER_WORKERS=1 \
+                    LATX_AOT=0 LATX_AOT_V2="$mode" \
+                    HOME="$work/home" LATX_AOT_V2_AUTOSTART=0 \
+                    LATX_AOT_V2_CACHE_DIR="$work/cache" \
+                    LATX_AOT_V2_LATCD_SOCKET="$work/unavailable.sock" \
+                    timeout -k 2s 30s "$runner" "$guest" \
+                    >"$work/$name-$mode-$trigger.stdout" \
+                    2>"$work/$name-$mode-$trigger.stderr"
+            fi
+        done
     done
 done
 echo "test-aot-v2-userns: PASS (JIT/AOT exec and nested namespaces)"

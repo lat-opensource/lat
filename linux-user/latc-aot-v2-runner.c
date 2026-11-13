@@ -271,6 +271,7 @@ static bool protected_journal_root_initialized;
 #define LATX_AOT_V2_SESSION_HEARTBEAT_MS_ENV \
     "LATX_AOT_V2_SESSION_HEARTBEAT_MS"
 #define LATX_AOT_V2_TRACE_SESSION_ENV "LATX_AOT_V2_TRACE_SESSION"
+#define LATX_AOT_V2_DEFER_WORKERS_ENV "LATX_AOT_V2_DEFER_WORKERS"
 
 static pthread_mutex_t session_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t session_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -296,7 +297,8 @@ static uint64_t session_token_new(void)
 static bool session_heartbeat_deferred(void)
 {
     return rcu_atfork_child_is_deferred() ||
-        g_strcmp0(g_getenv("SBX_USER_NS"), "1") == 0;
+        g_strcmp0(g_getenv("SBX_USER_NS"), "1") == 0 ||
+        g_strcmp0(g_getenv(LATX_AOT_V2_DEFER_WORKERS_ENV), "1") == 0;
 }
 
 static bool session_env_token(const char *name, uint64_t *value)
@@ -541,6 +543,7 @@ static bool session_env_reserved(const char *entry)
         LATX_AOT_V2_PARTICIPANT_ID_ENV,
         LATX_AOT_V2_SESSION_HEARTBEAT_MS_ENV,
         LATX_AOT_V2_TRACE_SESSION_ENV,
+        LATX_AOT_V2_DEFER_WORKERS_ENV,
     };
     for (size_t i = 0; i < G_N_ELEMENTS(names); i++) {
         size_t length = strlen(names[i]);
