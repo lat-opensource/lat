@@ -105,6 +105,16 @@ static void mapped_sources(int fd, uint8_t data[FIXTURE_SIZE])
     assert(partial.exec_ranges[0].begin == base1 + 0x2040);
     assert(partial.exec_ranges[0].end == base1 + 0x20a0);
 
+    LatGuestPeInfoV2 image_info;
+    char image_error[256];
+    assert(!lat_guest_pe_inspect_image_v2(fd, base1, 0x5000, &image_info,
+                                          image_error, sizeof(image_error)));
+    assert(image_info.guest_base == base1 && image_info.exec_range_count == 2);
+    assert(image_info.exec_ranges[0].begin == base1 + 0x2000);
+    assert(image_info.exec_ranges[0].end == base1 + 0x2180);
+    assert(image_info.exec_ranges[1].begin == base1 + 0x4000);
+    assert(image_info.exec_ranges[1].end == base1 + 0x4200);
+
     GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
     uint8_t digest[32];
     gsize digest_size = sizeof(digest);

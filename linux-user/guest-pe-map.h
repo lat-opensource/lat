@@ -39,6 +39,10 @@ int lat_guest_pe_inspect_mapping_v2(int fd, uint64_t guest_start,
                                     LatGuestPeInfoV2 *info,
                                     char *error, size_t error_size);
 
+int lat_guest_pe_inspect_image_v2(int fd, uint64_t guest_base,
+                                  uint64_t mapping_size, LatGuestPeInfoV2 *info,
+                                  char *error, size_t error_size);
+
 /* The caller synchronizes access and invalidates ranges on guest mapping changes. */
 LatGuestPeTrackerV2 *lat_guest_pe_tracker_new_v2(void);
 void lat_guest_pe_tracker_free_v2(LatGuestPeTrackerV2 *tracker);

@@ -360,7 +360,9 @@ static int compile_module(const char *input, const char *output,
         return 1;
     }
 #ifdef LATC_INSTALLED_SCRIPT_DIR
-    gchar *script = g_build_filename(LATC_INSTALLED_SCRIPT_DIR,
+    const char *script_dir = getenv("LATC_SCRIPT_DIR");
+    if (!script_dir || !*script_dir) script_dir = LATC_INSTALLED_SCRIPT_DIR;
+    gchar *script = g_build_filename(script_dir,
                                      "compile-aot-v2-module.sh", NULL);
 #else
     gchar *build_dir = g_path_get_dirname(executable);

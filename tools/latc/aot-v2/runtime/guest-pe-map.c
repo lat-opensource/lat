@@ -74,6 +74,36 @@ static bool digest_file(int fd, const struct stat *before, uint8_t digest[32])
            before->st_ctim.tv_nsec == after.st_ctim.tv_nsec;
 }
 
+static int consider_image_range(uint64_t file_offset, uint64_t mapping_size,
+                                uint64_t guest_start, uint64_t raw_offset,
+                                uint64_t raw_size, uint64_t rva,
+                                uint64_t image_size, bool *have_base,
+                                uint64_t *guest_base,
+                                char *error, size_t error_size)
+{
+    uint64_t file_end = file_offset + mapping_size;
+    uint64_t raw_end = raw_offset + raw_size;
+    uint64_t begin = MAX(file_offset, raw_offset);
+    uint64_t end = MIN(file_end, raw_end);
+    if (begin >= end) {
+        return 0;
+    }
+
+    uint64_t guest_begin = guest_start + (begin - file_offset);
+    uint64_t range_rva = rva + (begin - raw_offset);
+    if (guest_begin < range_rva) {
+        return invalid(error, error_size, "mapped PE base underflows");
+    }
+    uint64_t base = guest_begin - range_rva;
+    if (!base || base > UINT64_MAX - image_size ||
+        (*have_base && base != *guest_base)) {
+        return invalid(error, error_size, "inconsistent mapped PE base");
+    }
+    *have_base = true;
+    *guest_base = base;
+    return 1;
+}
+
 int lat_guest_pe_inspect_mapping_v2(int fd, uint64_t guest_start,
                                     uint64_t mapping_size, uint64_t file_offset,
                                     LatGuestPeInfoV2 *info,
@@ -99,32 +129,99 @@ int lat_guest_pe_inspect_mapping_v2(int fd, uint64_t guest_start,
         .image_size = image.image_size,
     };
 
-    uint64_t file_end = file_offset + mapping_size;
+    bool have_base = false;
+    int range = consider_image_range(file_offset, mapping_size, guest_start,
+                                     0, image.header_size, 0, image.image_size,
+                                     &have_base, &output.guest_base,
+                                     error, error_size);
+    if (range < 0) {
+        return -1;
+    }
+    for (uint16_t i = 0; i < image.section_count; i++) {
+        const LatPeSectionV2 *section = &image.sections[i];
+        range = consider_image_range(file_offset, mapping_size, guest_start,
+                                     section->raw_offset, section->raw_size,
+                                     section->rva, image.image_size,
+                                     &have_base, &output.guest_base,
+                                     error, error_size);
+        if (range < 0) {
+            return -1;
+        }
+    }
+    if (!have_base) {
+        return invalid(error, error_size, "mapping is outside PE image data");
+    }
     for (uint16_t i = 0; i < image.section_count; i++) {
         const LatPeSectionV2 *section = &image.sections[i];
         uint64_t code_size = lat_pe_section_exec_size_v2(section);
+        if (!code_size) {
+            continue;
+        }
+        uint64_t file_end = file_offset + mapping_size;
+        uint64_t section_end = section->raw_offset + code_size;
         uint64_t begin = MAX(file_offset, section->raw_offset);
-        uint64_t end = MIN(file_end, section->raw_offset + code_size);
+        uint64_t end = MIN(file_end, section_end);
         if (begin >= end) {
             continue;
         }
-
-        /* Intersect in file coordinates before deriving the section's guest RVA. */
         uint64_t guest_begin = guest_start + (begin - file_offset);
-        uint64_t rva = section->rva + (begin - section->raw_offset);
-        if (guest_begin < rva) {
-            return invalid(error, error_size, "mapped PE base underflows");
-        }
-        uint64_t base = guest_begin - rva;
-        if (base > UINT64_MAX - output.image_size ||
-            (!file_offset && base != guest_start) ||
-            (output.exec_range_count && base != output.guest_base)) {
-            return invalid(error, error_size, "inconsistent mapped PE base");
-        }
-        output.guest_base = base;
         output.exec_ranges[output.exec_range_count++] = (LatGuestPeRangeV2) {
             .begin = guest_begin,
             .end = guest_begin + (end - begin),
+        };
+    }
+    if (!output.exec_range_count) {
+        return invalid(error, error_size, "mapping has no PE executable bytes");
+    }
+    if (!digest_file(fd, &status, output.source_sha256)) {
+        return invalid(error, error_size, "cannot identify mapped PE image");
+    }
+    *info = output;
+    return 0;
+}
+
+int lat_guest_pe_inspect_image_v2(int fd, uint64_t guest_base,
+                                  uint64_t mapping_size, LatGuestPeInfoV2 *info,
+                                  char *error, size_t error_size)
+{
+    if (!info || !guest_base || !mapping_size ||
+        guest_base > UINT64_MAX - mapping_size) {
+        return invalid(error, error_size, "invalid mapped PE image range");
+    }
+
+    struct stat status;
+    if (fstat(fd, &status) || !S_ISREG(status.st_mode) || status.st_size < 0) {
+        return invalid(error, error_size, "mapping has no PE DOS header");
+    }
+    LatPeImageV2 image;
+    if (lat_pe_image_read_fd_v2(fd, &image, error, error_size)) {
+        return -1;
+    }
+    if (mapping_size < image.image_size) {
+        return invalid(error, error_size, "mapped PE image is truncated");
+    }
+    LatGuestPeInfoV2 output = {
+        .nt_offset = image.nt_offset,
+        .entry_rva = image.entry_rva,
+        .preferred_base = image.preferred_base,
+        .image_size = image.image_size,
+        .guest_base = guest_base,
+    };
+    for (uint16_t i = 0; i < image.section_count; i++) {
+        const LatPeSectionV2 *section = &image.sections[i];
+        uint64_t code_size = lat_pe_section_exec_size_v2(section);
+        if (!code_size ||
+            !(section->characteristics & LAT_PE_SECTION_EXECUTE)) {
+            continue;
+        }
+        uint64_t begin = guest_base + section->rva;
+        if (begin < guest_base || begin > UINT64_MAX - code_size) {
+            return invalid(error, error_size,
+                           "mapped PE executable range overflows");
+        }
+        output.exec_ranges[output.exec_range_count++] = (LatGuestPeRangeV2) {
+            .begin = begin,
+            .end = begin + code_size,
         };
     }
     if (!output.exec_range_count) {

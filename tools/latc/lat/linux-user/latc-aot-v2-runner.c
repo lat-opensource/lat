@@ -19,6 +19,7 @@
 #include "latx-config.h"
 #include "guest-elf-map.h"
 #include "guest-pe-map.h"
+#include "pe-image.h"
 #include "module-loader.h"
 #include "qemu-def.h"
 #include "translate.h"
@@ -170,12 +171,15 @@ typedef struct LatAotV2PeSourceMapping {
     uint64_t guest_start;
     uint64_t mapping_size;
     uint64_t file_offset;
+    bool image_view;
     struct stat file_stat;
     LatGuestPeInfoV2 info;
     struct LatAotV2PeSourceMapping *next;
 } LatAotV2PeSourceMapping;
 static LatAotV2PeSourceMapping *pe_source_mappings;
 static int register_pe_source_locked(LatAotV2PeSourceMapping *source);
+static void sync_pe_manifest(void);
+static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source);
 static __thread LatAotModuleInstanceV2 *aot_v2_current_instance;
 static __thread uint64_t aot_v2_current_generation;
 static __thread bool aot_v2_execution_active;
@@ -1269,8 +1273,20 @@ static void note_dispatch_miss(LatAotV2ModuleStats *stats,
     if (aot_v2_strict) {
         return;
     }
-    if (pe_source_for_pc(guest_pc, NULL)) {
+    LatGuestPeSourceV2 pe_source;
+    if (pe_source_for_pc(guest_pc, &pe_source)) {
         atomic_fetch_add(&pe_dispatch_misses, 1);
+        if (getenv("LATX_AOT_V2_TRACE_MISSES")) {
+            char source[65];
+            digest_hex(pe_source.sha256, source);
+            fprintf(stderr,
+                    "latx: AOT v2 PE miss source=%s base=0x%llx rva=0x%llx "
+                    "guest_pc=0x%llx flags=0x%x\n", source,
+                    (unsigned long long)pe_source.guest_base,
+                    (unsigned long long)pe_source.rva,
+                    (unsigned long long)guest_pc,
+                    aot_v2_semantic_flags(cflags));
+        }
     } else if (stats) {
         atomic_fetch_add(&stats->jit_fallbacks, 1);
         atomic_fetch_add(&file_dispatch_misses, 1);
@@ -1381,11 +1397,79 @@ static bool note_jit_key_locked(target_ulong guest_pc, uint32_t cflags)
 
 void latc_aot_v2_note_jit_key(target_ulong guest_pc, uint32_t cflags)
 {
+    sync_pe_manifest();
+    bool trace = trace_jit_key(guest_pc);
+    if (trace) {
+        LatGuestPeSourceV2 tracked;
+        LatGuestPeTrackerV2 *tracker = atomic_load_explicit(
+            &pe_tracker, memory_order_acquire);
+        bool tracked_found = false;
+        char config_digest[65] = "unavailable";
+        char config_bytes[2049] = "";
+        if (tracker) {
+            pthread_mutex_lock(&elf_tracker_lock);
+            tracked_found = lat_guest_pe_tracker_lookup_v2(
+                tracker, guest_pc, &tracked);
+            pthread_mutex_unlock(&elf_tracker_lock);
+        }
+        if (thread_cpu) {
+            LatTranslationConfig config;
+            uint8_t digest[32];
+            latx_translation_config_capture(thread_cpu->env_ptr, cflags,
+                                            &config);
+            if (!lat_translation_config_digest(&config, digest, NULL, 0)) {
+                digest_hex(digest, config_digest);
+            }
+            if (getenv("LATC_TRACE_TB_CONFIG")) {
+                GBytes *encoded = NULL;
+                if (!lat_translation_config_encode(&config, &encoded, NULL, 0)) {
+                    gsize size;
+                    const uint8_t *data = g_bytes_get_data(encoded, &size);
+                    for (gsize i = 0; i < size && i < 1024; i++) {
+                        snprintf(config_bytes + i * 2,
+                                 sizeof(config_bytes) - i * 2, "%02x",
+                                 data[i]);
+                    }
+                    g_bytes_unref(encoded);
+                }
+            }
+        }
+        fprintf(stderr,
+                "latx: note-key pc=0x%llx pid=%d page_flags=0x%x "
+                "pe_source=%d tracked=%d lookup=miss cflags=0x%x "
+                "semantic=0x%x config=%s config_bytes=%s\n",
+                (unsigned long long)guest_pc, getpid(),
+                page_get_flags(guest_pc), pe_source_for_pc(guest_pc, NULL),
+                tracked_found, cflags, aot_v2_semantic_flags(cflags),
+                config_digest, config_bytes);
+        if (tracked_found) {
+            fprintf(stderr,
+                    "latx: note-key tracked base=0x%llx rva=0x%llx\n",
+                    (unsigned long long)tracked.guest_base,
+                    (unsigned long long)tracked.rva);
+        }
+    }
     if (getenv("LATC_STRICT_AOT_COLLECT") &&
         getenv("LATC_STRICT_AOT_COLLECT_NO_SUBMIT")) {
         return;
     }
-    bool trace = trace_jit_key(guest_pc);
+    if (aot_v2_collect_only) {
+        LatGuestPeSourceV2 pe_source;
+        if (pe_source_for_pc(guest_pc, &pe_source)) {
+            atomic_fetch_add(&pe_dispatch_misses, 1);
+            if (getenv("LATX_AOT_V2_TRACE_MISSES")) {
+                char source[65];
+                digest_hex(pe_source.sha256, source);
+                fprintf(stderr,
+                        "latx: AOT v2 PE miss source=%s base=0x%llx "
+                        "rva=0x%llx guest_pc=0x%llx flags=0x%x\n", source,
+                        (unsigned long long)pe_source.guest_base,
+                        (unsigned long long)pe_source.rva,
+                        (unsigned long long)guest_pc,
+                        aot_v2_semantic_flags(cflags));
+            }
+        }
+    }
     const char *socket = lat_aot_socket_path();
     if (trace) {
         fprintf(stderr, "latx: note-key pc=0x%llx pid=%d socket=%s deferred=%d mapping=%d\n",
@@ -1857,17 +1941,39 @@ static bool mapped_pe_header_matches(const LatGuestPeInfoV2 *info)
            ldl_le_p(nt + 80) == info->image_size;
 }
 
-void latc_aot_v2_note_pe_mmap(int fd, uint64_t guest_start,
-                              uint64_t mapping_size, uint64_t file_offset)
+static void note_pe_image(int fd, uint64_t guest_start,
+                          uint64_t mapping_size, uint64_t file_offset,
+                          bool image_view)
 {
     LatGuestPeInfoV2 info;
     struct stat file_stat;
+    char error[256] = {0};
 
     assert(have_mmap_lock());
-    if (fstat(fd, &file_stat) ||
-        lat_guest_pe_inspect_mapping_v2(fd, guest_start, mapping_size,
-                                        file_offset, &info, NULL, 0) ||
-        !mapped_pe_header_matches(&info)) {
+    int inspected = fstat(fd, &file_stat);
+    if (!inspected) {
+        inspected = image_view ?
+            lat_guest_pe_inspect_image_v2(fd, guest_start, mapping_size,
+                                          &info, error, sizeof(error)) :
+            lat_guest_pe_inspect_mapping_v2(fd, guest_start, mapping_size,
+                                            file_offset, &info,
+                                            error, sizeof(error));
+    }
+    if (!inspected && !mapped_pe_header_matches(&info)) {
+        snprintf(error, sizeof(error), "mapped PE header mismatch");
+        errno = ENOEXEC;
+        inspected = -1;
+    }
+    if (inspected) {
+        if (getenv("LATX_AOT_V2_REPORT")) {
+            fprintf(stderr,
+                    "latx: AOT v2 PE candidate rejected pid=%d start=0x%llx "
+                    "size=0x%llx offset=0x%llx reason=%s\n", getpid(),
+                    (unsigned long long)guest_start,
+                    (unsigned long long)mapping_size,
+                    (unsigned long long)file_offset,
+                    error[0] ? error : strerror(errno));
+        }
         return;
     }
 
@@ -1879,10 +1985,18 @@ void latc_aot_v2_note_pe_mmap(int fd, uint64_t guest_start,
         atomic_store_explicit(&pe_tracker, tracker, memory_order_release);
     }
     lat_guest_pe_tracker_note_v2(tracker, &info);
+    bool covers_exec = true;
+    for (uint16_t i = 0; i < info.exec_range_count; i++) {
+        if (info.exec_ranges[i].begin < guest_start ||
+            info.exec_ranges[i].end > guest_start + mapping_size) {
+            covers_exec = false;
+            break;
+        }
+    }
     const char *cache = lat_aot_cache_path();
     LatAotV2PeSourceMapping *source =
-        info.guest_base == info.preferred_base && cache && *cache ?
-        g_new0(LatAotV2PeSourceMapping, 1) : NULL;
+        covers_exec && info.guest_base == info.preferred_base &&
+        cache && *cache ? g_new0(LatAotV2PeSourceMapping, 1) : NULL;
     if (source) {
         source->fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
         if (source->fd < 0) {
@@ -1891,14 +2005,119 @@ void latc_aot_v2_note_pe_mmap(int fd, uint64_t guest_start,
             source->guest_start = guest_start;
             source->mapping_size = mapping_size;
             source->file_offset = file_offset;
+            source->image_view = image_view;
             source->file_stat = file_stat;
             source->info = info;
             source->next = pe_source_mappings;
             pe_source_mappings = source;
+            const char *trace_bytes = getenv("LATX_AOT_V2_TRACE_PE_BYTES");
+            if (trace_bytes && *trace_bytes) {
+                char digest[65];
+                digest_hex(info.source_sha256, digest);
+                if (!strcmp(trace_bytes, digest)) {
+                    fprintf(stderr,
+                            "latx: AOT v2 PE bytes pid=%d source=%s "
+                            "base=0x%llx validated=%d\n", getpid(), digest,
+                            (unsigned long long)info.guest_base,
+                            mapped_pe_bytes_match(source));
+                }
+            }
             register_pe_source_locked(source);
         }
     }
+    if (getenv("LATX_AOT_V2_REPORT")) {
+        char digest[65];
+        char fd_path[64];
+        char source_path[256] = "unknown";
+        snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+        ssize_t path_length = readlink(fd_path, source_path,
+                                       sizeof(source_path) - 1);
+        if (path_length >= 0) {
+            source_path[path_length] = '\0';
+        }
+        digest_hex(info.source_sha256, digest);
+        fprintf(stderr,
+                "latx: AOT v2 discovered PE pid=%d source=%s base=0x%llx "
+                "preferred=0x%llx mapping=0x%llx-0x%llx offset=0x%llx "
+                "exec_ranges=%u source_mapping=%d path=%s\n", getpid(), digest,
+                (unsigned long long)info.guest_base,
+                (unsigned long long)info.preferred_base,
+                (unsigned long long)guest_start,
+                (unsigned long long)(guest_start + mapping_size),
+                (unsigned long long)file_offset, info.exec_range_count,
+                source != NULL, source_path);
+    }
     pthread_mutex_unlock(&elf_tracker_lock);
+}
+
+void latc_aot_v2_note_pe_mmap(int fd, uint64_t guest_start,
+                              uint64_t mapping_size, uint64_t file_offset)
+{
+    note_pe_image(fd, guest_start, mapping_size, file_offset, false);
+}
+
+static void sync_pe_manifest(void)
+{
+    const char *manifest = getenv("LATX_AOT_V2_PE_MANIFEST");
+    static char seen_path[4096];
+    static dev_t seen_dev;
+    static ino_t seen_ino;
+    static off_t seen_offset;
+    static pthread_mutex_t manifest_lock = PTHREAD_MUTEX_INITIALIZER;
+
+    if (!manifest || !*manifest) {
+        return;
+    }
+    pthread_mutex_lock(&manifest_lock);
+    int fd = open(manifest, O_RDONLY | O_CLOEXEC);
+    struct stat status;
+    if (fd < 0 || fstat(fd, &status) || !S_ISREG(status.st_mode)) {
+        if (fd >= 0) close(fd);
+        pthread_mutex_unlock(&manifest_lock);
+        return;
+    }
+    if (strcmp(seen_path, manifest) || seen_dev != status.st_dev ||
+        seen_ino != status.st_ino || seen_offset > status.st_size) {
+        snprintf(seen_path, sizeof(seen_path), "%s", manifest);
+        seen_dev = status.st_dev;
+        seen_ino = status.st_ino;
+        seen_offset = 0;
+    }
+    FILE *stream = fdopen(fd, "r");
+    if (!stream) {
+        close(fd);
+        pthread_mutex_unlock(&manifest_lock);
+        return;
+    }
+    if (fseeko(stream, seen_offset, SEEK_SET)) {
+        fclose(stream);
+        pthread_mutex_unlock(&manifest_lock);
+        return;
+    }
+
+    char *line = NULL;
+    size_t capacity = 0;
+    while (getline(&line, &capacity, stream) >= 0) {
+        unsigned long long base, size;
+        char path[4096];
+        if (sscanf(line, "%llx\t%llx\t%4095[^\n]", &base, &size, path) != 3 ||
+            !base || !size) {
+            continue;
+        }
+        int image_fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (image_fd < 0) {
+            continue;
+        }
+        note_pe_image(image_fd, base, size, 0, true);
+        close(image_fd);
+    }
+    free(line);
+    off_t end = ftello(stream);
+    if (end >= 0) {
+        seen_offset = end;
+    }
+    fclose(stream);
+    pthread_mutex_unlock(&manifest_lock);
 }
 
 void latc_aot_v2_note_mmap(int fd, uint64_t guest_start,
@@ -2936,9 +3155,14 @@ static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source)
 {
     uint8_t file_bytes[16 * 1024], guest_bytes[16 * 1024];
     const LatGuestPeInfoV2 *info = &source->info;
+    LatPeImageV2 image;
 
     assert(have_mmap_lock());
     if (!pe_file_unchanged(source) || !mapped_pe_header_matches(info)) {
+        return false;
+    }
+    if (source->image_view &&
+        lat_pe_image_read_fd_v2(source->fd, &image, NULL, 0)) {
         return false;
     }
     for (uint16_t i = 0; i < info->exec_range_count; i++) {
@@ -2954,17 +3178,31 @@ static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source)
                 return false;
             }
         }
+        uint64_t file_cursor;
+        if (source->image_view) {
+            uint64_t file_offset;
+            size_t available;
+            if (begin < info->guest_base ||
+                !lat_pe_image_exec_offset_v2(
+                    &image, begin - info->guest_base,
+                    &file_offset, &available) ||
+                end - begin > available) {
+                return false;
+            }
+            file_cursor = file_offset;
+        } else {
+            file_cursor = source->file_offset + (begin - source->guest_start);
+        }
         for (uint64_t guest = begin; guest < end;) {
             size_t count = MIN(sizeof(file_bytes), end - guest);
-            uint64_t offset = source->file_offset +
-                              (guest - source->guest_start);
-            if (pread(source->fd, file_bytes, count, offset) !=
+            if (pread(source->fd, file_bytes, count, file_cursor) !=
                     (ssize_t)count ||
                 !read_mapped_guest_bytes(guest, guest_bytes, count) ||
                 memcmp(file_bytes, guest_bytes, count)) {
                 return false;
             }
             guest += count;
+            file_cursor += count;
         }
     }
     return pe_file_unchanged(source);
@@ -3610,6 +3848,7 @@ void latc_aot_v2_note_cached_miss(const LatcAotV2Target *target)
 bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
                              uint32_t cflags, LatcAotV2Target *result)
 {
+    sync_pe_manifest();
     if (!registry_initialized || !result) {
         trace_lookup_reject("registry-unavailable", guest_pc, cflags, NULL, NULL);
         if (aot_v2_reject_miss) {

@@ -1150,7 +1150,10 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         selection && *selection ? selection : "bounded");
     g_autofree char *pe_config_environment = pe ?
         g_strdup_printf("LATC_PE_TARGET_CONFIG=%s", pe_target_config) : NULL;
-    const char *environment[19];
+    const char *script_dir = getenv("LATC_SCRIPT_DIR");
+    g_autofree char *script_dir_environment = script_dir && *script_dir ?
+        g_strdup_printf("LATC_SCRIPT_DIR=%s", script_dir) : NULL;
+    const char *environment[20];
     size_t environment_count = 0;
     environment[environment_count++] = "PATH=/usr/bin:/bin";
     environment[environment_count++] = "LANG=C";
@@ -1172,6 +1175,9 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     environment[environment_count++] = selection_environment;
     if (pe_config_environment) {
         environment[environment_count++] = pe_config_environment;
+    }
+    if (script_dir_environment) {
+        environment[environment_count++] = script_dir_environment;
     }
     environment[environment_count++] = "LATC_SKIP_FINAL_INSPECT=1";
     environment[environment_count] = NULL;

@@ -804,7 +804,8 @@ static void latc_aot_v2_probe_mapping_fd(int fd, bool writable, bool private,
         !memcmp(ident, ELFMAG, SELFMAG) &&
         ident[EI_CLASS] == ELFCLASS64 && ident[EI_DATA] == ELFDATA2LSB) {
         *elf_fd = dup(fd);
-    } else if (private && size >= 2 && ident[0] == 'M' && ident[1] == 'Z') {
+    } else if ((private || !writable) && size >= 2 &&
+               ident[0] == 'M' && ident[1] == 'Z') {
         *pe_fd = dup(fd);
     }
 }
