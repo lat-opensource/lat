@@ -244,6 +244,8 @@ typedef struct LatcdService {
     uint64_t requests;
     uint64_t queued;
     uint64_t deduplicated;
+    uint64_t source_snapshots;
+    uint64_t source_reuses;
     uint64_t cache_hits;
     uint64_t compiled;
     uint64_t failed;
@@ -3902,6 +3904,8 @@ static void write_stats_locked(LatcdService *service)
         ",\"negative_hits\":%" PRIu64 ",\"queue_full\":%" PRIu64
         ",\"queue_depth\":%u,\"queue_bytes\":%" PRIu64
         ",\"active_jobs\":%u,\"running_sources\":%u,\"workers\":%u"
+        ",\"source_snapshots\":%" PRIu64
+        ",\"source_reuses\":%" PRIu64
         ",\"max_cache_bytes\":%" PRIu64
         ",\"session_attaches\":%" PRIu64
         ",\"session_heartbeats\":%" PRIu64
@@ -3920,6 +3924,7 @@ static void write_stats_locked(LatcdService *service)
         service->queued_bytes,
         g_hash_table_size(service->active),
         g_hash_table_size(service->running_sources), service->config->workers,
+        service->source_snapshots, service->source_reuses,
         service->config->max_cache_bytes,
         service->session_attaches, service->session_heartbeats,
         service->session_detaches, service->session_leases_expired,
@@ -4638,9 +4643,9 @@ static void load_persisted_source_states(LatcdService *service)
     g_free(directory);
 }
 
-static char *reuse_active_source(LatcdService *service, int source_fd,
-                                 const char *temporary_dir,
-                                 uint8_t digest[32], struct stat *identity)
+static char *reuse_known_source(LatcdService *service, int source_fd,
+                                const char *temporary_dir,
+                                uint8_t digest[32], struct stat *identity)
 {
     struct stat before, after, snapshot_before, snapshot_after;
     int flags = fcntl(source_fd, F_GETFL);
@@ -4652,22 +4657,27 @@ static char *reuse_active_source(LatcdService *service, int source_fd,
     }
     char *path = NULL;
     pthread_mutex_lock(&service->lock);
-    GHashTableIter iterator;
-    gpointer value;
-    g_hash_table_iter_init(&iterator, service->active);
-    while (g_hash_table_iter_next(&iterator, NULL, &value)) {
-        LatcdJob *job = value;
-        if (!metadata_equal(&before, &job->source_identity)) continue;
-        path = g_build_filename(temporary_dir, "source-reuse-XXXXXX", NULL);
-        int fd = g_mkstemp_full(path, O_RDWR | O_CLOEXEC, 0600);
-        if (fd >= 0) close(fd);
-        if (fd < 0 || unlink(path) || link(job->snapshot, path)) {
-            g_free(path);
-            path = NULL;
-        } else {
-            memcpy(digest, job->digest, 32);
+    GHashTable *tables[] = {service->active, service->deferred};
+    for (size_t table_index = 0;
+         !path && table_index < G_N_ELEMENTS(tables); table_index++) {
+        if (!tables[table_index]) continue;
+        GHashTableIter iterator;
+        gpointer value;
+        g_hash_table_iter_init(&iterator, tables[table_index]);
+        while (g_hash_table_iter_next(&iterator, NULL, &value)) {
+            LatcdJob *job = value;
+            if (!metadata_equal(&before, &job->source_identity)) continue;
+            path = g_build_filename(temporary_dir, "source-reuse-XXXXXX", NULL);
+            int fd = g_mkstemp_full(path, O_RDWR | O_CLOEXEC, 0600);
+            if (fd >= 0) close(fd);
+            if (fd < 0 || unlink(path) || link(job->snapshot, path)) {
+                g_free(path);
+                path = NULL;
+            } else {
+                memcpy(digest, job->digest, 32);
+            }
+            break;
         }
-        break;
     }
     pthread_mutex_unlock(&service->lock);
     if (!path) return NULL;
@@ -4779,8 +4789,9 @@ static int service_queue_request(LatcdService *service, int source_fd,
     char *tbset = NULL;
     response_init(response, request->request_id);
     struct stat identity;
-    snapshot = reuse_active_source(service, source_fd, temporary_dir,
-                                    response->source_sha256, &identity);
+    snapshot = reuse_known_source(service, source_fd, temporary_dir,
+                                  response->source_sha256, &identity);
+    bool source_reused = snapshot != NULL;
     if (!snapshot && snapshot_source(source_fd, temporary_dir,
                         service->config->max_input, &snapshot,
                         response->source_sha256, &identity,
@@ -4790,8 +4801,10 @@ static int service_queue_request(LatcdService *service, int source_fd,
         g_free(temporary_dir);
         return -1;
     }
-    publish_source_identity(service->config, &identity,
-                            response->source_sha256);
+    if (!source_reused) {
+        publish_source_identity(service->config, &identity,
+                                response->source_sha256);
+    }
     if (tbset_fd >= 0 && snapshot_tbset(
             tbset_fd, snapshot, temporary_dir, response->source_sha256,
             &tbset, error, sizeof(error))) {
@@ -4865,6 +4878,8 @@ static int service_queue_request(LatcdService *service, int source_fd,
 
     pthread_mutex_lock(&service->lock);
     service->requests++;
+    if (source_reused) service->source_reuses++;
+    else service->source_snapshots++;
     uint64_t accepted_sequence = ++service->next_sequence;
     LatcdSourceState *source_state = source_state_locked(service, source_key);
     uint64_t previous_accepted = source_state->accepted_sequence;

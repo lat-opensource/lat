@@ -75,7 +75,7 @@ static void test_flush_snapshot(void)
     pthread_mutex_destroy(&service.lock);
 }
 
-static void test_active_source_reuse(const char *directory, const char *source_path)
+static void test_source_reuse(const char *directory, const char *source_path)
 {
     char error[256];
     int source = open(source_path, O_RDONLY | O_CLOEXEC);
@@ -83,14 +83,15 @@ static void test_active_source_reuse(const char *directory, const char *source_p
     LatcdConfig config = {.max_input = 4096};
     LatcdService service = {.config = &config,
         .lock = PTHREAD_MUTEX_INITIALIZER,
-        .active = g_hash_table_new(g_str_hash, g_str_equal)};
+        .active = g_hash_table_new(g_str_hash, g_str_equal),
+        .deferred = g_hash_table_new(g_str_hash, g_str_equal)};
     LatcdJob job = {0};
     g_assert_cmpint(snapshot_source(source, directory, config.max_input,
         &job.snapshot, job.digest, &job.source_identity, error, sizeof(error)), ==, 0);
     g_hash_table_insert(service.active, "source", &job);
     uint8_t digest[32];
     struct stat identity;
-    char *reused = reuse_active_source(&service, source, directory, digest, &identity);
+    char *reused = reuse_known_source(&service, source, directory, digest, &identity);
     g_assert_nonnull(reused);
     g_assert_cmpmem(digest, 32, job.digest, 32);
     g_assert_true(metadata_equal(&identity, &job.source_identity));
@@ -103,26 +104,43 @@ static void test_active_source_reuse(const char *directory, const char *source_p
 
     int writable = open(source_path, O_RDWR | O_CLOEXEC);
     g_assert_cmpint(writable, >=, 0);
-    g_assert_null(reuse_active_source(&service, writable, directory, digest, &identity));
+    g_assert_null(reuse_known_source(&service, writable, directory, digest, &identity));
     /* Even matching candidate metadata must not bypass byte comparison. */
     unsigned char byte;
     g_assert_cmpint(pread(writable, &byte, 1, 0), ==, 1);
     unsigned char changed = byte ^ 1;
     g_assert_cmpint(pwrite(writable, &changed, 1, 0), ==, 1);
     g_assert_cmpint(fstat(source, &job.source_identity), ==, 0);
-    g_assert_null(reuse_active_source(&service, source, directory, digest, &identity));
+    g_assert_null(reuse_known_source(&service, source, directory, digest, &identity));
     g_assert_cmpint(pwrite(writable, &byte, 1, 0), ==, 1);
     g_assert_cmpint(fstat(source, &job.source_identity), ==, 0);
-    reused = reuse_active_source(&service, source, directory, digest, &identity);
+    reused = reuse_known_source(&service, source, directory, digest, &identity);
     g_assert_nonnull(reused);
     unlink(job.snapshot);
     g_assert_cmpint(access(reused, R_OK), ==, 0);
-    g_assert_null(reuse_active_source(&service, source, directory, digest, &identity));
+    g_assert_null(reuse_known_source(&service, source, directory, digest, &identity));
     unlink(reused);
     g_free(reused);
+    g_assert_true(g_hash_table_remove(service.active, "source"));
     g_free(job.snapshot);
+
+    LatcdJob deferred = {0};
+    g_assert_cmpint(snapshot_source(source, directory, config.max_input,
+        &deferred.snapshot, deferred.digest, &deferred.source_identity,
+        error, sizeof(error)), ==, 0);
+    g_hash_table_insert(service.deferred, "source", &deferred);
+    reused = reuse_known_source(&service, source, directory, digest, &identity);
+    g_assert_nonnull(reused);
+    g_assert_cmpmem(digest, 32, deferred.digest, 32);
+    g_assert_true(metadata_equal(&identity, &deferred.source_identity));
+    unlink(reused);
+    g_free(reused);
+    unlink(deferred.snapshot);
+    g_free(deferred.snapshot);
+
     close(writable);
     close(source);
+    g_hash_table_destroy(service.deferred);
     g_hash_table_destroy(service.active);
     pthread_mutex_destroy(&service.lock);
 }
@@ -153,7 +171,7 @@ int main(void)
     elf.load.p_filesz = sizeof(elf);
     elf.load.p_memsz = sizeof(elf);
     g_assert_true(g_file_set_contents(source_path, (void *)&elf, sizeof(elf), NULL));
-    test_active_source_reuse(directory, source_path);
+    test_source_reuse(directory, source_path);
     int source = open(source_path, O_RDONLY | O_CLOEXEC);
     g_assert_cmpint(source, >=, 0);
     uint8_t digest[32], cache_digest[32];

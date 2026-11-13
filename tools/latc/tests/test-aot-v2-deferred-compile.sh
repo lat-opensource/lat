@@ -113,9 +113,9 @@ run_guest()
 
 start_service normal-close
 run_guest "$work/normal-close" delayed-exit
-wait_stats 's["sessions_active"] == 1 and s["deferred_sources"] == 1 and s["queued"] == 0 and s["active_jobs"] == 0 and s["compiled"] == 0'
+wait_stats 's["sessions_active"] == 1 and s["deferred_sources"] == 1 and s["queued"] == 0 and s["active_jobs"] == 0 and s["compiled"] == 0 and s["source_snapshots"] == 1 and s["source_reuses"] == 1'
 wait "$guest_pid"
-wait_stats 's["session_close_events"] == 1 and s["deferred_sources"] == 0 and s["queued"] == 1 and s["compiled"] == 1 and s["failed"] == 0 and s["active_jobs"] == 0'
+wait_stats 's["session_close_events"] == 1 and s["deferred_sources"] == 0 and s["queued"] == 1 and s["compiled"] == 1 and s["failed"] == 0 and s["active_jobs"] == 0 and s["session_heartbeats"] < 100'
 guest_pids=
 test "$(find "$cache" -maxdepth 1 -name '*.current' | wc -l)" -eq 1
 stop_service
@@ -146,7 +146,7 @@ run_guest "$work/multiple-sessions" hold 1
 first_guest=$guest_pid
 run_guest "$work/multiple-sessions" hold 2
 second_guest=$guest_pid
-wait_stats 's["sessions_active"] == 2 and s["deferred_sources"] == 1 and s["queued"] == 0 and s["active_jobs"] == 0 and s["compiled"] == 0'
+wait_stats 's["sessions_active"] == 2 and s["deferred_sources"] == 1 and s["queued"] == 0 and s["active_jobs"] == 0 and s["compiled"] == 0 and s["source_snapshots"] == 1 and s["source_reuses"] == 1'
 kill -KILL -- "-$first_guest" "-$second_guest"
 wait "$first_guest" 2>/dev/null || true
 wait "$second_guest" 2>/dev/null || true

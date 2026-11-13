@@ -276,6 +276,7 @@ static pthread_mutex_t session_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t session_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic bool session_active;
 static _Atomic bool session_attached;
+static _Atomic int64_t session_last_refresh_us;
 static bool session_thread_started;
 static uint64_t session_id;
 static uint64_t session_participant_id;
@@ -376,6 +377,10 @@ static bool session_refresh_once(void)
                 (unsigned long long)current_session,
                 (unsigned long long)current_participant);
     }
+    if (!result && current_active) {
+        atomic_store_explicit(&session_last_refresh_us,
+                              g_get_monotonic_time(), memory_order_release);
+    }
     if (result && current_active && getenv("LATX_AOT_V2_REPORT")) {
         fprintf(stderr,
                 "latx: AOT v2 session %s failed session=%016llx "
@@ -388,27 +393,48 @@ static bool session_refresh_once(void)
     return result == 0;
 }
 
+static bool session_ensure_attached(void)
+{
+    if (!atomic_load_explicit(&session_attached, memory_order_acquire)) {
+        return session_refresh_once();
+    }
+    int64_t last = atomic_load_explicit(&session_last_refresh_us,
+                                        memory_order_acquire);
+    int64_t now = g_get_monotonic_time();
+    if (last && now - last < session_heartbeat_interval_us()) return true;
+    return session_refresh_once();
+}
+
 static void *session_heartbeat_thread(void *opaque)
 {
     (void)opaque;
     int interval = session_heartbeat_interval_us();
+    int64_t next_refresh = g_get_monotonic_time() + interval;
     while (atomic_load_explicit(&session_active, memory_order_acquire)) {
         session_refresh_once();
-        struct timespec delay = {
-            .tv_sec = interval / 1000000,
-            .tv_nsec = (long)(interval % 1000000) * 1000,
-        };
-        while (nanosleep(&delay, &delay) && errno == EINTR &&
-               atomic_load_explicit(&session_active, memory_order_acquire)) {
+        int64_t remaining;
+        while (atomic_load_explicit(&session_active, memory_order_acquire) &&
+               (remaining = next_refresh - g_get_monotonic_time()) > 0) {
+            struct timespec delay = {
+                .tv_sec = remaining / 1000000,
+                .tv_nsec = (long)(remaining % 1000000) * 1000,
+            };
+            int error = clock_nanosleep(CLOCK_MONOTONIC, 0, &delay, NULL);
+            if (error && error != EINTR) g_usleep((gulong)remaining);
         }
+        next_refresh += interval;
+        int64_t now = g_get_monotonic_time();
+        if (next_refresh <= now) next_refresh = now + interval;
     }
     return NULL;
 }
 
 static void session_start_heartbeat_thread(void)
 {
+    pthread_mutex_lock(&session_state_lock);
     if (session_thread_started ||
         !atomic_load_explicit(&session_active, memory_order_acquire)) {
+        pthread_mutex_unlock(&session_state_lock);
         return;
     }
     pthread_t thread;
@@ -429,6 +455,7 @@ static void session_start_heartbeat_thread(void)
         fprintf(stderr, "latx: AOT v2 session worker unavailable: %s\n",
                 strerror(error));
     }
+    pthread_mutex_unlock(&session_state_lock);
 }
 
 static void session_initialize(void)
@@ -449,6 +476,7 @@ static void session_initialize(void)
     }
     session_export_environment();
     atomic_store_explicit(&session_attached, false, memory_order_release);
+    atomic_store_explicit(&session_last_refresh_us, 0, memory_order_release);
     session_thread_started = false;
     atomic_store_explicit(&session_active, true, memory_order_release);
     pthread_mutex_unlock(&session_state_lock);
@@ -470,6 +498,7 @@ static void session_fork_child(void)
     pthread_mutex_lock(&session_state_lock);
     session_participant_id = session_token_new();
     atomic_store_explicit(&session_attached, false, memory_order_release);
+    atomic_store_explicit(&session_last_refresh_us, 0, memory_order_release);
     session_thread_started = false;
     pthread_mutex_unlock(&session_state_lock);
     if (!session_heartbeat_deferred()) {
@@ -501,6 +530,7 @@ void latc_aot_v2_session_detach(void)
         }
     }
     atomic_store_explicit(&session_attached, false, memory_order_release);
+    atomic_store_explicit(&session_last_refresh_us, 0, memory_order_release);
     pthread_mutex_unlock(&session_rpc_lock);
 }
 
@@ -2384,13 +2414,6 @@ static bool submit_runtime_tbsets(void)
 {
     const char *socket = lat_aot_socket_path();
     if (!socket || !*socket) return true;
-    uint64_t submission_session = 0;
-    if (atomic_load_explicit(&session_active, memory_order_acquire)) {
-        if (!session_refresh_once()) return false;
-        pthread_mutex_lock(&session_state_lock);
-        submission_session = session_id;
-        pthread_mutex_unlock(&session_state_lock);
-    }
     pthread_mutex_lock(&submission_lock);
     bool pending = false;
     pthread_mutex_lock(&tbset_lock);
@@ -2406,6 +2429,16 @@ static bool submit_runtime_tbsets(void)
     if (!pending) {
         pthread_mutex_unlock(&submission_lock);
         return true;
+    }
+    uint64_t submission_session = 0;
+    if (atomic_load_explicit(&session_active, memory_order_acquire)) {
+        if (!session_ensure_attached()) {
+            pthread_mutex_unlock(&submission_lock);
+            return false;
+        }
+        pthread_mutex_lock(&session_state_lock);
+        submission_session = session_id;
+        pthread_mutex_unlock(&session_state_lock);
     }
     if (submission_channel < 0 && !getenv("LATC_STRICT_AOT_COLLECT") &&
         !lat_aot_ensure_daemon()) {
@@ -2565,11 +2598,39 @@ static void *runtime_tbset_submission_thread(void *opaque)
 {
     (void)opaque;
     uint64_t handled = 0;
+    int heartbeat_interval_us = session_heartbeat_interval_us();
     pthread_mutex_lock(&submission_control_lock);
+    struct timespec heartbeat_deadline;
+    clock_gettime(CLOCK_REALTIME, &heartbeat_deadline);
+    uint64_t next_heartbeat_deadline_us =
+        (uint64_t)heartbeat_deadline.tv_sec * 1000000 +
+        (uint64_t)heartbeat_deadline.tv_nsec / 1000 + heartbeat_interval_us;
+    heartbeat_deadline.tv_sec = next_heartbeat_deadline_us / 1000000;
+    heartbeat_deadline.tv_nsec =
+        (long)(next_heartbeat_deadline_us % 1000000) * 1000;
     for (;;) {
         while (submission_generation == handled) {
-            pthread_cond_wait(&submission_control_cond,
-                              &submission_control_lock);
+            int wait_error = pthread_cond_timedwait(
+                &submission_control_cond, &submission_control_lock,
+                &heartbeat_deadline);
+            if (wait_error == ETIMEDOUT) {
+                if (session_heartbeat_deferred() &&
+                    atomic_load_explicit(&session_active,
+                                         memory_order_acquire)) {
+                    pthread_mutex_unlock(&submission_control_lock);
+                    session_refresh_once();
+                    pthread_mutex_lock(&submission_control_lock);
+                }
+                clock_gettime(CLOCK_REALTIME, &heartbeat_deadline);
+                next_heartbeat_deadline_us =
+                    (uint64_t)heartbeat_deadline.tv_sec * 1000000 +
+                    (uint64_t)heartbeat_deadline.tv_nsec / 1000 +
+                    heartbeat_interval_us;
+                heartbeat_deadline.tv_sec =
+                    next_heartbeat_deadline_us / 1000000;
+                heartbeat_deadline.tv_nsec =
+                    (long)(next_heartbeat_deadline_us % 1000000) * 1000;
+            }
         }
         uint64_t target = submission_generation;
         struct timespec deadline;
