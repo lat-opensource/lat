@@ -30,6 +30,8 @@ static const void *native_constant_table(int kind, size_t *size)
 { (void)kind; *size = sizeof(table); return table; }
 static bool direct_tb_target(const aot_tb *t, const aot_segment *s, int k, uint64_t *p)
 { (void)t; (void)s; (void)k; (void)p; return false; }
+static bool guest_image_address(const GByteArray *g, uint64_t pc, uint64_t bias)
+{ (void)g; (void)pc; (void)bias; return false; }
 static int runtime_symbol(int k) { (void)k; return LAT_NATIVE_SYMBOL_INVALID; }
 static uint32_t native_semantic_flags(uint32_t f) { (void)f; return 3; }
 static void append_native_relocation(GArray *out, RelocationOffsetSet *set, LatNativeRelocationV1 r)
@@ -40,13 +42,16 @@ int main(void) {
     for (unsigned i=0; i<sizeof(table); i++) table[i] = i ^ 0xa5;
     GArray *out = g_array_new(FALSE, FALSE, sizeof(LatNativeRelocationV1));
     GByteArray *data = g_byte_array_new();
+    GByteArray *guest = g_byte_array_new();
     GHashTable *offsets = g_hash_table_new(g_direct_hash, g_direct_equal);
     RelocationOffsetSet sites = {0};
     aot_tb tb = {0}; aot_segment seg = {0};
     aot_rel rel = {.kind=1, .rel_slots_num=3, .extra_addend=16};
-    assert(!append_relocation(out, &sites, data, offsets, 128, &rel, &tb, 0, &seg, 0));
+    assert(!append_relocation(out, &sites, data, offsets, 128, &rel, &tb, 0,
+                              &seg, guest, 0));
     rel.tc_offset=12; rel.extra_addend=48;
-    assert(!append_relocation(out, &sites, data, offsets, 128, &rel, &tb, 0, &seg, 0));
+    assert(!append_relocation(out, &sites, data, offsets, 128, &rel, &tb, 0,
+                              &seg, guest, 0));
     assert(out->len==2 && data->len==64 && !memcmp(data->data, table, 64));
     for (unsigned i=0; i<2; i++) {
         const LatNativeRelocationV1 *r=&g_array_index(out, LatNativeRelocationV1, i);
@@ -56,11 +61,14 @@ int main(void) {
         assert(lat_native_data_object_valid(r, 192));
     }
     rel.extra_addend=64;
-    assert(append_relocation(out, &sites, data, offsets, 128, &rel, &tb, 0, &seg, 0));
+    assert(append_relocation(out, &sites, data, offsets, 128, &rel, &tb, 0,
+                             &seg, guest, 0));
     rel.extra_addend=-1;
-    assert(append_relocation(out, &sites, data, offsets, 128, &rel, &tb, 0, &seg, 0));
+    assert(append_relocation(out, &sites, data, offsets, 128, &rel, &tb, 0,
+                             &seg, guest, 0));
     assert(out->len==2 && data->len==64);
-    g_hash_table_destroy(offsets); g_byte_array_unref(data); g_array_unref(out);
+    g_hash_table_destroy(offsets); g_byte_array_unref(guest);
+    g_byte_array_unref(data); g_array_unref(out);
     return 0;
 }
 '''

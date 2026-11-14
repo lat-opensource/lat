@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 static int bundle_self_fd = -1;
@@ -49,6 +50,8 @@ static bool strict_file_aot;
 static char *stats_output_pattern;
 
 bool latc_aot_v2_is_file_pc(target_ulong guest_pc);
+void latc_aot_v2_trace_generated_file_tb(target_ulong guest_pc,
+                                         uint32_t cflags);
 void latc_aot_v2_note_jit_key(target_ulong guest_pc, uint32_t cflags);
 static bool stat_pretranslation_disabled;
 static bool stat_aot_cache_hit;
@@ -273,13 +276,57 @@ void latc_bundle_note_tb_generated(uint64_t guest_pc, uint32_t cflags)
                 (unsigned long long)guest_pc, getpid(), cflags);
     }
     const char *trace_pc = getenv("LATC_TRACE_TB_PC");
+    uint64_t trace_target = trace_pc && *trace_pc ?
+        strtoull(trace_pc, NULL, 0) : 0;
+    const char *trace_mask_text = getenv("LATC_TRACE_TB_MASK");
+    uint64_t trace_mask = trace_mask_text && *trace_mask_text ?
+        strtoull(trace_mask_text, NULL, 0) : UINT64_MAX;
     if (trace_pc && *trace_pc &&
-        (uint64_t)strtoull(trace_pc, NULL, 0) == guest_pc) {
+        (guest_pc & trace_mask) == (trace_target & trace_mask)) {
         void *frames[16];
         int count = backtrace(frames, 16);
         fprintf(stderr,
                 "latc: tb-gen trace pc=0x%llx cflags=0x%x pid=%d frames=%d\n",
                 (unsigned long long)guest_pc, cflags, getpid(), count);
+        CPUX86State *env = thread_cpu ? thread_cpu->env_ptr : NULL;
+        if (env) {
+            uint64_t stack0 = 0;
+            struct iovec local = { &stack0, sizeof(stack0) };
+            struct iovec remote = {
+                (void *)(uintptr_t)g2h_untagged(env->regs[R_ESP]),
+                sizeof(stack0),
+            };
+            bool stack0_ok = process_vm_readv(
+                getpid(), &local, 1, &remote, 1, 0) == sizeof(stack0);
+            fprintf(stderr,
+                    "latx: AOT v2 PE registers stage=jit pid=%d pc=0x%llx "
+                    "eip=0x%llx stack0=0x%llx stack0_ok=%d "
+                    "rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx "
+                    "rsi=0x%llx rdi=0x%llx rbp=0x%llx rsp=0x%llx "
+                    "r8=0x%llx r9=0x%llx r10=0x%llx r11=0x%llx "
+                    "r12=0x%llx r13=0x%llx r14=0x%llx r15=0x%llx "
+                    "eflags=0x%llx\n",
+                    getpid(), (unsigned long long)guest_pc,
+                    (unsigned long long)env->eip,
+                    (unsigned long long)stack0, stack0_ok,
+                    (unsigned long long)env->regs[R_EAX],
+                    (unsigned long long)env->regs[R_EBX],
+                    (unsigned long long)env->regs[R_ECX],
+                    (unsigned long long)env->regs[R_EDX],
+                    (unsigned long long)env->regs[R_ESI],
+                    (unsigned long long)env->regs[R_EDI],
+                    (unsigned long long)env->regs[R_EBP],
+                    (unsigned long long)env->regs[R_ESP],
+                    (unsigned long long)env->regs[R_R8],
+                    (unsigned long long)env->regs[R_R9],
+                    (unsigned long long)env->regs[R_R10],
+                    (unsigned long long)env->regs[R_R11],
+                    (unsigned long long)env->regs[R_R12],
+                    (unsigned long long)env->regs[R_R13],
+                    (unsigned long long)env->regs[R_R14],
+                    (unsigned long long)env->regs[R_R15],
+                    (unsigned long long)env->eflags);
+        }
         for (int i = 0; i < count; i++) {
             fprintf(stderr, "latc: tb-gen frame[%d]=%p\n", i, frames[i]);
         }
@@ -318,6 +365,7 @@ void latc_bundle_note_tb_generated(uint64_t guest_pc, uint32_t cflags)
         }
     }
     if (file_pc) {
+        latc_aot_v2_trace_generated_file_tb(guest_pc, cflags);
         latc_aot_v2_note_jit_key(guest_pc, cflags);
     }
     if (!runtime_stats_enabled()) return;
@@ -351,6 +399,12 @@ static int copy_range(int src, uint64_t offset, uint64_t size, int dst)
 #if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
 static LatPeImageV2 bundle_pe_image;
 
+static bool trace_pe_worker_view(void)
+{
+    const char *trace = getenv("LATC_TRACE_PE_WORKER");
+    return trace && *trace;
+}
+
 /* Only the translation worker needs an ELF loading view. The source bytes
  * that are verified, exported, and used as the cache identity remain PE.
  */
@@ -373,6 +427,12 @@ static int write_pe_worker_view(int src, int dst, const LatPeImageV2 *image)
         (image->preferred_base & (TARGET_PAGE_SIZE - 1)) ||
         !guest_range_valid_untagged(image->preferred_base, image->image_size) ||
         !lat_pe_image_exec_offset_v2(image, image->entry_rva, NULL, NULL)) {
+        if (trace_pe_worker_view()) {
+            fprintf(stderr, "latc: PE worker rejected header base=0x%llx size=0x%llx entry=0x%llx\n",
+                    (unsigned long long)image->preferred_base,
+                    (unsigned long long)image->image_size,
+                    (unsigned long long)image->entry_rva);
+        }
         errno = ENOEXEC;
         return -1;
     }
@@ -384,6 +444,10 @@ static int write_pe_worker_view(int src, int dst, const LatPeImageV2 *image)
         if (!section->rva || (section->rva & (TARGET_PAGE_SIZE - 1)) ||
             ((section->characteristics & LAT_PE_SECTION_EXECUTE) &&
              (section->characteristics & LAT_PE_SECTION_WRITE))) {
+            if (trace_pe_worker_view()) {
+                fprintf(stderr, "latc: PE worker rejected section=%u rva=0x%x flags=0x%x\n",
+                        i, section->rva, section->characteristics);
+            }
             errno = ENOEXEC;
             return -1;
         }
@@ -399,11 +463,20 @@ static int write_pe_worker_view(int src, int dst, const LatPeImageV2 *image)
         ph->p_align = TARGET_PAGE_SIZE;
         if (ph->p_filesz && (lseek(dst, ph->p_offset, SEEK_SET) < 0 ||
             copy_range(src, section->raw_offset, ph->p_filesz, dst))) {
+            if (trace_pe_worker_view()) {
+                fprintf(stderr, "latc: PE worker section copy failed section=%u raw=0x%x rva=0x%x size=0x%llx errno=%d\n",
+                        i, section->raw_offset, section->rva,
+                        (unsigned long long)ph->p_filesz, errno);
+            }
             return -1;
         }
     }
     size_t phdr_size = eh.e_phnum * sizeof(phdrs[0]);
     if (sizeof(eh) + phdr_size > TARGET_PAGE_SIZE) {
+        if (trace_pe_worker_view()) {
+            fprintf(stderr, "latc: PE worker header overflow sections=%u\n",
+                    eh.e_phnum);
+        }
         errno = ENOEXEC;
         return -1;
     }
@@ -418,6 +491,9 @@ static int write_pe_worker_view(int src, int dst, const LatPeImageV2 *image)
     };
     if (pwrite(dst, &eh, sizeof(eh), 0) != sizeof(eh) ||
         pwrite(dst, phdrs, phdr_size, sizeof(eh)) != phdr_size) {
+        if (trace_pe_worker_view()) {
+            fprintf(stderr, "latc: PE worker header write failed errno=%d\n", errno);
+        }
         return -1;
     }
     return 0;
@@ -430,6 +506,11 @@ static int create_pe_worker_view(int src, const LatcDiskFooter *footer,
     const char *native_out = getenv("LATC_NATIVE_IMAGE_OUT");
     if (footer->aot_size || !emit || strcmp(emit, "1") ||
         !native_out || !*native_out) {
+        if (trace_pe_worker_view()) {
+            fprintf(stderr, "latc: PE worker rejected footer aot=0x%llx emit=%s native_out=%s\n",
+                    (unsigned long long)footer->aot_size,
+                    emit ? emit : "-", native_out ? native_out : "-");
+        }
         errno = ENOEXEC;
         return -1;
     }
@@ -443,6 +524,11 @@ static int create_pe_worker_view(int src, const LatcDiskFooter *footer,
               F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) ||
         lat_pe_image_read_fd_v2(source, &bundle_pe_image, NULL, 0) ||
         write_pe_worker_view(source, guest, &bundle_pe_image)) {
+        if (trace_pe_worker_view()) {
+            fprintf(stderr, "latc: PE worker build failed guest=0x%llx size=0x%llx errno=%d\n",
+                    (unsigned long long)footer->guest_size,
+                    (unsigned long long)footer->guest_size, errno);
+        }
         close(source);
         return -1;
     }

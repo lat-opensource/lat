@@ -869,9 +869,10 @@ retry_guest_lookup:
             } else {
                 /* A registry generation change invalidates this miss. */
                 if (cached->context) {
-                    latc_aot_v2_note_cached_miss(cached);
+                    lookup_target = latc_aot_v2_note_cached_miss(cached);
+                } else {
+                    lookup_target = false;
                 }
-                lookup_target = false;
             }
         }
         if (!aot_v2 && lookup_target) {

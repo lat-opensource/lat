@@ -20728,6 +20728,14 @@ ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
 
 #ifdef TARGET_NR_madvise
     case TARGET_NR_madvise:
+        if (getenv("LATX_TRACE_WINE_DISPATCHER_MAPPING") &&
+            arg1 < 0x7ffe2000 && arg1 + arg2 > 0x7ffe0000) {
+            fprintf(stderr,
+                    "latx: dispatcher mapping op=madvise pid=%d start=0x%llx "
+                    "len=0x%llx advice=%lld\n", getpid(),
+                    (unsigned long long)arg1, (unsigned long long)arg2,
+                    (long long)arg3);
+        }
         /* A straight passthrough may not be safe because qemu sometimes
            turns private file-backed mappings into anonymous mappings.
            This will break MADV_DONTNEED.
@@ -20759,6 +20767,13 @@ ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
                         prot = page_get_flags(addr);
                         if (prot & PAGE_WRITE) {
                             memset(g2h(cpu, addr), 0, TARGET_PAGE_SIZE);
+                        if (getenv("LATX_TRACE_WINE_DISPATCHER_MAPPING") &&
+                            addr < 0x7ffe2000 && addr + TARGET_PAGE_SIZE > 0x7ffe0000) {
+                            fprintf(stderr,
+                                    "latx: dispatcher mapping op=madvise-zero "
+                                    "pid=%d addr=0x%llx prot=0x%x\n",
+                                    getpid(), (unsigned long long)addr, prot);
+                        }
                         }
                         if (prot & PAGE_VALID) {
                             prot = (prot & (PAGE_BITS | PAGE_WRITE_ORG)) | prot_extra;
@@ -20779,6 +20794,13 @@ ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
                         prot = page_get_flags(addr);
                         if (prot & PAGE_WRITE) {
                             memset(g2h(cpu, addr), 0, TARGET_PAGE_SIZE);
+                        if (getenv("LATX_TRACE_WINE_DISPATCHER_MAPPING") &&
+                            addr < 0x7ffe2000 && addr + TARGET_PAGE_SIZE > 0x7ffe0000) {
+                            fprintf(stderr,
+                                    "latx: dispatcher mapping op=madvise-zero "
+                                    "pid=%d addr=0x%llx prot=0x%x\n",
+                                    getpid(), (unsigned long long)addr, prot);
+                        }
                         }
                         if (prot & PAGE_VALID) {
                             prot = (prot & (PAGE_BITS | PAGE_WRITE_ORG)) | prot_extra;

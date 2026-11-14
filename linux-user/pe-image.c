@@ -188,3 +188,16 @@ bool lat_pe_image_exec_offset_v2(const LatPeImageV2 *image, uint64_t rva,
     }
     return false;
 }
+
+bool lat_pe_runtime_jump_v2(const uint8_t *bytes, size_t size,
+                            uint64_t *target)
+{
+    if (!bytes || size < LAT_PE_RUNTIME_JUMP_SIZE ||
+        bytes[0] != 0x48 || bytes[1] != 0xb8 ||
+        bytes[10] != 0xff || bytes[11] != 0xe0 ||
+        bytes[12] || bytes[13] || bytes[14] || bytes[15]) {
+        return false;
+    }
+    if (target) *target = le64(bytes + 2);
+    return true;
+}

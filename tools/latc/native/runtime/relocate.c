@@ -214,7 +214,8 @@ int lat_native_code_load(const LatNativeImageHeaderV2 *header,
         uint32_t *instructions =
             (void *)((unsigned char *)address + relocation->code_offset);
         int result;
-        if (relocation->kind == LAT_NATIVE_RELOC_GUEST_ADDRESS) {
+        if (relocation->kind == LAT_NATIVE_RELOC_GUEST_ADDRESS ||
+            relocation->kind == LAT_NATIVE_RELOC_GUEST_ABSOLUTE) {
             result = patch_absolute(instructions, relocation->slots,
                                     (uint64_t)relocation->addend);
         } else if (relocation->kind == LAT_NATIVE_RELOC_IMAGE_DATA) {

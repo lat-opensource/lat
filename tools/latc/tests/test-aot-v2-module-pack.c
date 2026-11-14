@@ -250,7 +250,8 @@ static void test_pe_config(const char *directory, const char *path)
     g_autofree uint8_t *image = g_malloc0(payload_size + LAT_NATIVE_CONFIG_CAPACITY);
     LatNativeImageHeaderV2 *header = (void *)image;
     *header = *old;
-    header->flags = LAT_NATIVE_IMAGE_PE_CONFIG | LAT_NATIVE_IMAGE_CROSS_MODULE_TARGETS;
+    header->flags = LAT_NATIVE_IMAGE_PE_CONFIG | LAT_NATIVE_IMAGE_PIE |
+                    LAT_NATIVE_IMAGE_CROSS_MODULE_TARGETS;
     header->guest_image_size = sizeof(pe);
     header->code_offset += growth;
     header->tb_table_offset += growth;
@@ -284,6 +285,7 @@ static void test_pe_config(const char *directory, const char *path)
     g_assert_true(g_file_get_contents(metadata_path, &metadata, NULL, NULL));
     g_assert_nonnull(strstr(metadata, LAT_AOT_V2_PE_CONFIG_SYMBOL));
     g_assert_nonnull(strstr(metadata, ".preferred_base = UINT64_C(0x400000)"));
+    g_assert_nonnull(strstr(metadata, "LAT_AOT_MODULE_RELOCATABLE_GUEST"));
 
     header->flags |= LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED;
     g_assert_cmpint(lat_native_image_validate(image, size, NULL, 0), ==, -1);

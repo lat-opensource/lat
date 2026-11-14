@@ -53,6 +53,23 @@ static void image_parser(int fd, uint8_t data[FIXTURE_SIZE])
     assert(!lat_pe_image_exec_offset_v2(&memory, 0x4200, NULL, NULL));
     assert(!lat_pe_image_exec_offset_v2(&memory, 0x2180, NULL, NULL));
     assert(!lat_pe_image_exec_offset_v2(&memory, 0x3000, NULL, NULL));
+
+    uint8_t runtime_jump[LAT_PE_RUNTIME_JUMP_SIZE] = {
+        0x48, 0xb8, 0x00, 0x00, 0x00, 0x40, 0x01, 0x00,
+        0x00, 0x00, 0xff, 0xe0, 0x00, 0x00, 0x00, 0x00,
+    };
+    uint64_t runtime_target = 0;
+    assert(lat_pe_runtime_jump_v2(runtime_jump, sizeof(runtime_jump),
+                                  &runtime_target));
+    assert(runtime_target == UINT64_C(0x140000000));
+    runtime_jump[12] = 0xcc;
+    assert(!lat_pe_runtime_jump_v2(runtime_jump, sizeof(runtime_jump), NULL));
+    runtime_jump[12] = 0;
+    runtime_jump[11] = 0xc3;
+    assert(!lat_pe_runtime_jump_v2(runtime_jump, sizeof(runtime_jump), NULL));
+    assert(!lat_pe_runtime_jump_v2(runtime_jump,
+                                   sizeof(runtime_jump) - 1, NULL));
+
     for (size_t size = 0; size < FIXTURE_SIZE; size++) {
         assert(lat_pe_image_parse_v2(data, size, &file, error, sizeof(error)) ==
                (size < 0xa00 ? -1 : 0));

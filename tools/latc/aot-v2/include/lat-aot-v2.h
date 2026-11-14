@@ -43,6 +43,8 @@ enum LatAotModuleFlagV2 {
     LAT_AOT_MODULE_TWO_LEVEL_GUEST_SLOTS = 1u << 3,
     /* FP slots point at pointer pages, which point at 256-address pages. */
     LAT_AOT_MODULE_THREE_LEVEL_GUEST_SLOTS = 1u << 4,
+    /* Guest addresses are slots relative to each instance load bias. */
+    LAT_AOT_MODULE_RELOCATABLE_GUEST = 1u << 5,
 };
 
 #define LAT_AOT_MODULE_SYNTHETIC_FIXTURE (UINT64_C(1) << 63)

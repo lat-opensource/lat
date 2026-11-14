@@ -993,6 +993,8 @@ static void reorder_profiled_code(ModulePack *pack, const CfgProgram *program)
 static int guest_slot(ModulePack *pack, uint64_t guest_rva);
 static int patch_address(uint32_t *instructions, uint32_t slots,
                          uint64_t patch, uint64_t target);
+static int patch_absolute_guest_address(uint32_t *instructions,
+                                        uint32_t slots, uint64_t target);
 static int patch_tb_target_pair(uint32_t *instructions,
                                 uint64_t patch, uint64_t target,
                                 uint32_t exit_symbol);
@@ -1005,7 +1007,9 @@ static void configure_local_dispatch(ModulePack *pack)
 {
     uint64_t first = UINT64_MAX, last = 0;
     int have_exit = 0;
-    if (pack->header->code_size > (64u << 20) ||
+    if ((pack->header->flags & LAT_NATIVE_IMAGE_PE_CONFIG) ||
+        getenv("LATC_DISABLE_LOCAL_DISPATCH") ||
+        pack->header->code_size > (64u << 20) ||
         pack->header->tb_count > (1u << 20) ||
         pack->header->pc_map_count > (1u << 20)) {
         return;
@@ -1100,6 +1104,16 @@ static void select_supported_tbs(ModulePack *pack)
             if (patch_address(instructions, relocation->slots,
                               relocation->code_offset, relocation->addend)) {
                 TRACE_LOSS(owner, "image-data-patch");
+                pack->supported[owner] = 0;
+            }
+        }
+        if (relocation->kind == LAT_NATIVE_RELOC_GUEST_ABSOLUTE) {
+            uint32_t instructions[3];
+            memcpy(instructions, pack->code + relocation->code_offset,
+                   relocation->slots * sizeof(*instructions));
+            if (patch_absolute_guest_address(
+                    instructions, relocation->slots, relocation->addend)) {
+                TRACE_LOSS(owner, "guest-absolute-patch");
                 pack->supported[owner] = 0;
             }
         }
@@ -1837,6 +1851,9 @@ static int patch_relocations(ModulePack *pack, char *error, size_t error_size)
         int result = -1;
         if (relocation->kind == LAT_NATIVE_RELOC_GUEST_ADDRESS) {
             result = patch_guest_address(pack, relocation);
+        } else if (relocation->kind == LAT_NATIVE_RELOC_GUEST_ABSOLUTE) {
+            result = patch_absolute_guest_address(
+                instructions, relocation->slots, relocation->addend);
         } else if (relocation->kind == LAT_NATIVE_RELOC_IMAGE_DATA) {
             result = patch_address(instructions, relocation->slots,
                                    relocation->code_offset, relocation->addend);
@@ -1927,6 +1944,9 @@ static int emit_metadata(const char *path, const ModulePack *pack,
     const char *guest_slot_flag = pack->three_level_guest_slots ?
         "LAT_AOT_MODULE_THREE_LEVEL_GUEST_SLOTS" :
         "LAT_AOT_MODULE_TWO_LEVEL_GUEST_SLOTS";
+    const char *relocatable_flag =
+        pack->header->flags & LAT_NATIVE_IMAGE_PIE ?
+        "LAT_AOT_MODULE_RELOCATABLE_GUEST|" : "";
     fprintf(file,
         "#include \"lat-aot-v2.h\"\n#include <elf.h>\n"
         "#define MAGIC { 'L','A','T','A','O','T','2',0 }\n"
@@ -1937,9 +1957,9 @@ static int emit_metadata(const char *path, const ModulePack *pack,
         "static const Note note = { {4,sizeof(LatAotNoteV2),0x4c415432},"
         "\"LAT\", { MAGIC,2,sizeof(LatAotNoteV2),"
         "LAT_AOT_MODULE_PARTIAL|LAT_AOT_MODULE_READONLY_TEXT|"
-        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s,"
+        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s,"
         "LAT_AOT_V2_REQUIRED_BASE_FEATURES|LAT_AOT_FEATURE_LASX,{ ",
-        guest_slot_flag);
+        relocatable_flag, guest_slot_flag);
     print_bytes(file, pack->header->guest_sha256);
     fprintf(file, " },{ ");
     print_bytes(file, codegen);
@@ -1957,9 +1977,9 @@ static int emit_metadata(const char *path, const ModulePack *pack,
         "const LatAotModuleV2 lat_aot_module_v2 = {"
         "MAGIC,2,sizeof(LatAotModuleV2),"
         "LAT_AOT_MODULE_PARTIAL|LAT_AOT_MODULE_READONLY_TEXT|"
-        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s,"
+        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s,"
         "LAT_AOT_V2_REQUIRED_BASE_FEATURES|LAT_AOT_FEATURE_LASX,{ ",
-        guest_slot_flag);
+        relocatable_flag, guest_slot_flag);
     print_bytes(file, pack->header->guest_sha256);
     fprintf(file, " },{ ");
     print_bytes(file, codegen);

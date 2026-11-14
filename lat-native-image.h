@@ -204,6 +204,8 @@ enum LatNativeRelocationKind {
     LAT_NATIVE_RELOC_JRRA_TARGET = 4,
     /* addend is a code-section data offset; reserved is its byte size. */
     LAT_NATIVE_RELOC_IMAGE_DATA = 5,
+    /* addend is a fixed guest address outside the relocated image. */
+    LAT_NATIVE_RELOC_GUEST_ABSOLUTE = 6,
 };
 
 enum LatNativeRuntimeSymbolV1 {

@@ -118,8 +118,7 @@ static int validate_pe_guest(const LatNativeImageHeaderV2 *header,
                              const uint8_t *guest, LatPeImageV2 *pe,
                              char *error, size_t error_size)
 {
-    if (header->flags & (LAT_NATIVE_IMAGE_PIE |
-                         LAT_NATIVE_IMAGE_X86_STATIC_EXEC |
+    if (header->flags & (LAT_NATIVE_IMAGE_X86_STATIC_EXEC |
                          LAT_NATIVE_IMAGE_C_ABI_DISPATCH_SMOKE |
                          LAT_NATIVE_IMAGE_C_ABI_STATE_SMOKE |
                          LAT_NATIVE_IMAGE_C_ABI_SMOKE) ||
@@ -430,7 +429,7 @@ int lat_native_image_validate(const void *data, size_t size,
             relocations[i].slots * 4 >
                 header->code_size - relocations[i].code_offset ||
             relocations[i].kind < LAT_NATIVE_RELOC_RUNTIME_SYMBOL ||
-            relocations[i].kind > LAT_NATIVE_RELOC_IMAGE_DATA) {
+            relocations[i].kind > LAT_NATIVE_RELOC_GUEST_ABSOLUTE) {
             return invalid(error, error_size,
                            "native relocation %llu is invalid "
                            "(kind=%u slots=%u offset=0x%llx)",
@@ -445,7 +444,8 @@ int lat_native_image_validate(const void *data, size_t size,
                            "native relocation %llu has an invalid runtime symbol",
                            (unsigned long long)i);
         }
-        if (relocations[i].kind == LAT_NATIVE_RELOC_GUEST_ADDRESS &&
+        if ((relocations[i].kind == LAT_NATIVE_RELOC_GUEST_ADDRESS ||
+             relocations[i].kind == LAT_NATIVE_RELOC_GUEST_ABSOLUTE) &&
             relocations[i].target != 0) {
             return invalid(error, error_size,
                            "native relocation %llu has an invalid guest target",

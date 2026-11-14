@@ -55,6 +55,7 @@ static gboolean patch_valid(const LatNativeRelocationV1 *rel,
             (words[3] & ~0x3e0u) == 0x800u;
     }
     if (rel->kind == LAT_NATIVE_RELOC_GUEST_ADDRESS ||
+        rel->kind == LAT_NATIVE_RELOC_GUEST_ABSOLUTE ||
         rel->kind == LAT_NATIVE_RELOC_IMAGE_DATA) {
         return absolute_words(words, rel->slots);
     }

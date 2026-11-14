@@ -176,6 +176,32 @@ static bool guest_executable_address(const GByteArray *guest, uint64_t pc,
     return false;
 }
 
+static bool guest_image_address(const GByteArray *guest, uint64_t pc,
+                                uint64_t load_bias)
+{
+    if (pc < load_bias) {
+        return false;
+    }
+    pc -= load_bias;
+    if (guest->len >= 2 && !memcmp(guest->data, "MZ", 2)) {
+        LatPeImageV2 image;
+        return !lat_pe_image_parse_v2(guest->data, guest->len, &image, NULL, 0) &&
+               pc >= image.preferred_base &&
+               pc - image.preferred_base < image.image_size;
+    }
+    const Elf64_Ehdr *elf = (const void *)guest->data;
+    const Elf64_Phdr *program_headers =
+        (const void *)(guest->data + elf->e_phoff);
+    for (uint16_t i = 0; i < elf->e_phnum; i++) {
+        const Elf64_Phdr *header = &program_headers[i];
+        if (header->p_type == PT_LOAD &&
+            pc >= header->p_vaddr && pc - header->p_vaddr < header->p_memsz) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int runtime_symbol(aot_rel_kind kind)
 {
     switch (kind) {
@@ -369,7 +395,7 @@ static int find_guest_load_bias(const GByteArray *guest,
                                 uint64_t *load_bias)
 {
     if (guest->len >= 2 && !memcmp(guest->data, "MZ", 2)) {
-        /* The PE compilation worker has only a fixed-base load view. */
+        /* PE relocation is introduced while packing the fixed worker view. */
         *load_bias = 0;
         return 0;
     }
@@ -549,7 +575,8 @@ static int append_relocation(GArray *output, RelocationOffsetSet *offsets,
         uint64_t constant_base,
         const aot_rel *source,
         const aot_tb *tb, uint64_t tb_code_offset,
-        const aot_segment *segment, uint64_t load_bias)
+        const aot_segment *segment, const GByteArray *guest,
+        uint64_t load_bias)
 {
     LatNativeRelocationV1 relocation = {
         .code_offset = tb_code_offset + source->tc_offset,
@@ -587,8 +614,15 @@ static int append_relocation(GArray *output, RelocationOffsetSet *offsets,
         relocation.data_object_alignment = 32;
         relocation.data_object_flags = LAT_NATIVE_DATA_POINTER_FREE;
     } else if (source->kind == LOAD_CALL_TARGET) {
-        relocation.kind = LAT_NATIVE_RELOC_GUEST_ADDRESS;
-        relocation.addend = segment->details.seg_begin + source->extra_addend;
+        uint64_t target = segment->details.seg_begin + source->extra_addend;
+        if (guest->len >= 2 && !memcmp(guest->data, "MZ", 2)) {
+            relocation.kind = guest_image_address(guest, target, load_bias) ?
+                LAT_NATIVE_RELOC_GUEST_ADDRESS :
+                LAT_NATIVE_RELOC_GUEST_ABSOLUTE;
+        } else {
+            relocation.kind = LAT_NATIVE_RELOC_GUEST_ADDRESS;
+        }
+        relocation.addend = target;
     } else if (direct_tb_target(tb, segment, source->kind, &guest_pc)) {
         relocation.kind = LAT_NATIVE_RELOC_TB_TARGET;
         relocation.addend = guest_pc;
@@ -1274,6 +1308,13 @@ int latc_native_export(const char *path, const char *guest_path,
             fprintf(stderr, "latc: native TB %zu has no executable range\n", i);
             goto out;
         }
+        if (tbs[i].rel_start_index != -1 &&
+            (tbs[i].rel_start_index < 0 ||
+             tbs[i].rel_end_index < tbs[i].rel_start_index ||
+             (uint32_t)tbs[i].rel_end_index >= header->rel_entry_num)) {
+            fprintf(stderr, "latc: native TB %zu relocation range is invalid\n", i);
+            goto out;
+        }
         LatNativeTbV1 native_tb = {
             .guest_pc = pc - guest_load_bias,
             .code_offset = code_offset,
@@ -1359,19 +1400,13 @@ int latc_native_export(const char *path, const char *guest_path,
                                    segment, guest, guest_load_bias);
             continue;
         }
-        if (tbs[i].rel_start_index < 0 ||
-            tbs[i].rel_end_index < tbs[i].rel_start_index ||
-            (uint32_t)tbs[i].rel_end_index >= header->rel_entry_num) {
-            fprintf(stderr, "latc: native TB %zu relocation range is invalid\n", i);
-            goto out;
-        }
         for (int rel = tbs[i].rel_start_index;
              rel <= tbs[i].rel_end_index; rel++) {
             if (append_relocation(native_relocations, &relocation_offsets,
                                   constant_data, constant_offsets, constant_base,
                                   &source_relocations[rel],
                                   &tbs[i], code_offset, segment,
-                                  guest_load_bias)) {
+                                  guest, guest_load_bias)) {
                 goto out;
             }
         }
@@ -1515,8 +1550,8 @@ int latc_native_export(const char *path, const char *guest_path,
     native_header.header_size = sizeof(native_header);
     bool pe = guest->len >= 2 && !memcmp(guest->data, "MZ", 2);
     const Elf64_Ehdr *guest_elf = (const void *)guest->data;
-    native_header.flags = (!pe && guest_elf->e_type == ET_DYN ?
-                               LAT_NATIVE_IMAGE_PIE : 0) |
+    bool pie = pe || guest_elf->e_type == ET_DYN;
+    native_header.flags = (pie ? LAT_NATIVE_IMAGE_PIE : 0) |
                           LAT_NATIVE_IMAGE_NEEDS_FALLBACK |
                           LAT_NATIVE_IMAGE_LBT | LAT_NATIVE_IMAGE_LSX |
                           LAT_NATIVE_IMAGE_NO_PRECISE_SIGNAL_MAP;

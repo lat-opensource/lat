@@ -28,6 +28,7 @@
 #ifdef CONFIG_LATX
 #include "latx-config.h"
 #ifdef TARGET_X86_64
+extern int latx_wine;
 #include "latc-aot-v2-runner.h"
 #endif
 #include "latx-options.h"
@@ -612,10 +613,22 @@ static int mmap_frag(abi_ulong real_start,
     prot1 &= PAGE_BITS;
 
     /* A pread-backed SQLite fragment cannot observe later writes via fd. */
-    writable_sqlite_mapping = option_private_mmap_shadow &&
-                              !(flags & MAP_ANONYMOUS) &&
-                              (flags & MAP_TYPE) == MAP_PRIVATE &&
-                              fd_is_writable_sqlite_file(fd);
+    bool automatic_private_shadow =
+        latx_wine && qemu_host_page_size > TARGET_PAGE_SIZE;
+    bool writable_sqlite_file = !(flags & MAP_ANONYMOUS) &&
+        (flags & MAP_TYPE) == MAP_PRIVATE && fd_is_writable_sqlite_file(fd);
+    writable_sqlite_mapping = (option_private_mmap_shadow ||
+                               automatic_private_shadow) &&
+                              writable_sqlite_file;
+    if (getenv("LATX_TRACE_WINE_DISPATCHER_MAPPING") &&
+        !(flags & MAP_ANONYMOUS) && (flags & MAP_TYPE) == MAP_PRIVATE) {
+        fprintf(stderr,
+                "latx: private mmap fragment pid=%d start=0x%llx len=0x%llx "
+                "sqlite=%d option=%d automatic=%d shadow=%d\n", getpid(),
+                (unsigned long long)start, (unsigned long long)(end - start),
+                writable_sqlite_file, option_private_mmap_shadow,
+                automatic_private_shadow, writable_sqlite_mapping);
+    }
 
     int shadow_mask = hostpage_exist_shadow_page(start);
     int page_mask = 0;
@@ -986,7 +999,6 @@ static int create_shadow_file(int fd, uint64 offset, abi_ulong start, abi_ulong 
  * refer to syscall.c mmap2 syscall for detial information
  */
 #ifdef TARGET_X86_64
-extern int latx_wine;
 void kzt_wine_bridge(abi_ulong start, int fd);
 
 static void latc_aot_v2_probe_mapping_fd(int fd, bool writable, bool private,
@@ -1006,6 +1018,24 @@ static void latc_aot_v2_probe_mapping_fd(int fd, bool writable, bool private,
 }
 #endif
 abi_ulong option_mmap_fixed;
+
+static void trace_wine_dispatcher_mapping(const char *operation,
+                                          abi_ulong start, abi_ulong len,
+                                          int prot, int flags, int fd,
+                                          uint64_t offset)
+{
+    if (!getenv("LATX_TRACE_WINE_DISPATCHER_MAPPING") || !len ||
+        start >= 0x7ffe2000 || start + len <= 0x7ffe0000) {
+        return;
+    }
+    fprintf(stderr,
+            "latx: dispatcher mapping op=%s pid=%d start=0x%llx len=0x%llx "
+            "prot=0x%x flags=0x%x fd=%d offset=0x%llx\n",
+            operation, getpid(), (unsigned long long)start,
+            (unsigned long long)len, prot, flags, fd,
+            (unsigned long long)offset);
+}
+
 abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
                      int flags, int fd, uint64_t offset, int rlimit_as_account)
 {
@@ -1013,6 +1043,8 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
     int page_flags, temp_flags, host_prot;
     uint64_t host_offset;
     int shadow_fd = -1;
+    trace_wine_dispatcher_mapping("mmap", start, len, target_prot, flags,
+                                  fd, offset);
 #if defined(CONFIG_LATX) && defined(TARGET_X86_64)
     int aot_v2_fd = -1;
     int aot_v2_pe_fd = -1;
@@ -1027,14 +1059,17 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
     }
 #endif
 
+    const char *wine_16k_shadow_env = getenv("LATX_WINE_16K_SHADOW");
+    bool wine_16k_shadow = wine_16k_shadow_env && *wine_16k_shadow_env ?
+        strtol(wine_16k_shadow_env, NULL, 0) != 0 : latx_wine;
     /* Hacking wine user_shared_data mapping to avoid shadow page */
-    if (start == 0x7ffe0000 && len == 0x1000 && (flags == (MAP_FIXED | MAP_SHARED)) && fd > 0
+    if (!wine_16k_shadow && start == 0x7ffe0000 && len == 0x1000 && (flags == (MAP_FIXED | MAP_SHARED)) && fd > 0
         && (qemu_host_page_size > TARGET_PAGE_SIZE)) {
         len = 0x4000;
         target_prot |= PROT_WRITE;
     }
     /* Hacking wine syscall dispatcher for signal x86_64 */
-    if (start == 0x7ffe1000 && len == 0x1000 && (flags == (MAP_FIXED | MAP_PRIVATE | MAP_ANON)) && fd == -1 
+    if (!wine_16k_shadow && start == 0x7ffe1000 && len == 0x1000 && (flags == (MAP_FIXED | MAP_PRIVATE | MAP_ANON)) && fd == -1
         && (qemu_host_page_size > TARGET_PAGE_SIZE)) {
         return start;
     }
@@ -1440,6 +1475,8 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
 #ifdef TARGET_I386
     guest_vma_name_reset(start, len);
 #endif
+    trace_wine_dispatcher_mapping("mmap-complete", start, len, target_prot,
+                                  flags, fd, offset);
     trace_target_mmap_complete(start);
     if (qemu_loglevel_mask(CPU_LOG_PAGE)) {
         log_page_dump(__func__);
@@ -1610,6 +1647,7 @@ int target_munmap(abi_ulong start, abi_ulong len, int rlimit_as_account)
 {
     int ret;
 
+    trace_wine_dispatcher_mapping("munmap", start, len, 0, 0, -1, 0);
     trace_target_munmap(start, len);
 
     if (start & ~TARGET_PAGE_MASK) {
