@@ -513,12 +513,23 @@ static bool direct_tb_target(const aot_tb *tb, const aot_segment *segment,
     }
     int exit_id = exit_id_1 ? 1 : 0;
     uint64_t current_pc = segment->details.seg_begin + tb->offset_in_segment;
-    uint64_t target_pc = current_pc + tb->lazypc[exit_id];
+    int64_t delta = tb->lazypc[exit_id];
+    uint64_t target_pc;
     if ((!exit_id_0 && !exit_id_1) ||
-        (!tb->lazypc[exit_id] && tb->tu_jmp[exit_id] == UINT16_MAX) ||
-        target_pc < segment->details.seg_begin ||
-        target_pc >= segment->details.seg_end) {
+        (!delta && tb->tu_jmp[exit_id] == UINT16_MAX)) {
         return false;
+    }
+    if (delta >= 0) {
+        if ((uint64_t)delta > UINT64_MAX - current_pc) {
+            return false;
+        }
+        target_pc = current_pc + (uint64_t)delta;
+    } else {
+        uint64_t magnitude = (uint64_t)(-(delta + 1)) + 1;
+        if (magnitude > current_pc) {
+            return false;
+        }
+        target_pc = current_pc - magnitude;
     }
     *guest_pc = target_pc;
     return true;
