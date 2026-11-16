@@ -282,6 +282,7 @@ static bool session_thread_started;
 static uint64_t session_id;
 static uint64_t session_participant_id;
 static _Atomic uint64_t session_token_counter;
+static bool submit_runtime_tbsets(void);
 
 static uint64_t session_token_new(void)
 {
@@ -510,6 +511,9 @@ static void session_fork_child(void)
 
 void latc_aot_v2_session_detach(void)
 {
+#ifndef CONFIG_LOONGARCH_NEW_WORLD
+    submit_runtime_tbsets();
+#endif
     if (!atomic_exchange_explicit(&session_active, false,
                                   memory_order_acq_rel)) {
         return;
@@ -783,7 +787,6 @@ static _Atomic uint64_t invalidated_exec_ranges;
 static _Atomic uint64_t revalidated_instances;
 static _Atomic uint64_t revalidation_failures;
 
-static bool submit_runtime_tbsets(void);
 static void schedule_runtime_tbset_submission(void);
 static _Atomic int submission_channel = -1;
 
@@ -2667,6 +2670,13 @@ static void *runtime_tbset_submission_thread(void *opaque)
 
 static void schedule_runtime_tbset_submission(void)
 {
+#ifndef CONFIG_LOONGARCH_NEW_WORLD
+    /* Guest fork uses raw clone on the old-world ABI. Keep libc-owning
+     * submission work on the guest thread so fork children cannot inherit a
+     * lock owned by a vanished host-only pthread. Existing exec/exit flush
+     * points submit the deferred set synchronously. */
+    return;
+#else
     pthread_mutex_lock(&submission_control_lock);
     submission_generation++;
     if (!submission_thread_started && !rcu_atfork_child_is_deferred()) {
@@ -2690,6 +2700,7 @@ static void schedule_runtime_tbset_submission(void)
     }
     pthread_cond_signal(&submission_control_cond);
     pthread_mutex_unlock(&submission_control_lock);
+#endif
 }
 
 void latc_aot_v2_start_deferred_submission(void)

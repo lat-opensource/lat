@@ -3,6 +3,7 @@
 #include "native-tu-audit.h"
 #include "lat-aot-v2.h"
 #include "lat-translation-config.h"
+#include "config-host.h"
 
 #include <glib.h>
 #include <limits.h>
@@ -505,7 +506,11 @@ int lat_native_tu_migration_prepare_candidate(
     hash_bytes_sha256(delta_data, delta_size, candidate->delta_native_sha256);
     memcpy(candidate->old_config_sha256, plan->old_config_sha256, 32);
     memcpy(candidate->target_config_sha256, plan->target_config_sha256, 32);
+#ifdef CONFIG_LOONGARCH_NEW_WORLD
     candidate->replacement_native = g_memdup2(delta_data, delta_size);
+#else
+    candidate->replacement_native = g_memdup(delta_data, delta_size);
+#endif
     candidate->replacement_native_size = delta_size;
     const LatNativeTbV1 *delta_tbs = (const void *)((const uint8_t *)delta_data +
                                                      delta_header->tb_table_offset);

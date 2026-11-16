@@ -51,7 +51,8 @@ def parse(path):
     discovery = []
     with open(path, encoding="utf-8", errors="replace") as stream:
         for line in stream:
-            if match := COMPILER.search(line):
+            match = COMPILER.search(line)
+            if match:
                 rec = source_record(sources, match["source"])
                 rec["compiler"].append({
                     "mode": match["mode"],
@@ -60,7 +61,9 @@ def parse(path):
                     "maxrss_kib": int(match["rss"]),
                     "keys": int(match["keys"]),
                 })
-            elif match := JOB.search(line):
+                continue
+            match = JOB.search(line)
+            if match:
                 rec = source_record(sources, match["source"])
                 rec["jobs"].append({
                     "mode": match["mode"],
@@ -72,21 +75,29 @@ def parse(path):
                     "input_keys": int(match["input"]),
                     "delta_keys": int(match["delta"]),
                 })
-            elif match := ZSTD.search(line):
+                continue
+            match = ZSTD.search(line)
+            if match:
                 rec = source_record(sources, match["source"])
                 rec["zstd"].append({
                     "wall_ms": int(match["wall"]),
                     "raw": int(match["raw"]),
                     "file": int(match["file"]),
                 })
-            elif match := SYNC.search(line):
+                continue
+            match = SYNC.search(line)
+            if match:
                 rec = source_record(sources, match["source"])
                 rec["sync"].append({"wall_ms": int(match["wall"])})
-            elif prefix := PHASE_PREFIX.search(line):
+                continue
+            prefix = PHASE_PREFIX.search(line)
+            if prefix:
                 rec = source_record(sources, prefix["source"])
                 for field in PHASE_FIELD.finditer(line, prefix.end()):
                     append_phase(rec, field["phase"], int(field["wall"]))
-            elif match := DISCOVERY.search(line):
+                continue
+            match = DISCOVERY.search(line)
+            if match:
                 discovery.append({
                     "required_tb": int(match["required"]),
                     "static_tb": int(match["static"]),

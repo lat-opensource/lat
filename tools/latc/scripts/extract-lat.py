@@ -6,6 +6,7 @@ import hashlib
 import json
 import shutil
 from pathlib import Path, PurePosixPath
+from typing import Dict, List, Optional, Set
 
 
 def sha256(path: Path) -> str:
@@ -17,7 +18,7 @@ def sha256(path: Path) -> str:
 
 
 def source_relative(raw: str, recorded_source: str,
-                    recorded_build: str) -> str | None:
+                    recorded_build: str) -> Optional[str]:
     raw = raw.strip()
     if not raw:
         return None
@@ -36,8 +37,8 @@ def source_relative(raw: str, recorded_source: str,
     return None
 
 
-def dep_headers(path: Path, wanted_outputs: set[str]) -> set[str]:
-    result: set[str] = set()
+def dep_headers(path: Path, wanted_outputs: Set[str]) -> Set[str]:
+    result = set()
     current_wanted = False
     for line in path.read_text(errors="replace").splitlines():
         if line and not line[0].isspace():
@@ -69,7 +70,7 @@ def main() -> int:
     candidates.update(args.inputs.read_text().splitlines())
     candidates.update(dep_headers(args.deps, outputs))
 
-    files: list[dict[str, object]] = []
+    files: List[Dict[str, object]] = []
     for raw in sorted(candidates):
         rel = source_relative(raw, args.recorded_source_root,
                               args.recorded_build_root)

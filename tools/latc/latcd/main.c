@@ -10,6 +10,7 @@
 #include "pe-image.h"
 #include "precompile.h"
 #include "journal-store.h"
+#include "config-host.h"
 
 #include <dlfcn.h>
 #include <elf.h>
@@ -32,7 +33,12 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifdef CONFIG_LOONGARCH_NEW_WORLD
 #include <zstd.h>
+#else
+#define ZSTD_STATIC_LINKING_ONLY
+#include <zstd.h>
+#endif
 
 static long superseded_grace_seconds(void);
 #include <sys/types.h>
@@ -5306,10 +5312,17 @@ static int journal_queue_receipts(const LatcdConfig *config,
     response->published_sequence = published;
     if (failures) {
         response->status = LATCD_STATUS_IO_ERROR;
+#ifdef CONFIG_LOONGARCH_NEW_WORLD
         snprintf(response->message, sizeof(response->message),
                  "receipts=%u keys=%llu queued=%u failures=%u: %s", count,
                  (unsigned long long)received, queued, failures,
                  error[0] ? error : "receipt admission failed");
+#else
+        snprintf(response->message, sizeof(response->message),
+                 "receipts=%u keys=%llu queued=%u failures=%u: %.96s", count,
+                 (unsigned long long)received, queued, failures,
+                 error[0] ? error : "receipt admission failed");
+#endif
         return -1;
     }
     snprintf(response->message, sizeof(response->message),

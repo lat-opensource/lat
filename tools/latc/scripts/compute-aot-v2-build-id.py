@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 from pathlib import Path
+from typing import List, Optional
 
 
 SOURCE_ROOTS = (
@@ -57,7 +58,7 @@ def source_files(repository: Path):
                 yield path
 
 
-def paths_for(repository: Path) -> list[Path]:
+def paths_for(repository: Path) -> List[Path]:
     return sorted(set(source_files(repository)),
                   key=lambda path: path.relative_to(repository).as_posix())
 
@@ -95,13 +96,15 @@ def codegen_configuration(path: Path) -> bytes:
     return "".join(f"{key}={values[key]}\n" for key in sorted(values)).encode()
 
 
-def compute(repository: Path, config: Path | None = None,
-            source_id: str | None = None) -> str:
+def compute(repository: Path, config: Optional[Path] = None,
+            source_id: Optional[str] = None) -> str:
     identity = source_id or source_identity(repository)
     if len(identity) != 64 or any(c not in "0123456789abcdef" for c in identity):
         raise ValueError("source identity must be a lowercase SHA256 digest")
     if config is None:
-        config = repository / "tools/latc/aot-v2/codegen-default.mak"
+        configured = repository / "build64/config-host.mak"
+        config = (configured if configured.is_file() else
+                  repository / "tools/latc/aot-v2/codegen-default.mak")
     if not config.is_file():
         raise ValueError(f"missing codegen configuration: {config}")
     digest = hashlib.sha256(b"LAT-AOT-V2-CODEGEN-CONFIG-1\0")

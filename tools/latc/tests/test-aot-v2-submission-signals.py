@@ -11,6 +11,9 @@ import tempfile
 def main():
     root = Path(__file__).resolve().parents[3]
     source = (root / "linux-user/latc-aot-v2-runner.c").read_text()
+    config = root / "build64/config-host.mak"
+    new_world = not config.is_file() or \
+        "CONFIG_LOONGARCH_NEW_WORLD=y" in config.read_text()
     begin = source.index("static void schedule_runtime_tbset_submission(void)\n{")
     end = source.index("\nvoid latc_aot_v2_start_deferred_submission", begin)
     harness = r'''
@@ -47,7 +50,7 @@ static int checked_detach(pthread_t thread) { (void)thread; return 0; }
 #define pthread_create checked_create
 #define pthread_detach checked_detach
 '''
-    checks = r'''
+    new_world_checks = r'''
 static void check_parent_mask(const sigset_t *expected)
 {
     sigset_t actual;
@@ -89,13 +92,31 @@ int main(void)
     return 0;
 }
 '''
+    old_world_checks = r'''
+int main(void)
+{
+    deferred = true;
+    schedule_runtime_tbset_submission();
+    assert(creates == 0 && !submission_thread_started);
+    deferred = false;
+    schedule_runtime_tbset_submission();
+    assert(creates == 0 && !submission_thread_started);
+    return 0;
+}
+'''
+    checks = new_world_checks if new_world else old_world_checks
     with tempfile.TemporaryDirectory(prefix="latc-submission-signals-") as temp:
         path = Path(temp)
         (path / "test.c").write_text(harness + source[begin:end] + checks)
-        subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
+        command = shlex.split(os.environ.get("CC", "cc")) + [
             "-std=gnu99", "-Wall", "-Wextra", "-Werror", "-pthread",
             str(path / "test.c"), "-o", str(path / "test"),
-        ], check=True)
+        ]
+        if new_world:
+            command.insert(-2, "-DCONFIG_LOONGARCH_NEW_WORLD")
+        else:
+            command[1:1] = ["-Wno-unused-function", "-Wno-unused-variable"]
+        subprocess.run(command, check=True)
         subprocess.run([str(path / "test")], check=True)
     print("test-aot-v2-submission-signals: PASS")
 

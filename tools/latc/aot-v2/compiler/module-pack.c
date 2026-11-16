@@ -1,4 +1,5 @@
 #include "module-pack.h"
+#include "config-host.h"
 
 #include "lat-aot-v2.h"
 #include "native-image.h"
@@ -2689,11 +2690,18 @@ static int emit_assembly(const char *path, const ModulePack *pack,
     for (uint32_t symbol = 0; symbol < LAT_NATIVE_SYMBOL_COUNT; symbol++) {
         const char *entry = runtime_entry(symbol);
         if (entry) {
+#ifdef CONFIG_LOONGARCH_NEW_WORLD
             fprintf(file,
                 ".Llat_aot_runtime_target_%u:\n"
                 "pcalau12i $t0,%%got_pc_hi20(%s)\n"
                 "ld.d $t0,$t0,%%got_pc_lo12(%s)\n"
                 "jirl $zero,$t0,0\n", symbol, entry, entry);
+#else
+            fprintf(file,
+                ".Llat_aot_runtime_target_%u:\n"
+                "la.got $t0,%s\n"
+                "jirl $zero,$t0,0\n", symbol, entry);
+#endif
         }
     }
     /* Keep the ABI import independent of the generated text's branch range. */

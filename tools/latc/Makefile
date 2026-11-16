@@ -6,6 +6,7 @@ AOT_V2_BUILD_ID := $(shell python3 scripts/compute-aot-v2-build-id.py ../..)
 CFLAGS ?= -O2 -g -Wall -Wextra -Werror -std=c11
 FUZZ_CC ?= clang
 CPPFLAGS += -Icfg/include -I../../include
+CPPFLAGS += -I../../build64
 CPPFLAGS += -DLATC_BUILD_ID=\"$(AOT_V2_BUILD_ID)\"
 CPPFLAGS += -Iformat -Ilat/include -Inative/include -Inative/format \
 	-Inative/runtime -Iaot-v2/include -Iaot-v2/runtime \

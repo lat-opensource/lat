@@ -16,6 +16,12 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#if GLIB_CHECK_VERSION(2, 70, 0)
+#define TEST_SPAWN_CHECK_EXIT_STATUS g_spawn_check_wait_status
+#else
+#define TEST_SPAWN_CHECK_EXIT_STATUS g_spawn_check_exit_status
+#endif
+
 static uint8_t command_codegen[32];
 
 static void write_module(const char *path, const LatAotTbV2 *tbs, size_t count,
@@ -169,7 +175,7 @@ static bool run_missing(const char *latc, const char *module, const char *input,
     g_assert_true(g_spawn_sync(NULL, arguments, NULL, 0, NULL, NULL,
                                &out, &err, &status, &error));
     g_assert_no_error(error);
-    bool success = g_spawn_check_wait_status(status, NULL);
+    bool success = TEST_SPAWN_CHECK_EXIT_STATUS(status, NULL);
     if (!success) g_assert_nonnull(strstr(err, "latc:"));
     else g_assert_true(g_str_has_prefix(out, "missing_tb_keys="));
     g_free(out);
@@ -270,7 +276,7 @@ static void test_missing_command(const char *directory, const char *latc)
             gchar *out = NULL, *err = NULL;
             g_assert_true(g_spawn_sync(NULL, arguments, NULL, 0, limit_output,
                 NULL, &out, &err, &status, NULL));
-            g_assert_false(g_spawn_check_wait_status(status, NULL));
+            g_assert_false(TEST_SPAWN_CHECK_EXIT_STATUS(status, NULL));
             g_assert_nonnull(strstr(err, "cannot write TB key set"));
             g_assert_false(g_file_test(output, G_FILE_TEST_EXISTS));
             g_free(out);
@@ -304,7 +310,7 @@ int main(int argc, char **argv)
         gint status;
         g_assert_true(g_spawn_sync(NULL, arguments, NULL, 0, NULL, NULL,
                                    &out, NULL, &status, NULL));
-        g_assert_true(g_spawn_check_wait_status(status, NULL));
+        g_assert_true(TEST_SPAWN_CHECK_EXIT_STATUS(status, NULL));
         g_strchomp(out);
         g_assert_cmpuint(strlen(out), ==, 64);
         GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);

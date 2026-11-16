@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Dict
 
 from aot_v2_sources import load_runner_overlays
 
@@ -23,7 +24,7 @@ def replace_once(path: Path, old: str, new: str) -> None:
 
 
 def runner_source_map(latc_root: Path,
-                      without_aot_v2: bool) -> dict[str, Path]:
+                      without_aot_v2: bool) -> Dict[str, Path]:
     repository_root = latc_root.parents[1]
     try:
         return load_runner_overlays(
