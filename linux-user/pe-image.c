@@ -15,7 +15,9 @@ enum {
     PE_EXECUTABLE_IMAGE = 0x0002,
     PE32_PLUS = 0x20b,
     PE_SECTION_SIZE = 40,
+    PE_OPTIONAL_DIRECTORY_OFFSET = 112,
     PE_OPTIONAL_PREFIX_SIZE = 112,
+    PE_OPTIONAL_RELOCATION_END = 160,
 };
 
 typedef bool (*PeRead)(const void *source, void *buffer, size_t size,
@@ -54,6 +56,7 @@ static int parse_image(const void *source, uint64_t size, PeRead read,
                        LatPeImageV2 *image, char *error, size_t error_size)
 {
     uint8_t dos[64], nt[24], optional[PE_OPTIONAL_PREFIX_SIZE];
+    uint8_t relocation[8];
     if (!source || !image || size < sizeof(dos) ||
         !read(source, dos, sizeof(dos), 0) || memcmp(dos, "MZ", 2)) {
         return invalid(error, error_size, "missing PE DOS header");
@@ -78,17 +81,32 @@ static int parse_image(const void *source, uint64_t size, PeRead read,
     }
     if (!read(source, optional, sizeof(optional), optional_offset) ||
         le16(optional) != PE32_PLUS ||
-        le32(optional + 108) > (optional_size - sizeof(optional)) / 8) {
+        le32(optional + 108) >
+            (uint32_t)(optional_size - PE_OPTIONAL_DIRECTORY_OFFSET) / 8) {
         return invalid(error, error_size, "invalid PE32+ optional header");
     }
     result.entry_rva = le32(optional + 16);
     result.preferred_base = le64(optional + 24);
     result.image_size = le32(optional + 56);
     result.header_size = le32(optional + 60);
+    if (le32(optional + 108) > 5 &&
+        optional_size >= PE_OPTIONAL_RELOCATION_END) {
+        if (!read(source, relocation, sizeof(relocation),
+                  optional_offset + PE_OPTIONAL_DIRECTORY_OFFSET + 5 * 8)) {
+            return invalid(error, error_size,
+                           "truncated PE relocation directory");
+        }
+        result.relocation_rva = le32(relocation);
+        result.relocation_size = le32(relocation + 4);
+    }
     if (table_end > result.header_size || result.header_size > size ||
         result.header_size > result.image_size ||
         result.entry_rva >= result.image_size ||
-        result.preferred_base > UINT64_MAX - result.image_size) {
+        result.preferred_base > UINT64_MAX - result.image_size ||
+        (result.relocation_size &&
+         (result.relocation_rva >= result.image_size ||
+          (uint64_t)result.relocation_rva + result.relocation_size >
+              result.image_size))) {
         return invalid(error, error_size, "invalid PE image bounds");
     }
     uint8_t table[LAT_PE_MAX_SECTIONS * PE_SECTION_SIZE];
@@ -185,6 +203,31 @@ bool lat_pe_image_exec_offset_v2(const LatPeImageV2 *image, uint64_t rva,
             if (available) *available = size - delta;
             return true;
         }
+    }
+    return false;
+}
+
+bool lat_pe_image_data_offset_v2(const LatPeImageV2 *image, uint64_t rva,
+                                 size_t size, uint64_t *offset)
+{
+    if (!image || !size || rva < image->header_size) {
+        if (image && size && rva <= image->header_size &&
+            size <= image->header_size - rva) {
+            if (offset) *offset = rva;
+            return true;
+        }
+        return false;
+    }
+    for (uint16_t i = 0; i < image->section_count; i++) {
+        const LatPeSectionV2 *section = &image->sections[i];
+        uint32_t span = section->virtual_size < section->raw_size ?
+            section->virtual_size : section->raw_size;
+        if (rva < section->rva || rva - section->rva > span ||
+            size > span - (rva - section->rva)) {
+            continue;
+        }
+        if (offset) *offset = section->raw_offset + (rva - section->rva);
+        return true;
     }
     return false;
 }

@@ -25,6 +25,8 @@ typedef struct LatPeImageV2 {
     uint32_t entry_rva;
     uint32_t image_size;
     uint32_t header_size;
+    uint32_t relocation_rva;
+    uint32_t relocation_size;
     uint16_t section_count;
     LatPeSectionV2 sections[LAT_PE_MAX_SECTIONS];
 } LatPeImageV2;
@@ -44,6 +46,8 @@ int lat_pe_image_read_fd_v2(int fd, LatPeImageV2 *image,
 /* Only initialized, file-backed executable bytes are valid translation input. */
 bool lat_pe_image_exec_offset_v2(const LatPeImageV2 *image, uint64_t rva,
                                  uint64_t *offset, size_t *available);
+bool lat_pe_image_data_offset_v2(const LatPeImageV2 *image, uint64_t rva,
+                                 size_t size, uint64_t *offset);
 /* Decode the fixed Wine/Chrome movabs-jump hotpatch form. */
 bool lat_pe_runtime_jump_v2(const uint8_t *bytes, size_t size,
                             uint64_t *target);

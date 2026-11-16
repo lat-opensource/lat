@@ -134,6 +134,9 @@ extern int latx_wine;
 static _Atomic uint64_t wine_dispatcher_cached_target;
 static _Atomic size_t wine_dispatcher_probe_generation = SIZE_MAX;
 static _Atomic size_t module_stats_count;
+static _Atomic int64_t next_pe_manifest_sync_us;
+static _Atomic uint64_t pe_manifest_resync_begin;
+static _Atomic uint64_t pe_manifest_resync_end;
 static bool prepared;
 static _Atomic bool active;
 /* Invalidates cached registry misses when module membership changes. */
@@ -187,7 +190,7 @@ typedef struct LatAotV2PeSourceMapping {
 static LatAotV2PeSourceMapping *pe_source_mappings;
 static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
                                      uint32_t cflags);
-static void sync_pe_manifest(void);
+static void sync_pe_manifest(uint64_t guest_pc, bool filter_pc);
 static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source);
 static bool collect_live_pe_exec_ranges_locked(
     const LatAotV2PeSourceMapping *source, LatAotGuestRangeV2 *ranges,
@@ -1364,6 +1367,35 @@ static bool pe_source_for_pc(target_ulong pc, LatGuestPeSourceV2 *source)
     return found;
 }
 
+static bool pe_source_image_registered_for_pc(uint64_t pc)
+{
+    bool registered = false;
+
+    pthread_mutex_lock(&elf_tracker_lock);
+    for (LatAotV2PeSourceMapping *source = pe_source_mappings; source;
+         source = source->next) {
+        if (pc < source->guest_start ||
+            pc - source->guest_start >= source->mapping_size) {
+            continue;
+        }
+        for (LatAotV2RuntimeInstance *runtime = runtime_instances; runtime;
+             runtime = runtime->next) {
+            if (!memcmp(runtime->runtime_module->loaded.note.source_sha256,
+                        source->info.source_sha256, 32) &&
+                atomic_load_explicit(&runtime->instance.active,
+                                     memory_order_acquire) &&
+                pc >= runtime->instance.guest_begin &&
+                pc < runtime->instance.guest_end) {
+                registered = true;
+                break;
+            }
+        }
+        if (registered) break;
+    }
+    pthread_mutex_unlock(&elf_tracker_lock);
+    return registered;
+}
+
 bool latc_aot_v2_is_file_pc(target_ulong guest_pc)
 {
     return module_stats_for_pc(guest_pc) || pe_source_for_pc(guest_pc, NULL);
@@ -1749,6 +1781,92 @@ static LatAotV2ModuleStats *live_pe_stats_for_pc(uint64_t guest_pc)
     return pe_stats_for_pc(guest_pc, true);
 }
 
+static bool pe_manifest_sync_due(void)
+{
+    const int64_t interval_us = 100 * 1000;
+    int64_t now = g_get_monotonic_time();
+    int64_t next = atomic_load_explicit(&next_pe_manifest_sync_us,
+                                        memory_order_relaxed);
+
+    while (now >= next) {
+        if (atomic_compare_exchange_weak_explicit(
+                &next_pe_manifest_sync_us, &next, now + interval_us,
+                memory_order_relaxed, memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool pe_manifest_changed(const char *manifest)
+{
+    static pthread_mutex_t signature_lock = PTHREAD_MUTEX_INITIALIZER;
+    static char signature_path[4096];
+    static struct stat signature;
+    struct stat current;
+
+    if (stat(manifest, &current) || !S_ISREG(current.st_mode)) {
+        return false;
+    }
+    pthread_mutex_lock(&signature_lock);
+    bool changed = strcmp(signature_path, manifest) ||
+        signature.st_dev != current.st_dev ||
+        signature.st_ino != current.st_ino ||
+        signature.st_size != current.st_size ||
+        signature.st_mtim.tv_sec != current.st_mtim.tv_sec ||
+        signature.st_mtim.tv_nsec != current.st_mtim.tv_nsec ||
+        signature.st_ctim.tv_sec != current.st_ctim.tv_sec ||
+        signature.st_ctim.tv_nsec != current.st_ctim.tv_nsec;
+    if (changed) {
+        snprintf(signature_path, sizeof(signature_path), "%s", manifest);
+        signature = current;
+    }
+    pthread_mutex_unlock(&signature_lock);
+    return changed;
+}
+
+static void sync_collect_pe_manifest(void)
+{
+    const char *manifest = getenv("LATX_AOT_V2_PE_MANIFEST");
+
+    if (!manifest || !*manifest || !getenv("LATX_AOT_V2_COLLECT_ONLY") ||
+        !getenv("LATX_AOT_V2_COLLECT_PE_ONLY") || have_mmap_lock()) {
+        return;
+    }
+    if (!pe_manifest_changed(manifest) && !pe_manifest_sync_due()) {
+        return;
+    }
+    mmap_lock();
+    sync_pe_manifest(0, false);
+    mmap_unlock();
+}
+
+static void sync_lookup_pe_manifest(target_ulong guest_pc)
+{
+    const char *manifest = getenv("LATX_AOT_V2_PE_MANIFEST");
+    uint64_t resync_begin = atomic_load_explicit(&pe_manifest_resync_begin,
+                                                 memory_order_acquire);
+    uint64_t resync_end = atomic_load_explicit(&pe_manifest_resync_end,
+                                               memory_order_acquire);
+    bool resync = resync_begin && guest_pc >= resync_begin &&
+                  guest_pc < resync_end;
+
+    if (!manifest || !*manifest) return;
+    if (!resync && (pe_source_for_pc(guest_pc, NULL) ||
+                    pe_source_image_registered_for_pc(guest_pc) ||
+                    module_stats_for_pc(guest_pc))) {
+        return;
+    }
+    if (have_mmap_lock()) {
+        sync_pe_manifest(guest_pc, true);
+        return;
+    }
+    if (!resync && !pe_manifest_sync_due()) return;
+    mmap_lock();
+    sync_pe_manifest(guest_pc, true);
+    mmap_unlock();
+}
+
 void latc_aot_v2_note_jit_key(target_ulong guest_pc, uint32_t cflags)
 {
     if (!latc_aot_v2_mapping_enabled()) {
@@ -1762,7 +1880,11 @@ void latc_aot_v2_note_jit_key(target_ulong guest_pc, uint32_t cflags)
     LatAotV2ModuleStats *collect_stats = pe_only ?
         live_pe_stats_for_pc(guest_pc) : module_stats_for_pc(guest_pc);
     if (pe_only && !collect_stats) {
-        return;
+        sync_collect_pe_manifest();
+        collect_stats = live_pe_stats_for_pc(guest_pc);
+        if (!collect_stats) {
+            return;
+        }
     }
     bool trace = trace_jit_key(guest_pc);
     if (trace) {
@@ -2448,21 +2570,52 @@ void latc_aot_v2_note_pe_mmap(int fd, uint64_t guest_start,
         return;
     }
     note_pe_image(fd, guest_start, mapping_size, file_offset, false);
+    if (getenv("LATX_AOT_V2_PE_MANIFEST") && mapping_size &&
+        guest_start <= UINT64_MAX - mapping_size) {
+        atomic_store_explicit(&pe_manifest_resync_end, guest_start + mapping_size,
+                              memory_order_release);
+        atomic_store_explicit(&pe_manifest_resync_begin, guest_start,
+                              memory_order_release);
+    }
 }
 
-static void sync_pe_manifest(void)
+static void process_pe_manifest_lines(char *buffer, size_t complete,
+                                      uint64_t guest_pc, bool filter_pc)
 {
-    const char *manifest = getenv("LATX_AOT_V2_PE_MANIFEST");
+    char *line = buffer;
+
+    buffer[complete] = '\0';
+    while (line < buffer + complete) {
+        char *end = strchr(line, '\n');
+        if (!end) break;
+        *end = '\0';
+        unsigned long long base, size;
+        char path[4096];
+        if (sscanf(line, "%llx\t%llx\t%4095[^\n]", &base, &size, path) != 3 ||
+            !base || !size || base > UINT64_MAX - size ||
+            (filter_pc && (guest_pc < base || guest_pc - base >= size))) {
+            line = end + 1;
+            continue;
+        }
+        int image_fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (image_fd >= 0) {
+            note_pe_image(image_fd, base, size, 0, true);
+            close(image_fd);
+        }
+        line = end + 1;
+    }
+}
+
+static void sync_pe_manifest_all(const char *manifest)
+{
+    static pthread_mutex_t manifest_lock = PTHREAD_MUTEX_INITIALIZER;
     static char seen_path[4096];
     static int manifest_fd = -1;
     static dev_t seen_dev;
     static ino_t seen_ino;
     static off_t seen_offset;
-    static pthread_mutex_t manifest_lock = PTHREAD_MUTEX_INITIALIZER;
+    struct stat status;
 
-    if (!manifest || !*manifest) {
-        return;
-    }
     pthread_mutex_lock(&manifest_lock);
     if (strcmp(seen_path, manifest)) {
         if (manifest_fd >= 0) close(manifest_fd);
@@ -2475,9 +2628,9 @@ static void sync_pe_manifest(void)
     if (manifest_fd < 0) {
         manifest_fd = open(manifest, O_RDONLY | O_CLOEXEC);
     }
-    struct stat status;
     if (manifest_fd < 0 || fstat(manifest_fd, &status) ||
-        !S_ISREG(status.st_mode)) {
+        !S_ISREG(status.st_mode) || status.st_size < 0 ||
+        (uintmax_t)status.st_size > G_MAXSIZE - 1) {
         pthread_mutex_unlock(&manifest_lock);
         return;
     }
@@ -2487,62 +2640,84 @@ static void sync_pe_manifest(void)
         seen_ino = status.st_ino;
         seen_offset = 0;
     }
-    if (status.st_size == seen_offset) {
-        pthread_mutex_unlock(&manifest_lock);
-        return;
-    }
-    if (status.st_size < seen_offset ||
-        (uintmax_t)(status.st_size - seen_offset) > G_MAXSIZE - 1) {
-        pthread_mutex_unlock(&manifest_lock);
-        return;
-    }
-
     size_t available = status.st_size - seen_offset;
+    if (!available) {
+        pthread_mutex_unlock(&manifest_lock);
+        return;
+    }
     char *buffer = g_try_malloc(available + 1);
     if (!buffer) {
         pthread_mutex_unlock(&manifest_lock);
         return;
     }
-    ssize_t bytes = pread(manifest_fd, buffer, available, seen_offset);
-    if (bytes <= 0) {
-        g_free(buffer);
-        pthread_mutex_unlock(&manifest_lock);
+    size_t bytes = 0;
+    while (bytes < available) {
+        ssize_t count = pread(manifest_fd, buffer + bytes, available - bytes,
+                              seen_offset + bytes);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        bytes += count;
+    }
+    size_t complete = bytes;
+    while (complete > 0 && buffer[complete - 1] != '\n') {
+        complete--;
+    }
+    if (complete) {
+        process_pe_manifest_lines(buffer, complete, 0, false);
+        seen_offset += complete;
+    }
+    g_free(buffer);
+    pthread_mutex_unlock(&manifest_lock);
+}
+
+static void sync_pe_manifest(uint64_t guest_pc, bool filter_pc)
+{
+    const char *manifest = getenv("LATX_AOT_V2_PE_MANIFEST");
+
+    if (!manifest || !*manifest) {
         return;
     }
-    ssize_t complete = bytes;
+    if (!filter_pc) {
+        sync_pe_manifest_all(manifest);
+        return;
+    }
+    int manifest_fd = open(manifest, O_RDONLY | O_CLOEXEC);
+    struct stat status;
+    if (manifest_fd < 0 || fstat(manifest_fd, &status) ||
+        !S_ISREG(status.st_mode) || status.st_size <= 0 ||
+        (uintmax_t)status.st_size > G_MAXSIZE - 1) {
+        if (manifest_fd >= 0) close(manifest_fd);
+        return;
+    }
+    size_t available = status.st_size;
+    char *buffer = g_try_malloc(available + 1);
+    if (!buffer) {
+        close(manifest_fd);
+        return;
+    }
+    size_t bytes = 0;
+    while (bytes < available) {
+        ssize_t count = pread(manifest_fd, buffer + bytes, available - bytes,
+                              bytes);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        bytes += count;
+    }
+    close(manifest_fd);
+    if (!bytes) {
+        g_free(buffer);
+        return;
+    }
+    size_t complete = bytes;
     while (complete > 0 && buffer[complete - 1] != '\n') {
         complete--;
     }
     if (!complete) {
         g_free(buffer);
-        pthread_mutex_unlock(&manifest_lock);
         return;
     }
-    buffer[complete] = '\0';
-    char *line = buffer;
-    while (line < buffer + complete) {
-        char *end = strchr(line, '\n');
-        if (!end) break;
-        *end = '\0';
-        unsigned long long base, size;
-        char path[4096];
-        if (sscanf(line, "%llx\t%llx\t%4095[^\n]", &base, &size, path) != 3 ||
-            !base || !size) {
-            line = end + 1;
-            continue;
-        }
-        int image_fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (image_fd < 0) {
-            line = end + 1;
-            continue;
-        }
-        note_pe_image(image_fd, base, size, 0, true);
-        close(image_fd);
-        line = end + 1;
-    }
+    process_pe_manifest_lines(buffer, complete, guest_pc, filter_pc);
     g_free(buffer);
-    seen_offset += complete;
-    pthread_mutex_unlock(&manifest_lock);
 }
 
 void latc_aot_v2_note_mmap(int fd, uint64_t guest_start,
@@ -3578,11 +3753,116 @@ static bool pe_page_is_readonly_code(uint64_t page)
            !(flags & PAGE_WRITE);
 }
 
+static bool pe_base_relocation_width(uint16_t type, size_t *width)
+{
+    switch (type) {
+    case 0:
+        *width = 0;
+        return true;
+    case 3:
+        *width = sizeof(uint32_t);
+        return true;
+    case 10:
+        *width = sizeof(uint64_t);
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool apply_pe_base_relocations(const LatAotV2PeSourceMapping *source,
+                                      const LatPeImageV2 *image,
+                                      uint64_t chunk_rva, size_t count,
+                                      const uint8_t *file_bytes,
+                                      uint8_t *expected_bytes)
+{
+    uint64_t delta = source->info.guest_base - image->preferred_base;
+    memcpy(expected_bytes, file_bytes, count);
+    if (!delta || !image->relocation_size) {
+        return true;
+    }
+    if (image->relocation_size < 8) {
+        return false;
+    }
+
+    uint64_t cursor = 0;
+    while (cursor + 8 <= image->relocation_size) {
+        uint64_t header_offset;
+        uint8_t header[8];
+        if (!lat_pe_image_data_offset_v2(
+                image, (uint64_t)image->relocation_rva + cursor,
+                sizeof(header), &header_offset) ||
+            pread(source->fd, header, sizeof(header), header_offset) !=
+                sizeof(header)) {
+            return false;
+        }
+        uint32_t page_rva = ldl_le_p(header);
+        uint32_t block_size = ldl_le_p(header + 4);
+        if (!page_rva && !block_size) {
+            break;
+        }
+        if (block_size < sizeof(header) || (block_size & 1) ||
+            block_size > image->relocation_size - cursor) {
+            return false;
+        }
+        for (uint32_t entry = sizeof(header); entry < block_size;
+             entry += sizeof(uint16_t)) {
+            uint64_t entry_offset;
+            uint16_t descriptor;
+            if (!lat_pe_image_data_offset_v2(
+                    image, (uint64_t)image->relocation_rva + cursor + entry,
+                    sizeof(descriptor), &entry_offset) ||
+                pread(source->fd, &descriptor, sizeof(descriptor),
+                      entry_offset) != sizeof(descriptor)) {
+                return false;
+            }
+            descriptor = GUINT16_FROM_LE(descriptor);
+            uint16_t type = descriptor >> 12;
+            uint32_t target_rva = page_rva + (descriptor & 0xfff);
+            size_t width;
+            if (!pe_base_relocation_width(type, &width)) {
+                return false;
+            }
+            if (!width || target_rva > UINT32_MAX - width) {
+                continue;
+            }
+            uint64_t target_end = (uint64_t)target_rva + width;
+            uint64_t chunk_end = chunk_rva + count;
+            if (target_end <= chunk_rva || target_rva >= chunk_end) {
+                continue;
+            }
+            uint64_t data_offset;
+            uint8_t raw[sizeof(uint64_t)];
+            if (!lat_pe_image_data_offset_v2(image, target_rva, width,
+                                             &data_offset) ||
+                pread(source->fd, raw, width, data_offset) != (ssize_t)width) {
+                return false;
+            }
+            uint8_t relocated[sizeof(uint64_t)];
+            memcpy(relocated, raw, width);
+            if (type == 3) {
+                stl_le_p(relocated, ldl_le_p(raw) + (uint32_t)delta);
+            } else {
+                stq_le_p(relocated, ldq_le_p(raw) + delta);
+            }
+            uint64_t copy_begin = MAX(target_rva, chunk_rva);
+            uint64_t copy_end = MIN(target_end, chunk_end);
+            memcpy(expected_bytes + (copy_begin - chunk_rva),
+                   relocated + (copy_begin - target_rva),
+                   copy_end - copy_begin);
+        }
+        cursor += block_size;
+    }
+    return true;
+}
+
 static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source)
 {
     uint8_t file_bytes[16 * 1024], guest_bytes[16 * 1024];
+    uint8_t expected_bytes[16 * 1024];
     const LatGuestPeInfoV2 *info = &source->info;
     LatPeImageV2 image;
+    bool image_loaded = false;
 
     assert(have_mmap_lock());
     if (!pe_file_unchanged(source)) {
@@ -3597,12 +3877,15 @@ static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source)
         }
         return false;
     }
-    if (source->image_view &&
-        lat_pe_image_read_fd_v2(source->fd, &image, NULL, 0)) {
-        if (getenv("LATX_AOT_V2_TRACE_PE_REGISTER")) {
-            fprintf(stderr, "latx: PE mapping validation failed reason=image\n");
+    if (source->image_view) {
+        if (lat_pe_image_read_fd_v2(source->fd, &image, NULL, 0)) {
+            if (getenv("LATX_AOT_V2_TRACE_PE_REGISTER")) {
+                fprintf(stderr,
+                        "latx: PE mapping validation failed reason=image\n");
+            }
+            return false;
         }
-        return false;
+        image_loaded = true;
     }
     for (uint16_t i = 0; i < info->exec_range_count; i++) {
         uint64_t begin = info->exec_ranges[i].begin;
@@ -3657,12 +3940,30 @@ static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source)
             size_t count = MIN(sizeof(file_bytes), end - guest);
             if (pread(source->fd, file_bytes, count, file_cursor) !=
                     (ssize_t)count ||
-                !read_mapped_guest_bytes(guest, guest_bytes, count) ||
-                memcmp(file_bytes, guest_bytes, count)) {
+                !read_mapped_guest_bytes(guest, guest_bytes, count)) {
+                return false;
+            }
+            if (!memcmp(file_bytes, guest_bytes, count)) {
+                guest += count;
+                file_cursor += count;
+                continue;
+            }
+            if (!image_loaded) {
+                if (lat_pe_image_read_fd_v2(source->fd, &image, NULL, 0)) {
+                    return false;
+                }
+                image_loaded = true;
+            }
+            if (!apply_pe_base_relocations(
+                    source, &image, guest - info->guest_base, count,
+                    file_bytes, expected_bytes)) {
+                return false;
+            }
+            if (memcmp(expected_bytes, guest_bytes, count)) {
                 bool accepted = true;
                 size_t rejected = SIZE_MAX;
                 for (size_t offset = 0; offset < count;) {
-                    if (file_bytes[offset] == guest_bytes[offset]) {
+                    if (expected_bytes[offset] == guest_bytes[offset]) {
                         offset++;
                         continue;
                     }
@@ -3683,7 +3984,7 @@ static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source)
                 if (getenv("LATX_AOT_V2_TRACE_PE_REGISTER")) {
                     size_t offset = rejected != SIZE_MAX ? rejected : 0;
                     while (offset < count &&
-                           file_bytes[offset] == guest_bytes[offset]) {
+                           expected_bytes[offset] == guest_bytes[offset]) {
                         offset++;
                     }
                     char digest[65];
@@ -3691,7 +3992,7 @@ static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source)
                     if (offset + 8 <= count) {
                         for (size_t i = 0; i < 8; i++) {
                             snprintf(file_hex + i * 3, 4, "%02x%s",
-                                     file_bytes[offset + i],
+                                     expected_bytes[offset + i],
                                      i == 7 ? "" : " ");
                             snprintf(guest_hex + i * 3, 4, "%02x%s",
                                      guest_bytes[offset + i],
@@ -4416,7 +4717,10 @@ int latc_aot_v2_prepare(CPUArchState *env)
     }
     drain_mappings();
     if (getenv("LATX_AOT_V2_PE_MANIFEST_SEED")) {
-        sync_pe_manifest();
+        bool mmap_held = have_mmap_lock();
+        if (!mmap_held) mmap_lock();
+        sync_pe_manifest(0, false);
+        if (!mmap_held) mmap_unlock();
     }
     if (prepared || !module_path || !*module_path) {
         return 0;
@@ -4621,6 +4925,7 @@ bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
     if (!latc_aot_v2_mapping_enabled()) {
         return false;
     }
+    sync_lookup_pe_manifest(guest_pc);
     uint64_t runtime_jump_target;
     if (cpu && pe_source_for_pc(guest_pc, NULL) &&
         read_pe_runtime_jump(guest_pc, &runtime_jump_target)) {

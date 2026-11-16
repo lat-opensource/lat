@@ -43,11 +43,18 @@ static void image_parser(int fd, uint8_t data[FIXTURE_SIZE])
     assert(!lat_pe_image_read_fd_v2(fd, &file, error, sizeof(error)));
     assert(memory.preferred_base == file.preferred_base &&
            memory.section_count == file.section_count);
+    assert(memory.relocation_rva == 0x3000 &&
+           memory.relocation_size == 12);
     assert(lat_pe_image_has_magic_fd_v2(fd));
     uint64_t offset;
     size_t available;
     assert(lat_pe_image_exec_offset_v2(&memory, 0x2020, &offset, &available));
     assert(offset == 0x420 && available == 0x160);
+    assert(lat_pe_image_data_offset_v2(&memory, 0x3020, 8, &offset));
+    assert(offset == 0x620);
+    assert(lat_pe_image_data_offset_v2(&memory, 0, 0x40, &offset));
+    assert(offset == 0);
+    assert(!lat_pe_image_data_offset_v2(&memory, 0x5000, 1, NULL));
     assert(lat_pe_image_exec_offset_v2(&memory, 0x41ff, &offset, &available));
     assert(offset == 0x9ff && available == 1);
     assert(!lat_pe_image_exec_offset_v2(&memory, 0x4200, NULL, NULL));
@@ -225,6 +232,8 @@ static void malformed_headers(int fd, uint8_t data[FIXTURE_SIZE])
         {OPTIONAL_OFFSET + 60, SECTION_OFFSET + 119, 4},
         {OPTIONAL_OFFSET + 60, FIXTURE_SIZE + 1, 4},
         {OPTIONAL_OFFSET + 108, 17, 4},
+        {OPTIONAL_OFFSET + 112 + 5 * 8, 0x5001, 4},
+        {OPTIONAL_OFFSET + 112 + 5 * 8 + 4, UINT32_MAX, 4},
         {SECTION_OFFSET + 8, UINT32_MAX, 4},
         {SECTION_OFFSET + 12, 0x100, 4},
         {SECTION_OFFSET + 12, UINT32_MAX, 4},

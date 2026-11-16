@@ -59,6 +59,8 @@ static inline void build_pe_fixture(uint8_t data[FIXTURE_SIZE])
     write32(optional + 56, 0x5000);
     write32(optional + 60, 0x400);
     write32(optional + 108, 16);
+    write32(optional + 112 + 5 * 8, 0x3000);
+    write32(optional + 112 + 5 * 8 + 4, 12);
     section(data + SECTION_OFFSET, "renamed!", 0x2000, 0x180,
             0x400, 0x200, 0x60000020);
     section(data + SECTION_OFFSET + 40, ".text\0\0\0", 0x3000, 0x80,
@@ -66,6 +68,9 @@ static inline void build_pe_fixture(uint8_t data[FIXTURE_SIZE])
     section(data + SECTION_OFFSET + 80, ".data\0\0\0", 0x4000, 0x280,
             0x800, 0x200, 0x60000020);
     memset(data + 0x400, 0x90, 0x200);
+    write32(data + 0x600, 0x3000);
+    write32(data + 0x604, 12);
+    write16(data + 0x608, 0xa020);
     memset(data + 0x800, 0xcc, 0x200);
 }
 
