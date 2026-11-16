@@ -22,7 +22,7 @@ def main():
     assert not sys.argv[4:] or deferred or static_failure or static_duplicate
     work.mkdir(mode=0o700)
     env = dict(os.environ, TMPDIR=str(work), LATCD_COMPILE_TMPDIR=str(work),
-               LD_LIBRARY_PATH=str(prefix / 'lib'))
+               LD_LIBRARY_PATH=str(prefix / 'lib'), LATCD_COMPILE_TIMING='1')
     latc, latcd, runner = [prefix / 'bin' / name for name in
                           ('latc', 'latcd', 'latx-x86_64')]
     other = work / 'other-elf'
@@ -311,6 +311,22 @@ os.execv(%r, [%r, *sys.argv[1:]])
             code = daemon.wait(timeout=30)
             event('daemon-exit', exit_code=code)
             assert code == 0
+            timing_log = (work / 'daemon.stderr').read_text()
+            assert 'latcd: timing job ' in timing_log
+            assert 'latcd: timing sync_phase ' in timing_log
+            assert 'latcd: timing flush event=request ' in timing_log
+            assert 'latcd: timing flush event=complete ' in timing_log
+            assert 'latcd: timing current event=' in timing_log
+            parser = script_dir.parents[0] / 'scripts' / \
+                'summarize-cache-generation-timing.py'
+            parsed = subprocess.run([sys.executable, str(parser),
+                str(work / 'daemon.stderr')], env=env, capture_output=True,
+                text=True)
+            assert parsed.returncode == 0, parsed.stderr
+            timing = json.loads(parsed.stdout)
+            assert sum(item['job_runs'] for item in timing['sources'].values()) > 0
+            assert timing['events']['flush']
+            assert timing['events']['current']
     print('test-latcd-async-flush: PASS')
 
 

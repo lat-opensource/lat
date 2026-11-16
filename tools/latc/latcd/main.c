@@ -187,7 +187,19 @@ typedef struct LatcdJob {
     uint64_t source_size;
     int64_t batch_started_at_us;
     int64_t ready_at_us;
+    int64_t request_arrived_at_us;
+    int64_t eligible_at_us;
     int64_t run_started_at_us;
+    int64_t publish_started_at_us;
+    int64_t publish_finished_at_us;
+    int64_t finished_at_us;
+    uint64_t pipeline_runs;
+    uint64_t compiler_attempts;
+    uint64_t compile_retries;
+    uint64_t full_fallbacks;
+    uint64_t covered_fallbacks;
+    uint64_t dirty_merges;
+    uint64_t dirty_requeues;
 } LatcdJob;
 
 typedef struct LatcdSourceState {
@@ -281,6 +293,7 @@ typedef struct LatcdFlushTarget {
 
 typedef struct LatcdFlushRequest {
     int client_fd;
+    int64_t request_started_at_us;
     GArray *targets;
     LatcdResponseV2 response;
 } LatcdFlushRequest;
@@ -332,6 +345,38 @@ static int fail(char *error, size_t error_size, const char *format, ...)
         va_end(arguments);
     }
     return -1;
+}
+
+static bool compile_timing_enabled(void)
+{
+    return getenv("LATCD_COMPILE_TIMING") != NULL;
+}
+
+static int64_t elapsed_ms(int64_t started_at_us)
+{
+    if (!started_at_us) return 0;
+    int64_t elapsed = (g_get_monotonic_time() - started_at_us) / 1000;
+    return elapsed < 0 ? 0 : elapsed;
+}
+
+static void timing_sync_phase(const char *source, uint64_t sequence,
+                              const char *phase, int64_t started_at_us)
+{
+    if (!compile_timing_enabled()) return;
+    fprintf(stderr,
+            "latcd: timing sync_phase source=%s sequence=%" PRIu64
+            " phase=%s wall_ms=%" PRIi64 "\n",
+            source, sequence, phase, elapsed_ms(started_at_us));
+}
+
+static void timing_publish_phase(const char *source, uint64_t sequence,
+                                 const char *phase, int64_t started_at_us)
+{
+    if (!compile_timing_enabled()) return;
+    fprintf(stderr,
+            "latcd: timing publish_phase source=%s sequence=%" PRIu64
+            " phase=%s wall_ms=%" PRIi64 "\n",
+            source, sequence, phase, elapsed_ms(started_at_us));
 }
 
 static int sync_directory(const char *path, char *error, size_t error_size);
@@ -2561,6 +2606,7 @@ static int publish_current_index(const LatcdConfig *config, const char *hex,
                                  bool new_pair,
                                  char *error, size_t error_size)
 {
+    int64_t current_started_at_us = g_get_monotonic_time();
     char *candidate = g_build_filename(config->cache_dir, module_name, NULL);
     int validation = validate_current_replacement(config, hex, candidate,
                                                    info, error, error_size);
@@ -2691,9 +2737,17 @@ static int publish_current_index(const LatcdConfig *config, const char *hex,
     g_free(module_sha256);
     ssize_t written = write(fd, contents->str, contents->len);
     int result = 0;
-    if (written != (ssize_t)contents->len || fchmod(fd, 0444) || fsync(fd)) {
+    if (written != (ssize_t)contents->len || fchmod(fd, 0444)) {
         result = fail(error, error_size, "cannot write current index: %s",
                       strerror(errno));
+    } else {
+        int64_t sync_started_at_us = g_get_monotonic_time();
+        if (fsync(fd)) {
+            result = fail(error, error_size, "cannot sync current index: %s",
+                          strerror(errno));
+        }
+        timing_sync_phase(hex, published_sequence, "manifest_fsync",
+                          sync_started_at_us);
     }
     g_string_free(contents, TRUE);
     if (close(fd) && !result) {
@@ -2701,9 +2755,14 @@ static int publish_current_index(const LatcdConfig *config, const char *hex,
                       strerror(errno));
     }
     char *final = g_strdup_printf("%s/%s.current", config->cache_dir, hex);
-    if (!result && rename(temporary, final)) {
-        result = fail(error, error_size, "cannot publish current index: %s",
-                      strerror(errno));
+    if (!result) {
+        int64_t rename_started_at_us = g_get_monotonic_time();
+        if (rename(temporary, final)) {
+            result = fail(error, error_size, "cannot publish current index: %s",
+                          strerror(errno));
+        }
+        timing_publish_phase(hex, published_sequence, "manifest_rename",
+                             rename_started_at_us);
     }
     if (result) {
         unlink(temporary);
@@ -2711,6 +2770,14 @@ static int publish_current_index(const LatcdConfig *config, const char *hex,
     g_free(final);
     g_free(temporary);
     g_free(temporary_dir);
+    if (!result && compile_timing_enabled()) {
+        fprintf(stderr,
+                "latcd: timing current event=published source=%s "
+                "sequence=%" PRIu64 " wall_ms=%" PRIi64
+                " monotonic_us=%" PRIi64 "\n",
+                hex, published_sequence, elapsed_ms(current_started_at_us),
+                g_get_monotonic_time());
+    }
     return result;
 }
 
@@ -3046,8 +3113,14 @@ static int publish_covered_tbset(const LatcdConfig *config,
             offset += written;
         }
     }
-    if (!stage_failed && (fchmod(fd, 0444) || fsync(fd))) {
+    if (!stage_failed && fchmod(fd, 0444)) {
         stage_failed = true;
+    }
+    if (!stage_failed) {
+        int64_t sync_started_at_us = g_get_monotonic_time();
+        if (fsync(fd)) stage_failed = true;
+        timing_sync_phase(source_hex, published_sequence, "tbset_fsync",
+                          sync_started_at_us);
     }
     if (fd >= 0 && close(fd)) stage_failed = true;
     if (stage_failed) {
@@ -3079,8 +3152,7 @@ static int publish_covered_tbset(const LatcdConfig *config,
     }
     if (strcmp(manifest.tbset, tbset_name)) {
         if (cache_make_room(config, tbset_size, manifest.module, false,
-                            error, sizeof(error)) ||
-            rename(temporary, final_tbset)) {
+                            error, sizeof(error))) {
             if (!error[0]) {
                 fail(error, sizeof(error),
                      "cannot publish complete TB set: %s", strerror(errno));
@@ -3089,13 +3161,26 @@ static int publish_covered_tbset(const LatcdConfig *config,
             pthread_mutex_unlock(&cache_lock);
             goto out;
         }
+        int64_t rename_started_at_us = g_get_monotonic_time();
+        if (rename(temporary, final_tbset)) {
+            fail(error, sizeof(error),
+                 "cannot publish complete TB set: %s", strerror(errno));
+            current_manifest_clear(&manifest);
+            pthread_mutex_unlock(&cache_lock);
+            goto out;
+        }
+        timing_publish_phase(source_hex, published_sequence, "tbset_rename",
+                             rename_started_at_us);
         temporary[0] = '\0';
         tbset_staged = true;
+        int64_t sync_started_at_us = g_get_monotonic_time();
         if (sync_directory(config->cache_dir, error, sizeof(error))) {
             current_manifest_clear(&manifest);
             pthread_mutex_unlock(&cache_lock);
             goto out;
         }
+        timing_sync_phase(source_hex, published_sequence,
+                          "cache_dir_pre_manifest", sync_started_at_us);
         const char *failpoint = getenv("LATCD_TEST_FAIL_BEFORE_MANIFEST");
         if (failpoint && *failpoint && !access(failpoint, F_OK)) {
             unlink(failpoint);
@@ -3115,11 +3200,21 @@ static int publish_covered_tbset(const LatcdConfig *config,
     }
     tbset_staged = false;
     char sync_error[128] = {0};
+    int64_t post_manifest_sync_started_at_us = g_get_monotonic_time();
     if (sync_directory(config->cache_dir, sync_error,
                        sizeof(sync_error))) {
         fprintf(stderr,
                 "latcd: committed covered-TB manifest sync failed: %s\n",
                 sync_error);
+    }
+    timing_sync_phase(source_hex, published_sequence,
+                      "cache_dir_post_manifest",
+                      post_manifest_sync_started_at_us);
+    if (compile_timing_enabled()) {
+        fprintf(stderr,
+                "latcd: timing current event=durable source=%s "
+                "sequence=%" PRIu64 " monotonic_us=%" PRIi64 "\n",
+                source_hex, published_sequence, g_get_monotonic_time());
     }
     char cleanup_error[128] = {0};
     if (cache_make_room(config, 0, "", true, cleanup_error,
@@ -3220,7 +3315,8 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
                             bool static_tbset,
                             const uint8_t digest[32],
                             uint64_t published_sequence,
-                            LatcdResponseV2 *response)
+                            LatcdResponseV2 *response,
+                            LatcdJob *timing_job)
 {
     char error[sizeof(response->message)] = {0};
     char *temporary_dir = g_build_filename(config->cache_dir, ".tmp", NULL);
@@ -3333,11 +3429,20 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
             goto out;
         }
         char sync_error[128] = {0};
+        int64_t sync_started_at_us = g_get_monotonic_time();
         if (sync_directory(config->cache_dir, sync_error,
                            sizeof(sync_error))) {
             fprintf(stderr,
                     "latcd: committed cache-hit manifest sync failed: %s\n",
                     sync_error);
+        }
+        timing_sync_phase(hex, published_sequence, "cache_dir_post_manifest",
+                          sync_started_at_us);
+        if (compile_timing_enabled()) {
+            fprintf(stderr,
+                    "latcd: timing current event=durable source=%s "
+                    "sequence=%" PRIu64 " monotonic_us=%" PRIi64 "\n",
+                    hex, published_sequence, g_get_monotonic_time());
         }
         remove_superseded_generation(config, hex, module_name, native_name,
                                      tbset_name);
@@ -3417,6 +3522,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     }
     close(placeholder);
     unlink(native);
+    if (timing_job) timing_job->compiler_attempts++;
     int compiler_result = run_compiler(config, worker_index, snapshot,
                                        compile_tbset, static_tbset,
                                        base_native, base_module, native,
@@ -3444,6 +3550,11 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
             goto out;
         }
         full_compile_tbset = retained_tbset ? retained_tbset : complete_tbset;
+        if (timing_job) {
+            timing_job->compiler_attempts++;
+            timing_job->compile_retries++;
+            timing_job->full_fallbacks++;
+        }
         compiler_result = run_compiler(config, worker_index, snapshot,
                                        full_compile_tbset, static_tbset,
                                        NULL, NULL, native, module, digest,
@@ -3481,6 +3592,11 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
             goto out;
         }
         full_compile_tbset = retained_tbset ? retained_tbset : complete_tbset;
+        if (timing_job) {
+            timing_job->compiler_attempts++;
+            timing_job->compile_retries++;
+            timing_job->full_fallbacks++;
+        }
         compiler_result = run_compiler(config, worker_index, snapshot,
                                        full_compile_tbset, static_tbset,
                                        NULL, NULL, native, module, digest,
@@ -3512,11 +3628,15 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
              strerror(errno));
         goto out;
     }
-    if (sync_file(module, error, sizeof(error)) ||
-        sync_file(native, error, sizeof(error))) {
-        goto out;
-    }
-    if (getenv("LATCD_COMPILE_TIMING")) {
+    int64_t module_sync_started_at_us = g_get_monotonic_time();
+    if (sync_file(module, error, sizeof(error))) goto out;
+    timing_sync_phase(hex, published_sequence, "module_fsync",
+                      module_sync_started_at_us);
+    int64_t native_sync_started_at_us = g_get_monotonic_time();
+    if (sync_file(native, error, sizeof(error))) goto out;
+    timing_sync_phase(hex, published_sequence, "native_fsync",
+                      native_sync_started_at_us);
+    if (compile_timing_enabled()) {
         fprintf(stderr,
                 "latcd: timing sync source=%s wall_ms=%" PRIi64 "\n",
                 hex, (g_get_monotonic_time() - file_sync_started) / 1000);
@@ -3548,12 +3668,13 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         }
         fprintf(stderr, "latcd: compressed native raw=%" PRIu64
                 " file=%" PRIu64 "\n", identity.raw_size, identity.file_size);
-        if (getenv("LATCD_COMPILE_TIMING")) {
+        if (compile_timing_enabled()) {
             fprintf(stderr,
                     "latcd: timing zstd source=%s wall_ms=%" PRIi64
-                    " raw=%" PRIu64 " file=%" PRIu64 "\n",
+                    " raw=%" PRIu64 " file=%" PRIu64
+                    " sequence=%" PRIu64 "\n",
                     hex, (g_get_monotonic_time() - compression_started) / 1000,
-                    identity.raw_size, identity.file_size);
+                    identity.raw_size, identity.file_size, published_sequence);
         }
     }
     if (complete_tbset) {
@@ -3562,8 +3683,14 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         bool stage_failed = fd < 0;
         if (!stage_failed &&
             (write(fd, tbset_data, tbset_size) != (ssize_t)tbset_size ||
-             fchmod(fd, 0444) || fsync(fd))) {
+             fchmod(fd, 0444))) {
             stage_failed = true;
+        }
+        if (!stage_failed) {
+            int64_t sync_started_at_us = g_get_monotonic_time();
+            if (fsync(fd)) stage_failed = true;
+            timing_sync_phase(hex, published_sequence, "tbset_fsync",
+                              sync_started_at_us);
         }
         if (fd >= 0 && close(fd)) stage_failed = true;
         if (stage_failed) {
@@ -3634,8 +3761,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     /* Drop and persist temporary links before current can reference this
      * generation: the loader requires each published file to have one link. */
     if (unlink(module) || unlink(native_publish) ||
-        (tbset_copy && unlink(tbset_copy)) ||
-        sync_directory(temporary_dir, error, sizeof(error))) {
+        (tbset_copy && unlink(tbset_copy))) {
         if (!error[0]) {
             fail(error, sizeof(error), "cannot retire staged links: %s",
                  strerror(errno));
@@ -3643,16 +3769,26 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         pthread_mutex_unlock(&cache_lock);
         goto out;
     }
+    int64_t temporary_sync_started_at_us = g_get_monotonic_time();
+    if (sync_directory(temporary_dir, error, sizeof(error))) {
+        pthread_mutex_unlock(&cache_lock);
+        goto out;
+    }
+    timing_sync_phase(hex, published_sequence, "temporary_dir_sync",
+                      temporary_sync_started_at_us);
     module[0] = '\0';
     if (native_publish == native) native[0] = '\0';
     else native_publish[0] = '\0';
     if (tbset_copy) {
         tbset_copy[0] = '\0';
     }
+    int64_t cache_sync_started_at_us = g_get_monotonic_time();
     if (sync_directory(config->cache_dir, error, sizeof(error))) {
         pthread_mutex_unlock(&cache_lock);
         goto out;
     }
+    timing_sync_phase(hex, published_sequence, "cache_dir_pre_manifest",
+                      cache_sync_started_at_us);
     const char *failpoint = getenv("LATCD_TEST_FAIL_BEFORE_MANIFEST");
     if (failpoint && *failpoint && !access(failpoint, F_OK)) {
         unlink(failpoint);
@@ -3669,10 +3805,19 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     }
     module_staged = native_staged = tbset_staged = false;
     char sync_error[128] = {0};
+    int64_t post_manifest_sync_started_at_us = g_get_monotonic_time();
     if (sync_directory(config->cache_dir, sync_error,
                        sizeof(sync_error))) {
         fprintf(stderr, "latcd: committed manifest directory sync failed: %s\n",
                 sync_error);
+    }
+    timing_sync_phase(hex, published_sequence, "cache_dir_post_manifest",
+                      post_manifest_sync_started_at_us);
+    if (compile_timing_enabled()) {
+        fprintf(stderr,
+                "latcd: timing current event=durable source=%s "
+                "sequence=%" PRIu64 " monotonic_us=%" PRIi64 "\n",
+                hex, published_sequence, g_get_monotonic_time());
     }
     remove_superseded_generation(config, hex, module_name, native_name,
                                  tbset_name);
@@ -3767,7 +3912,7 @@ static int process_request(const LatcdConfig *config, int source_fd,
                               canonical ? canonical : tbset,
                               static_tbset,
                               response->source_sha256, 0,
-                              response);
+                              response, NULL);
 out:
     if (result && !response->message[0]) {
         g_strlcpy(response->message, error[0] ? error : "unknown error",
@@ -4105,6 +4250,14 @@ static void *compiler_worker(void *opaque)
         write_stats_locked(service);
         job->compile_sequence = job->accepted_sequence;
         job->run_started_at_us = g_get_monotonic_time();
+        job->pipeline_runs++;
+        if (!job->request_arrived_at_us) {
+            job->request_arrived_at_us = job->batch_started_at_us ?
+                job->batch_started_at_us : job->run_started_at_us;
+        }
+        if (!job->eligible_at_us || job->eligible_at_us == INT64_MAX) {
+            job->eligible_at_us = job->run_started_at_us;
+        }
         pthread_mutex_unlock(&service->lock);
         LatcdResponseV2 response = {
             .magic = LATCD_RESPONSE_MAGIC,
@@ -4190,6 +4343,7 @@ static void *compiler_worker(void *opaque)
             measured = tbset_record_count(compile_delta, job->digest);
             delta_keys = measured == UINT64_MAX ? -1 : (int64_t)measured;
         }
+        job->publish_started_at_us = g_get_monotonic_time();
         if (!result && !delta_empty) {
             result = publish_snapshot(service->config, worker->index,
                                       job->snapshot,
@@ -4197,21 +4351,24 @@ static void *compiler_worker(void *opaque)
                                       compile_tbset,
                                       compile_tbset, job->static_tbset,
                                       job->digest,
-                                      job->compile_sequence, &response);
+                                      job->compile_sequence, &response, job);
         } else if (!result) {
             int publish_result = publish_covered_tbset(
                 service->config, compile_tbset, job->digest,
                 job->compile_sequence, &response);
             if (publish_result > 0) {
+                job->covered_fallbacks++;
                 result = publish_snapshot(
                     service->config, worker->index, job->snapshot,
                     compile_tbset, compile_tbset, job->static_tbset,
                     job->digest,
-                    job->compile_sequence, &response);
+                    job->compile_sequence, &response, job);
             } else {
                 result = publish_result;
             }
         }
+        job->publish_finished_at_us = g_get_monotonic_time();
+        job->finished_at_us = job->publish_finished_at_us;
         if (result && response.status == LATCD_STATUS_OK) {
             response.status = LATCD_STATUS_BAD_REQUEST;
             g_strlcpy(response.message, error, sizeof(response.message));
@@ -4221,7 +4378,7 @@ static void *compiler_worker(void *opaque)
         g_free(compile_delta);
         if (stable_tbset) unlink(stable_tbset);
         g_free(stable_tbset);
-        if (getenv("LATCD_COMPILE_TIMING")) {
+        if (compile_timing_enabled()) {
             const char *mode = job->static_tbset ? "static" :
                 (covered_job ? "covered" :
                  (incremental_job ? "incremental" : "initial"));
@@ -4232,11 +4389,39 @@ static void *compiler_worker(void *opaque)
                     "wall_ms=%" PRIi64 " accepted_sequence=%" PRIu64
                     " compile_sequence=%" PRIu64
                     " published_sequence=%" PRIu64
-                    " input_keys=%" PRIi64 " delta_keys=%" PRIi64 "\n",
+                    " input_keys=%" PRIi64 " delta_keys=%" PRIi64
+                    " arrival_us=%" PRIi64 " eligible_us=%" PRIi64
+                    " run_start_us=%" PRIi64 " publish_start_us=%" PRIi64
+                    " publish_finish_us=%" PRIi64 " finished_us=%" PRIi64
+                    " request_to_run_ms=%" PRIi64
+                    " queue_wait_ms=%" PRIi64 " run_ms=%" PRIi64
+                    " publish_ms=%" PRIi64 " total_ms=%" PRIi64
+                    " pipeline_runs=%" PRIu64
+                    " compiler_attempts=%" PRIu64
+                    " compile_retries=%" PRIu64
+                    " full_fallbacks=%" PRIu64
+                    " covered_fallbacks=%" PRIu64
+                    " dirty_merges=%" PRIu64
+                    " dirty_requeues=%" PRIu64 "\n",
                     job->source_key, mode, result ? "failed" : "ok",
-                    (g_get_monotonic_time() - job->run_started_at_us) / 1000,
+                    (job->finished_at_us - job->run_started_at_us) / 1000,
                     job->accepted_sequence, job->compile_sequence,
-                    reported_published_sequence, compile_keys, delta_keys);
+                    reported_published_sequence, compile_keys, delta_keys,
+                    job->request_arrived_at_us, job->eligible_at_us,
+                    job->run_started_at_us, job->publish_started_at_us,
+                    job->publish_finished_at_us, job->finished_at_us,
+                    job->run_started_at_us > job->request_arrived_at_us ?
+                        (job->run_started_at_us - job->request_arrived_at_us) / 1000 : 0,
+                    job->run_started_at_us > job->eligible_at_us ?
+                        (job->run_started_at_us - job->eligible_at_us) / 1000 : 0,
+                    (job->finished_at_us - job->run_started_at_us) / 1000,
+                    (job->publish_finished_at_us - job->publish_started_at_us) / 1000,
+                    job->finished_at_us > job->request_arrived_at_us ?
+                        (job->finished_at_us - job->request_arrived_at_us) / 1000 : 0,
+                    job->pipeline_runs, job->compiler_attempts,
+                    job->compile_retries, job->full_fallbacks,
+                    job->covered_fallbacks, job->dirty_merges,
+                    job->dirty_requeues);
         }
 
         pthread_mutex_lock(&service->lock);
@@ -4278,10 +4463,14 @@ static void *compiler_worker(void *opaque)
         if (!result && job->tbset_canonical && job->dirty) {
             job->running = false;
             job->dirty = false;
+            job->dirty_requeues++;
             job->sequence = service->next_sequence++;
+            int64_t now = g_get_monotonic_time();
             if (job->flush_sequence > job->compile_sequence) {
                 job->ready_at_us = 0;
             }
+            job->eligible_at_us = job->ready_at_us > now ?
+                                  job->ready_at_us : now;
             g_ptr_array_add(service->queue, job);
             service->queued_bytes += job->source_size;
             service->queued++;
@@ -4392,22 +4581,34 @@ static void session_note_source_locked(LatcdSession *session,
 }
 
 static void mark_deferred_source_ready_locked(LatcdService *service,
-                                              const char *source_key)
+                                              const char *source_key,
+                                              uint64_t session_id)
 {
     char key[130];
     snprintf(key, sizeof(key), "%s-tbset", source_key);
     LatcdJob *job = g_hash_table_lookup(service->deferred, key);
-    if (job) job->ready_at_us = 0;
+    if (job) {
+        int64_t now = g_get_monotonic_time();
+        if (job->ready_at_us != 0) job->eligible_at_us = now;
+        job->ready_at_us = 0;
+        if (compile_timing_enabled()) {
+            fprintf(stderr,
+                    "latcd: timing deferred event=ready source=%s "
+                    "session=%016" PRIx64 " monotonic_us=%" PRIi64 "\n",
+                    source_key, session_id, now);
+        }
+    }
 }
 
 static void mark_session_sources_ready_locked(LatcdService *service,
-                                              LatcdSession *session)
+                                              LatcdSession *session,
+                                              uint64_t session_id)
 {
     GHashTableIter iterator;
     gpointer source_key;
     g_hash_table_iter_init(&iterator, session->sources);
     while (g_hash_table_iter_next(&iterator, &source_key, NULL)) {
-        mark_deferred_source_ready_locked(service, source_key);
+        mark_deferred_source_ready_locked(service, source_key, session_id);
     }
 }
 
@@ -4445,6 +4646,14 @@ static int service_session_request_locked(LatcdService *service,
         response->published_sequence = session->closed;
         g_strlcpy(response->message, "session detached",
                   sizeof(response->message));
+        if (compile_timing_enabled()) {
+            fprintf(stderr,
+                    "latcd: timing session event=detach session=%016" PRIx64
+                    " participant=%016" PRIx64 " participants=%u"
+                    " monotonic_us=%" PRIi64 "\n",
+                    request->request_id, request->sequence,
+                    g_hash_table_size(session->participants), now);
+        }
         return 0;
     }
 
@@ -4497,6 +4706,15 @@ static int service_session_request_locked(LatcdService *service,
     snprintf(response->message, sizeof(response->message),
              "session %s: participants=%u", attach ? "attached" : "refreshed",
              g_hash_table_size(session->participants));
+    if (compile_timing_enabled()) {
+        fprintf(stderr,
+                "latcd: timing session event=%s session=%016" PRIx64
+                " participant=%016" PRIx64 " participants=%u"
+                " monotonic_us=%" PRIi64 "\n",
+                attach ? "attach" : "heartbeat", request->request_id,
+                request->sequence, g_hash_table_size(session->participants),
+                now);
+    }
     return 0;
 }
 
@@ -4508,10 +4726,10 @@ static unsigned session_sweep_locked(LatcdService *service, int64_t now)
     int64_t close_us = (int64_t)service->config->session_close_ms * 1000;
     unsigned closed = 0;
     GHashTableIter sessions;
-    gpointer value;
+    gpointer session_key, value;
 
     g_hash_table_iter_init(&sessions, service->sessions);
-    while (g_hash_table_iter_next(&sessions, NULL, &value)) {
+    while (g_hash_table_iter_next(&sessions, &session_key, &value)) {
         LatcdSession *session = value;
         if (session->closed) continue;
         GHashTableIter participants;
@@ -4531,13 +4749,24 @@ static unsigned session_sweep_locked(LatcdService *service, int64_t now)
         }
         session_note_empty_locked(session, now);
         if (now - session->empty_since_us < close_us) continue;
-        mark_session_sources_ready_locked(service, session);
+        mark_session_sources_ready_locked(service, session,
+                                          *(uint64_t *)session_key);
         session->closed = true;
         session->closed_at_us = now;
         service->sessions_active--;
         service->sessions_closed++;
         service->session_close_events++;
         closed++;
+        if (compile_timing_enabled()) {
+            fprintf(stderr,
+                    "latcd: timing session event=close session=%016" PRIx64
+                    " participants=0 close_delay_ms=%" PRIi64
+                    " monotonic_us=%" PRIi64 "\n",
+                    *(uint64_t *)session_key,
+                    session->empty_since_us ?
+                        (now - session->empty_since_us) / 1000 : 0,
+                    now);
+        }
     }
     if (closed) write_stats_locked(service);
     return closed;
@@ -4726,6 +4955,7 @@ static void service_defer_request_locked(
     const char source_key[65], const struct stat *identity, char *snapshot,
     char *tbset, bool tbset_canonical,
     uint64_t source_size, uint64_t accepted_sequence,
+    int64_t request_arrived_at_us, bool tbset_changed,
     const LatcdRequestV2 *request, LatcdResponseV2 *response)
 {
     LatcdSourceState *source_state = source_state_locked(service, source_key);
@@ -4751,6 +4981,8 @@ static void service_defer_request_locked(
         }
         deferred->priority = MAX(deferred->priority, request->priority);
         deferred->ready_at_us = ready ? 0 : INT64_MAX;
+        deferred->eligible_at_us = ready ? g_get_monotonic_time() : INT64_MAX;
+        if (tbset_changed) deferred->dirty_merges++;
         service->deduplicated++;
         unlink(snapshot);
         if (tbset && !tbset_canonical) unlink(tbset);
@@ -4773,6 +5005,9 @@ static void service_defer_request_locked(
         deferred->source_size = source_size;
         deferred->batch_started_at_us = g_get_monotonic_time();
         deferred->ready_at_us = ready ? 0 : INT64_MAX;
+        deferred->request_arrived_at_us = request_arrived_at_us;
+        deferred->eligible_at_us = ready ? deferred->batch_started_at_us :
+                                          INT64_MAX;
         g_hash_table_insert(service->deferred, g_strdup(key), deferred);
         service->deferred_bytes += source_size;
     }
@@ -4788,6 +5023,7 @@ static int service_queue_request(LatcdService *service, int source_fd,
                                  const LatcdRequestV2 *request,
                                  LatcdResponseV2 *response)
 {
+    int64_t request_arrived_at_us = g_get_monotonic_time();
     char error[sizeof(response->message)] = {0};
     char *temporary_dir = g_build_filename(service->config->cache_dir,
                                             ".tmp", NULL);
@@ -4930,7 +5166,7 @@ static int service_queue_request(LatcdService *service, int source_fd,
         service_defer_request_locked(
             service, request->request_id, key, source_key, &identity,
             snapshot, tbset, tbset_canonical, source_size, accepted_sequence,
-            request, response);
+            request_arrived_at_us, tbset_changed, request, response);
         pthread_mutex_unlock(&service->lock);
         return 0;
     }
@@ -4938,6 +5174,7 @@ static int service_queue_request(LatcdService *service, int source_fd,
         LatcdJob *active = g_hash_table_lookup(service->active, key);
         if (tbset_canonical && tbset_changed && active) {
             int64_t now = g_get_monotonic_time();
+            active->dirty_merges++;
             if (active->running) {
                 if (!active->dirty) active->batch_started_at_us = now;
                 active->dirty = true;
@@ -4945,20 +5182,24 @@ static int service_queue_request(LatcdService *service, int source_fd,
             if (active->flush_sequence > (active->running ?
                                           active->compile_sequence : 0)) {
                 active->ready_at_us = 0;
+                active->eligible_at_us = now;
             } else if (service->config->flush_only) {
                 active->ready_at_us = INT64_MAX;
+                active->eligible_at_us = INT64_MAX;
             } else if (!active->running) {
                 int64_t quiet_ready = now + LATCD_BATCH_QUIET_US;
                 int64_t maximum_ready = active->batch_started_at_us +
                                         LATCD_BATCH_MAX_US;
                 active->ready_at_us = quiet_ready < maximum_ready ?
                                       quiet_ready : maximum_ready;
+                active->eligible_at_us = active->ready_at_us;
             } else {
                 int64_t quiet_ready = now + LATCD_BATCH_QUIET_US;
                 int64_t maximum_ready = active->batch_started_at_us +
                                         LATCD_BATCH_MAX_US;
                 active->ready_at_us = quiet_ready < maximum_ready ?
                                       quiet_ready : maximum_ready;
+                active->eligible_at_us = active->ready_at_us;
             }
         }
         if (active && accepted_sequence > active->accepted_sequence) {
@@ -5033,8 +5274,10 @@ static int service_queue_request(LatcdService *service, int source_fd,
     job->accepted_sequence = accepted_sequence;
     job->source_size = source_size;
     job->batch_started_at_us = g_get_monotonic_time();
+    job->request_arrived_at_us = request_arrived_at_us;
     job->ready_at_us = service->config->flush_only ? INT64_MAX :
                        job->batch_started_at_us + LATCD_BATCH_QUIET_US;
+    job->eligible_at_us = job->ready_at_us;
     if (static_tbset) {
         LatcdStaticBarrier *barrier = g_hash_table_lookup(
             service->static_barriers, key);
@@ -5096,10 +5339,14 @@ static bool schedule_one_deferred_locked(LatcdService *service,
         if (deferred->accepted_sequence > active->accepted_sequence) {
             active->accepted_sequence = deferred->accepted_sequence;
             active->dirty = true;
+            active->dirty_merges++;
         }
         active->source_size = MAX(active->source_size, deferred->source_size);
         active->priority = MAX(active->priority, deferred->priority);
-        if (!active->running) active->ready_at_us = 0;
+        if (!active->running) {
+            active->ready_at_us = 0;
+            active->eligible_at_us = g_get_monotonic_time();
+        }
         state->runtime_accepted_sequence = MAX(
             state->runtime_accepted_sequence, deferred->accepted_sequence);
         if (deferred_remove_locked(service, deferred->key, &deferred)) {
@@ -5119,8 +5366,13 @@ static bool schedule_one_deferred_locked(LatcdService *service,
         return false;
     }
     service->deferred_bytes -= deferred->source_size;
+    int64_t now = g_get_monotonic_time();
     deferred->ready_at_us = 0;
-    deferred->batch_started_at_us = g_get_monotonic_time();
+    deferred->eligible_at_us = now;
+    deferred->batch_started_at_us = now;
+    if (!deferred->request_arrived_at_us) {
+        deferred->request_arrived_at_us = now;
+    }
     state->runtime_accepted_sequence = MAX(
         state->runtime_accepted_sequence, deferred->accepted_sequence);
     g_ptr_array_add(service->queue, deferred);
@@ -5422,6 +5674,7 @@ static int prepare_flush_request(LatcdService *service, int source_fd,
     }
     GHashTableIter active_iterator;
     gpointer active_value;
+    int64_t now = g_get_monotonic_time();
     g_hash_table_iter_init(&active_iterator, service->active);
     while (g_hash_table_iter_next(&active_iterator, NULL, &active_value)) {
         LatcdJob *job = active_value;
@@ -5429,6 +5682,7 @@ static int prepare_flush_request(LatcdService *service, int source_fd,
             !strcmp(job->source_key, source_key)) {
             job->flush_sequence = job->accepted_sequence;
             job->ready_at_us = 0;
+            job->eligible_at_us = now;
         }
     }
     if (service->deferred) {
@@ -5441,11 +5695,20 @@ static int prepare_flush_request(LatcdService *service, int source_fd,
             if (request->operation == LATCD_OP_FLUSH_ALL ||
                 !strcmp(job->source_key, source_key)) {
                 job->ready_at_us = 0;
+                job->eligible_at_us = now;
             }
         }
         schedule_ready_deferred_locked(service);
     }
     pthread_cond_broadcast(&service->ready);
+    if (compile_timing_enabled()) {
+        fprintf(stderr,
+                "latcd: timing flush event=request request=%" PRIu64
+                " operation=%u targets=%u accepted_sequence=%" PRIu64
+                " monotonic_us=%" PRIi64 "\n",
+                request->request_id, request->operation, flush->targets->len,
+                response->accepted_sequence, now);
+    }
     pthread_mutex_unlock(&service->lock);
     return 0;
 }
@@ -5496,6 +5759,17 @@ static void finish_flush_requests(LatcdService *service, GPtrArray *pending,
                         "all accepted key sets are published",
             sizeof(response->message));
         if (!disconnected) latcd_send_response(flush->client_fd, response, NULL, 0);
+        if (compile_timing_enabled()) {
+            fprintf(stderr,
+                    "latcd: timing flush event=complete request=%" PRIu64
+                    " status=%d all_published=%d published_sequence=%" PRIu64
+                    " wall_ms=%" PRIi64 " monotonic_us=%" PRIi64 "\n",
+                    response->request_id, response->status,
+                    response->status == LATCD_STATUS_OK,
+                    response->published_sequence,
+                    elapsed_ms(flush->request_started_at_us),
+                    g_get_monotonic_time());
+        }
         g_ptr_array_remove_index_fast(pending, i);
         flush_request_free(flush);
     }
@@ -6134,6 +6408,7 @@ static int run_service(const LatcdConfig *config)
             } else {
                 LatcdFlushRequest *flush = g_new0(LatcdFlushRequest, 1);
                 flush->client_fd = client;
+                flush->request_started_at_us = g_get_monotonic_time();
                 int flags = fcntl(client, F_GETFL);
                 if (flags < 0 || fcntl(client, F_SETFL, flags | O_NONBLOCK)) {
                     response.status = LATCD_STATUS_IO_ERROR;

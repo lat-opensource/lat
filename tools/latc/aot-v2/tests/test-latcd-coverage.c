@@ -503,7 +503,7 @@ static void test_publish_snapshot_compression(const char *compiler)
     setenv("LATCD_COMPILE_TMPDIR", temporary, 1);
     LatcdResponseV2 response = {0};
     g_assert_cmpint(publish_snapshot(&config, 0, module, NULL, NULL,
-        false, digest, 1, &response), ==, 0);
+        false, digest, 1, &response, NULL), ==, 0);
     LatcdCurrentManifest manifest = {0};
     g_assert_cmpint(current_manifest_read(&config, hex, &manifest), ==, 0);
     g_assert_cmpuint(manifest.version, ==, 3);
@@ -712,7 +712,7 @@ static void test_incremental_retention(const char *compiler, unsigned mode)
     g_assert_true(g_file_get_contents(manifest, &before, NULL, NULL));
     LatcdResponseV2 response = {0};
     int result = publish_snapshot(&config, 0, source, delta, input, false,
-                                  digest, 7, &response);
+                                  digest, 7, &response, NULL);
     g_assert_true(g_file_get_contents(manifest, &after, NULL, NULL));
     if (!mode || mode == 4 || mode == 5) {
         if (result) g_printerr("large incremental: %s\n", response.message);
@@ -1003,7 +1003,7 @@ int main(int argc, char **argv)
     g_assert_true(g_file_set_contents(hit_tbset, input_data, input_size, NULL));
     LatcdResponseV2 response = {0};
     g_assert_cmpint(publish_snapshot(&config, 0, "unused-snapshot", input,
-        input, false, digest, 2, &response), ==, -1);
+        input, false, digest, 2, &response, NULL), ==, -1);
     g_assert_nonnull(strstr(response.message, "replacement loses module coverage"));
     g_assert_true(g_file_get_contents(manifest, &after, NULL, NULL));
     g_assert_cmpstr(before, ==, after);
@@ -1048,7 +1048,7 @@ int main(int argc, char **argv)
     setenv("LATCD_COMPILE_TMPDIR", g_get_tmp_dir(), 1);
     memset(&response, 0, sizeof(response));
     g_assert_cmpint(publish_snapshot(&config, 0, new_path, NULL, NULL,
-        false, digest, 3, &response), ==, -1);
+        false, digest, 3, &response, NULL), ==, -1);
     if (!strstr(response.message, "injected failure"))
         g_printerr("unexpected publish failure: %s\n", response.message);
     g_assert_nonnull(strstr(response.message, "injected failure"));
@@ -1078,7 +1078,7 @@ int main(int argc, char **argv)
     g_assert_true(g_file_set_contents(hit_native, "native", 6, NULL));
     g_assert_true(g_file_set_contents(hit_tbset, input_data, input_size, NULL));
     g_assert_cmpint(publish_snapshot(&config, 0, new_path, input, input,
-        false, digest, 4, &response), ==, -1);
+        false, digest, 4, &response, NULL), ==, -1);
     g_assert_cmpint(response.status, ==, LATCD_STATUS_INVALID_MODULE);
     g_assert_nonnull(strstr(response.message, "not fully covered"));
     g_assert_true(g_file_get_contents(manifest, &after, NULL, NULL));
@@ -1101,7 +1101,7 @@ int main(int argc, char **argv)
     if (!child) {
         crash_after_manifest = true;
         publish_snapshot(&config, 0, new_path, NULL, NULL,
-                          false, digest, 5, &response);
+                          false, digest, 5, &response, NULL);
         _exit(99);
     }
     int child_status = 0;
@@ -1118,7 +1118,7 @@ int main(int argc, char **argv)
     g_assert_cmpuint(committed_status.st_nlink, ==, 1);
     g_assert_true(cached_module_inspect(committed_module, digest, &info));
     g_assert_cmpint(publish_snapshot(&config, 0, new_path, NULL, NULL,
-        false, digest, 6, &response), ==, 0);
+        false, digest, 6, &response, NULL), ==, 0);
     LatcdCurrentManifest restarted = {0};
     g_assert_cmpint(current_manifest_read(&config, hex, &restarted), ==, 0);
     g_assert_cmpstr(restarted.module, ==, committed.module);

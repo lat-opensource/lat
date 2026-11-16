@@ -576,6 +576,27 @@ not wait for an acknowledgement or compilation. `compiler_submissions` means
 the packet reached the Unix socket; daemon counters and cache files report the
 final result.
 
+Set `LATCD_COMPILE_TIMING=1` on `latcd` to emit source-tagged job lifecycle,
+session/deferred/flush/current events, compiler phase records, per-layer sync
+records, and pipeline/dirty/retry/fallback counters. Timing-disabled behavior
+is unchanged. Summarize daemon output and, optionally, the runner report with:
+
+```sh
+python3 tools/latc/scripts/summarize-cache-generation-timing.py \
+  latcd.stderr runner.stderr > cache-generation-timing.json
+```
+
+Job records include request-to-run and ready-to-run queue time, run, publish,
+and arrival-to-finish total time. Compiler phase records remain source-tagged
+for native export, merge, emit, module/link and validation. Sync records
+separate module, native, tbset, manifest, temporary-directory and cache-directory
+fsync; zstd remains a distinct phase. The optional runner log contributes
+runtime compiler submissions, JIT fallbacks, dispatch misses and process-exit
+events to the same JSON result. The report also counts observed `AOT worker`
+indices; when every index has one record per compiler invocation, their number
+is the effective per-job source translation thread count rather than merely the
+requested environment value.
+
 The module contains instruction-level Host-PC to guest-PC records in
 `.rodata.lat.map`. The runner publishes every supported native-image TB,
 restores x86 state from those records on a Host signal, and puts direct Host

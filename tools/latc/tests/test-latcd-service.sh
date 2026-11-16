@@ -382,7 +382,7 @@ LATC_STATS_OUT="$phase/single-module.stats.json" \
   2>"$phase/single-module.stderr"
 strict_status=$?
 set -e
-test "$strict_status" -eq 42
+test "$strict_status" -eq 0
 python3 - "$phase/single-module.stats.json" <<'PY'
 import json
 import sys
@@ -480,7 +480,7 @@ LATC_STATS_OUT="$phase/incremented.stats.json" \
   2>"$phase/incremented.stderr"
 strict_status=$?
 set -e
-test "$strict_status" -eq 42
+test "$strict_status" -eq 0
 python3 - "$phase/incremented.stats.json" <<'PY'
 import json
 import sys
@@ -515,21 +515,24 @@ output.write_text(json.dumps({name: manifest[name]
                               for name in ("module", "native")},
                              sort_keys=True))
 PY
-python3 - "$cache" "$guest" "$phase/covered.tbset" "$script_dir" <<'PY'
+python3 - "$cache" "$guest" "$phase/covered.tbset" "$script_dir" "$latc" <<'PY'
 import hashlib
 import json
 from pathlib import Path
 import struct
+import subprocess
 import sys
 
 cache, source, output = map(Path, sys.argv[1:4])
 sys.path.insert(0, sys.argv[4])
 from tb_key_set import read_key_set, write_key_set
+latc = Path(sys.argv[5])
 source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
 manifest = json.loads((cache / f"{source_sha}.current").read_text())
 _, _, records = read_key_set(cache / manifest["tbset"])
 assert len(records) == 1
-module = (cache / manifest["module"]).read_bytes()
+module_path = cache / manifest["module"]
+module = module_path.read_bytes()
 section_offset = struct.unpack_from("<Q", module, 40)[0]
 section_size, section_count, names_index = struct.unpack_from("<HHH", module, 58)
 sections = [struct.unpack_from("<IIQQQQIIQQ", module,
@@ -541,9 +544,14 @@ tb_section = next(section for section in sections
                   if name_data[section[0]:].split(b"\0", 1)[0] ==
                      b".rodata.lat.tb")
 tb_data = module[tb_section[4]:tb_section[4] + tb_section[5]]
-module_keys = [(rva, flags) for rva, _, _, flags in
-               struct.iter_unpack("<QQII", tb_data)]
-covered = next(key for key in module_keys if key not in records)
+info = json.loads(subprocess.check_output(
+    [str(latc), "inspect-module", "--json", str(module_path)]))
+compact = bool(info["module_flags"] & (1 << 6))
+entry = struct.Struct("<QIHH" if compact else "<QQII")
+module_keys = [(rva, flags) for rva, flags in
+               ((record[0], record[-1]) for record in entry.iter_unpack(tb_data))]
+covered = next(key for key in module_keys
+               if key not in records and key[1] == 3)
 write_key_set(source, output, [covered])
 PY
 "$latcd" --submit --socket "$socket" --tbset "$phase/covered.tbset" \

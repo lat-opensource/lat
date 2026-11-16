@@ -375,10 +375,11 @@ static bool session_refresh_once(void)
     if (!result && getenv(LATX_AOT_V2_TRACE_SESSION_ENV)) {
         fprintf(stderr,
                 "latx: AOT v2 session %s session=%016llx "
-                "participant=%016llx\n",
+                "participant=%016llx monotonic_us=%" G_GINT64_FORMAT "\n",
                 heartbeat ? "heartbeat" : "attach",
                 (unsigned long long)current_session,
-                (unsigned long long)current_participant);
+                (unsigned long long)current_participant,
+                g_get_monotonic_time());
     }
     if (!result && current_active) {
         atomic_store_explicit(&session_last_refresh_us,
@@ -486,9 +487,11 @@ static void session_initialize(void)
     if (getenv(LATX_AOT_V2_TRACE_SESSION_ENV)) {
         fprintf(stderr,
                 "latx: AOT v2 session initialize inherited=%d "
-                "session=%016llx participant=%016llx\n",
+                "session=%016llx participant=%016llx monotonic_us=%"
+                G_GINT64_FORMAT "\n",
                 inherited, (unsigned long long)session_id,
-                (unsigned long long)session_participant_id);
+                (unsigned long long)session_participant_id,
+                g_get_monotonic_time());
     }
     if (!session_heartbeat_deferred()) {
         session_start_heartbeat_thread();
@@ -511,6 +514,7 @@ static void session_fork_child(void)
 
 void latc_aot_v2_session_detach(void)
 {
+    int64_t detach_started_at_us = g_get_monotonic_time();
 #ifndef CONFIG_LOONGARCH_NEW_WORLD
     submit_runtime_tbsets();
 #endif
@@ -538,6 +542,16 @@ void latc_aot_v2_session_detach(void)
     atomic_store_explicit(&session_attached, false, memory_order_release);
     atomic_store_explicit(&session_last_refresh_us, 0, memory_order_release);
     pthread_mutex_unlock(&session_rpc_lock);
+    if (getenv(LATX_AOT_V2_TRACE_SESSION_ENV)) {
+        fprintf(stderr,
+                "latx: AOT v2 session event=exit session=%016llx "
+                "participant=%016llx wall_ms=%" G_GINT64_FORMAT
+                " monotonic_us=%" G_GINT64_FORMAT "\n",
+                (unsigned long long)session_id,
+                (unsigned long long)session_participant_id,
+                (g_get_monotonic_time() - detach_started_at_us) / 1000,
+                g_get_monotonic_time());
+    }
 }
 
 static bool session_env_reserved(const char *entry)
