@@ -190,6 +190,8 @@ typedef struct LatAotV2PeSourceMapping {
 static LatAotV2PeSourceMapping *pe_source_mappings;
 static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
                                      uint32_t cflags);
+static bool pe_source_has_active_instance_locked(
+    const LatAotV2PeSourceMapping *source);
 static void sync_pe_manifest(uint64_t guest_pc, bool filter_pc);
 static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source);
 static bool collect_live_pe_exec_ranges_locked(
@@ -4098,7 +4100,16 @@ static int retry_register_pe_source_for_pc(uint64_t guest_pc, uint32_t cflags)
                 break;
             }
         }
-        if (!contains_pc || !mapped_pe_bytes_match(source)) {
+        if (!contains_pc) {
+            continue;
+        }
+        /* A missing TB should remain a cheap JIT fallback. Mapping changes
+         * invalidate the active instance before another full byte check.
+         */
+        if (pe_source_has_active_instance_locked(source)) {
+            break;
+        }
+        if (!mapped_pe_bytes_match(source)) {
             continue;
         }
         result = register_pe_source_locked(source, cflags);
@@ -4155,6 +4166,39 @@ static int reject_pe_registration(const LatAotV2PeSourceMapping *source,
     return 0;
 }
 
+static bool pe_source_has_active_instance_locked(
+    const LatAotV2PeSourceMapping *source)
+{
+    const LatGuestPeInfoV2 *info = &source->info;
+
+    if (!info->exec_range_count) {
+        return false;
+    }
+    for (LatAotV2RuntimeInstance *runtime = runtime_instances; runtime;
+         runtime = runtime->next) {
+        LatAotV2RuntimeModule *module = runtime->runtime_module;
+        if (!module || !module->pe_config ||
+            memcmp(module->loaded.note.source_sha256,
+                   info->source_sha256, 32) ||
+            !atomic_load_explicit(&runtime->instance.active,
+                                  memory_order_acquire)) {
+            continue;
+        }
+        for (uint16_t i = 0; i < info->exec_range_count; i++) {
+            for (uint32_t j = 0;
+                 j < runtime->instance.exec_range_count; j++) {
+                if (info->exec_ranges[i].begin <
+                        runtime->instance.exec_ranges[j].end &&
+                    info->exec_ranges[i].end >
+                        runtime->instance.exec_ranges[j].begin) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
                                      uint32_t cflags)
 {
@@ -4197,15 +4241,8 @@ static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
         info->guest_base != info->preferred_base) {
         return reject_pe_registration(source, "fixed-base-mismatch");
     }
-    for (LatAotV2RuntimeInstance *runtime = runtime_instances; runtime;
-         runtime = runtime->next) {
-        if (runtime->runtime_module == module &&
-            runtime->instance.guest_begin ==
-                info->exec_ranges[0].begin &&
-            atomic_load_explicit(&runtime->instance.active,
-                                  memory_order_acquire)) {
-            return reject_pe_registration(source, "already-registered");
-        }
+    if (pe_source_has_active_instance_locked(source)) {
+        return reject_pe_registration(source, "already-registered");
     }
     if (!pe_module_config_matches(module, thread_cpu, cflags,
                                   info->preferred_base)) {
