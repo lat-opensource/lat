@@ -597,6 +597,40 @@ indices; when every index has one record per compiler invocation, their number
 is the effective per-job source translation thread count rather than merely the
 requested environment value.
 
+After a runner session closes, the queued source set is scheduled as a finite
+batch. Priority remains authoritative. At equal priority, interactive requests
+stay ahead of batch work, and batch jobs use descending known work size
+(`max(source bytes, tbset bytes)`) with oldest sequence as the tie-breaker. This
+keeps the largest source from becoming an avoidable tail while preserving
+same-source serialization and queue limits. Timing records include the selected
+daemon worker, batch flag, work score, source bytes and effective compiler
+thread count.
+
+When a running batch source has at least four times the work score of another
+ready source, the dominated competing job is limited to one source translation
+thread, runs at `nice=10`, and uses the Linux idle I/O class while the dominant
+job retains the normal per-worker cap and normal CPU/I/O priority. The second
+daemon worker stays active for opportunistic progress, but cannot consume the
+same host-wide translation parallelism as the dominant job. The limit is
+recomputed on each dispatch, so normal caps resume when the dominant job
+finishes.
+
+When a closed batch contains only one ready source, the daemon combines the
+otherwise idle worker budgets into that source, up to eight translation
+threads. Running jobs reserve their effective thread counts, and every dispatch
+is capped by the online CPU count, so a late source can never oversubscribe the
+host. Once more than one source is ready, normal per-worker caps and the
+dominance rule above apply.
+
+When `LATCD_EXCLUSIVE_WORK_BYTES` is explicitly set, a batch candidate at or
+above that size and at least four times larger than the next same-priority job
+gets an exclusive compile slot while the other daemon worker remains idle. Its
+source translator remains subject to the normal per-worker thread cap (four
+threads with two workers on eight online CPUs). The reservation survives dirty
+requeue and is released only after the final publish or failure. This is
+disabled by default because SMT contention can outweigh the idle-worker cost;
+normal batches retain daemon-worker parallelism and the per-worker thread cap.
+
 The module contains instruction-level Host-PC to guest-PC records in
 `.rodata.lat.map`. The runner publishes every supported native-image TB,
 restores x86 state from those records on a Host signal, and puts direct Host

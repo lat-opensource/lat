@@ -151,8 +151,10 @@ static pthread_mutex_t tbset_lock = PTHREAD_MUTEX_INITIALIZER;
 static GHashTable *pe_miss_trace_seen;
 static pthread_mutex_t submission_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t submission_control_lock = PTHREAD_MUTEX_INITIALIZER;
+#ifdef CONFIG_LOONGARCH_NEW_WORLD
 static pthread_cond_t submission_control_cond = PTHREAD_COND_INITIALIZER;
 static uint64_t submission_generation;
+#endif
 static bool submission_thread_started;
 static int strict_submission_pid;
 static unsigned strict_submission_count;
@@ -2614,6 +2616,7 @@ static bool submit_runtime_tbsets(void)
     return submitted;
 }
 
+#ifdef CONFIG_LOONGARCH_NEW_WORLD
 static void *runtime_tbset_submission_thread(void *opaque)
 {
     (void)opaque;
@@ -2681,6 +2684,7 @@ static void *runtime_tbset_submission_thread(void *opaque)
     }
     return NULL;
 }
+#endif
 
 static void schedule_runtime_tbset_submission(void)
 {

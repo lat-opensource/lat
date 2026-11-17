@@ -12,7 +12,8 @@ ASSIGNMENT = re.compile(r"(?P<key>[a-z0-9_]+)=(?P<value>[^\s]+)")
 COMPILER = re.compile(
     r"latcd: timing compiler source=(?P<source>[0-9a-f]{64}) "
     r"mode=(?P<mode>\S+) status=(?P<status>\S+) wall_ms=(?P<wall>-?\d+) "
-    r"maxrss_kib=(?P<rss>\d+) keys=(?P<keys>-?\d+)")
+    r"maxrss_kib=(?P<rss>\d+) keys=(?P<keys>-?\d+)"
+    r"(?: threads=(?P<threads>\d+))?")
 JOB = re.compile(
     r"latcd: timing job source=(?P<source>[0-9a-f]{64}) "
     r"mode=(?P<mode>\S+) status=(?P<status>\S+) wall_ms=(?P<wall>-?\d+) "
@@ -30,7 +31,8 @@ SYNC_PHASE = re.compile(
 PUBLISH_PHASE = re.compile(
     r"latcd: timing publish_phase (?P<body>.*)")
 TIMING_EVENT = re.compile(
-    r"latcd: timing (?P<kind>session|deferred|flush|current) (?P<body>.*)")
+    r"latcd: timing "
+    r"(?P<kind>session|deferred|flush|current|scheduler) (?P<body>.*)")
 RUNTIME_STATS = re.compile(
     r"latx: AOT v2 runtime stats (?P<body>.*)")
 RUNNER_EXIT = re.compile(
@@ -78,7 +80,8 @@ def append_phase(record, phase, value):
 def parse(path):
     sources = {}
     discovery = []
-    events = {"session": [], "deferred": [], "flush": [], "current": []}
+    events = {"session": [], "deferred": [], "flush": [], "current": [],
+              "scheduler": []}
     workers = {}
     with open(path, encoding="utf-8", errors="replace") as stream:
         for line in stream:
@@ -91,6 +94,8 @@ def parse(path):
                     "wall_ms": int(match["wall"]),
                     "maxrss_kib": int(match["rss"]),
                     "keys": int(match["keys"]),
+                    "threads": (int(match["threads"])
+                                if match["threads"] is not None else None),
                 })
                 continue
             match = JOB.search(line)
@@ -112,8 +117,10 @@ def parse(path):
                     "publish_start_us", "publish_finish_us", "finished_us",
                     "request_to_run_ms", "queue_wait_ms", "run_ms",
                     "publish_ms", "total_ms", "pipeline_runs",
+                    "initial_runs", "incremental_runs", "zero_delta_runs",
                     "compiler_attempts", "compile_retries", "full_fallbacks",
                     "covered_fallbacks", "dirty_merges", "dirty_requeues",
+                    "source_bytes", "batch", "exclusive", "work_score",
                 ):
                     job[field] = integer_assignment(values, field)
                 rec["jobs"].append(job)
@@ -193,6 +200,12 @@ def summarize(parsed):
             "compiler_modes": sorted({item["mode"] for item in compiler}),
             "compiler_failures": sum(item["status"] != "ok" for item in compiler),
             "compiler_wall_ms": sum(item["wall_ms"] for item in compiler),
+            "compiler_threads": sorted({
+                item["threads"] for item in compiler
+                if item.get("threads") is not None
+            }),
+            "compiler_thread_observations": sum(
+                item.get("threads") is not None for item in compiler),
             "maxrss_kib": max((item["maxrss_kib"] for item in compiler),
                               default=0),
             "job_runs": len(jobs),
@@ -208,6 +221,12 @@ def summarize(parsed):
             "total_wall_ms": sum(item.get("total_ms") or 0 for item in jobs),
             "pipeline_runs_reported": max(
                 (item.get("pipeline_runs") or 0 for item in jobs), default=0),
+            "initial_runs_reported": max(
+                (item.get("initial_runs") or 0 for item in jobs), default=0),
+            "incremental_runs_reported": max(
+                (item.get("incremental_runs") or 0 for item in jobs), default=0),
+            "zero_delta_runs_reported": max(
+                (item.get("zero_delta_runs") or 0 for item in jobs), default=0),
             "compiler_attempts_reported": max(
                 (item.get("compiler_attempts") or 0 for item in jobs), default=0),
             "compile_retries_reported": max(
@@ -220,6 +239,13 @@ def summarize(parsed):
                 (item.get("dirty_merges") or 0 for item in jobs), default=0),
             "dirty_requeues_reported": max(
                 (item.get("dirty_requeues") or 0 for item in jobs), default=0),
+            "source_bytes": max(
+                (item.get("source_bytes") or 0 for item in jobs), default=0),
+            "batch_runs": sum(bool(item.get("batch")) for item in jobs),
+            "exclusive_runs": sum(
+                bool(item.get("exclusive")) for item in jobs),
+            "work_score": max(
+                (item.get("work_score") or 0 for item in jobs), default=0),
             "input_keys": max((item["input_keys"] for item in jobs), default=0),
             "delta_keys": sum(item["delta_keys"] for item in jobs),
             "zstd_runs": len(rec["zstd"]),

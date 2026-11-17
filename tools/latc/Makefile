@@ -48,7 +48,8 @@ FORMAT_OBJ := $(BUILD)/format/bundle.o
 		test-aot-v2-dynamic-semantics test-aot-v2-invalidation \
 test-aot-v2-fork test-aot-v2-session-lifecycle \
 test-aot-v2-deferred-compile test-latcd-once \
-		test-latcd-service test-latcd-runner test-aot-v2-real-app test-aot-v2-m4 \
+		test-latcd-service test-latcd-scheduler test-latcd-pipeline test-latcd-runner \
+		test-aot-v2-real-app test-aot-v2-m4 \
 		test-aot-v2-complex-apps test-aot-v2-complex-performance \
 		test-aot-v2-sanitize test-aot-v2-tsan test-aot-v2-libfuzzer \
 		test-aot-v2-source-sync test-prepare-runner-source \
@@ -1549,6 +1550,18 @@ test-latcd-async-flush:
 	python3 tests/test-latcd-async-flush.py "$(INSTALL_PREFIX)" "$(X86_GUEST)" "$(WORK)-deferred" --deferred
 	python3 tests/test-latcd-async-flush.py "$(INSTALL_PREFIX)" "$(X86_GUEST)" "$(WORK)-static-failure" --static-failure
 	python3 tests/test-latcd-async-flush.py "$(INSTALL_PREFIX)" "$(X86_GUEST)" "$(WORK)-static-duplicate" --static-duplicate
+
+.PHONY: test-latcd-scheduler
+test-latcd-scheduler:
+	@test -n "$(INSTALL_PREFIX)" -a -n "$(X86_GUEST)" -a -n "$(WORK)" || \
+	  { echo "usage: make test-latcd-scheduler INSTALL_PREFIX=... X86_GUEST=... WORK=..."; exit 2; }
+	python3 tests/test-latcd-scheduler.py "$(INSTALL_PREFIX)" "$(X86_GUEST)" "$(WORK)"
+
+.PHONY: test-latcd-pipeline
+test-latcd-pipeline:
+	@test -n "$(INSTALL_PREFIX)" -a -n "$(X86_GUEST)" -a -n "$(WORK)" || \
+	  { echo "usage: make test-latcd-pipeline INSTALL_PREFIX=... X86_GUEST=... WORK=..."; exit 2; }
+	python3 tests/test-latcd-pipeline.py "$(INSTALL_PREFIX)" "$(X86_GUEST)" "$(WORK)"
 
 sync-aot-v2-sources:
 	python3 scripts/sync-aot-v2-sources.py

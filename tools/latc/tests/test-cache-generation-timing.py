@@ -19,9 +19,10 @@ LOG = f"""
 latc: compile timing source={SOURCE} plan_ms=10
 latc: compile timing source={SOURCE} translation_shards_ms=30
 latc: compile timing source={SOURCE} aot_prepare_ms=4 native_export_ms=20
-latcd: timing compiler source={SOURCE} mode=initial status=ok wall_ms=100 maxrss_kib=1024 keys=10
-latcd: timing compiler source={SOURCE} mode=incremental status=ok wall_ms=50 maxrss_kib=2048 keys=5
-latcd: timing job source={SOURCE} mode=incremental status=ok wall_ms=75 accepted_sequence=2 compile_sequence=2 published_sequence=2 input_keys=20 delta_keys=5 arrival_us=100 eligible_us=200 run_start_us=350 publish_start_us=400 publish_finish_us=460 finished_us=470 request_to_run_ms=0 queue_wait_ms=0 run_ms=1 publish_ms=1 total_ms=1 pipeline_runs=1 compiler_attempts=1 compile_retries=0 full_fallbacks=0 covered_fallbacks=0 dirty_merges=2 dirty_requeues=1
+latcd: timing compiler source={SOURCE} mode=initial status=ok wall_ms=100 maxrss_kib=1024 keys=10 threads=4
+latcd: timing compiler source={SOURCE} mode=incremental status=ok wall_ms=50 maxrss_kib=2048 keys=5 threads=4
+latcd: timing job source={SOURCE} mode=incremental status=ok wall_ms=75 accepted_sequence=2 compile_sequence=2 published_sequence=2 input_keys=20 delta_keys=5 source_bytes=4096 batch=1 exclusive=0 work_score=8192 arrival_us=100 eligible_us=200 run_start_us=350 publish_start_us=400 publish_finish_us=460 finished_us=470 request_to_run_ms=0 queue_wait_ms=0 run_ms=1 publish_ms=1 total_ms=1 pipeline_runs=2 initial_runs=1 incremental_runs=1 zero_delta_runs=0 compiler_attempts=1 compile_retries=0 full_fallbacks=0 covered_fallbacks=0 dirty_merges=2 dirty_requeues=1
+latcd: timing scheduler event=start source={SOURCE} worker=0 batch=1 exclusive=0 work_score=8192 queue_wait_ms=0
 latcd: timing zstd source={SOURCE} wall_ms=7 raw=1000 file=200
 latcd: timing sync source={SOURCE} wall_ms=3
 latcd: timing sync_phase source={SOURCE} sequence=2 phase=module_fsync wall_ms=2
@@ -64,6 +65,8 @@ source = result["sources"][SOURCE]
 assert source["compiler_runs"] == 2
 assert source["duplicate_compiler_runs"] == 1
 assert source["compiler_wall_ms"] == 150
+assert source["compiler_threads"] == [4]
+assert source["compiler_thread_observations"] == 2
 assert source["maxrss_kib"] == 2048
 assert source["input_keys"] == 20
 assert source["delta_keys"] == 5
@@ -71,10 +74,17 @@ assert source["pipeline_executions"] == 1
 assert source["request_to_run_ms"] == 0
 assert source["publish_wall_ms"] == 1
 assert source["total_wall_ms"] == 1
-assert source["pipeline_runs_reported"] == 1
+assert source["pipeline_runs_reported"] == 2
+assert source["initial_runs_reported"] == 1
+assert source["incremental_runs_reported"] == 1
+assert source["zero_delta_runs_reported"] == 0
 assert source["compiler_attempts_reported"] == 1
 assert source["dirty_merges_reported"] == 2
 assert source["dirty_requeues_reported"] == 1
+assert source["source_bytes"] == 4096
+assert source["batch_runs"] == 1
+assert source["exclusive_runs"] == 0
+assert source["work_score"] == 8192
 assert source["duplicate_stage_runs"] == 1
 assert source["phases_ms"]["plan"]["sum"] == 10
 assert source["phases_ms"]["translation_shards"]["sum"] == 30
@@ -92,6 +102,7 @@ assert result["events"]["deferred"][0]["event"] == "ready"
 assert result["events"]["flush"][0]["event"] == "request"
 assert result["events"]["flush"][1]["event"] == "complete"
 assert result["events"]["current"][0]["event"] == "published"
+assert result["events"]["scheduler"][0]["worker"] == "0"
 assert result["workers"] == {"indices": {"0": 1, "1": 1}, "records": 2}
 assert result["sources"][OTHER]["job_failures"] == 1
 with tempfile.NamedTemporaryFile("w", encoding="utf-8") as stream:

@@ -30,6 +30,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -66,6 +67,11 @@ static long superseded_grace_seconds(void);
 #define LATCD_DEFAULT_OPEN_FILES 256u
 #define LATCD_BATCH_QUIET_US (INT64_C(100) * 1000)
 #define LATCD_BATCH_MAX_US (INT64_C(500) * 1000)
+#define LATCD_EXCLUSIVE_DEFAULT_BYTES UINT64_MAX
+#define LATCD_EXCLUSIVE_WORK_RATIO 4u
+#define LATCD_DOMINANT_WORK_RATIO 4u
+#define LATCD_COMPETING_THREADS 1u
+#define LATCD_COMPETING_NICE 10
 #define LATCD_SUPERSEDED_DIRNAME ".superseded"
 #define LATCD_NATIVE_ZSTD_SUFFIX ".native.zst"
 #define LATCD_NATIVE_ZSTD_VERSION 1u
@@ -176,6 +182,9 @@ typedef struct LatcdJob {
     bool static_tbset;
     bool running;
     bool dirty;
+    bool batch;
+    bool exclusive;
+    bool competing;
     char key[130];
     char source_key[65];
     uint8_t digest[32];
@@ -185,6 +194,8 @@ typedef struct LatcdJob {
     uint64_t compile_sequence;
     uint64_t flush_sequence;
     uint64_t source_size;
+    uint64_t work_score;
+    uint32_t compiler_threads;
     int64_t batch_started_at_us;
     int64_t ready_at_us;
     int64_t request_arrived_at_us;
@@ -194,6 +205,9 @@ typedef struct LatcdJob {
     int64_t publish_finished_at_us;
     int64_t finished_at_us;
     uint64_t pipeline_runs;
+    uint64_t initial_runs;
+    uint64_t incremental_runs;
+    uint64_t zero_delta_runs;
     uint64_t compiler_attempts;
     uint64_t compile_retries;
     uint64_t full_fallbacks;
@@ -278,6 +292,7 @@ typedef struct LatcdService {
     uint64_t sessions_active;
     uint64_t sessions_closed;
     uint64_t deferred_bytes;
+    uint32_t exclusive_worker;
 } LatcdService;
 
 typedef struct LatcdWorker {
@@ -1212,7 +1227,28 @@ static uint64_t tbset_record_count(const char *path,
     return count;
 }
 
+static uint32_t compiler_thread_count(const LatcdConfig *config,
+                                      const char *tbset)
+{
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t count = online > 0 ? (uint32_t)online : 1u;
+    count = MAX(1u, MIN(8u, count / config->workers));
+    struct stat tbset_status;
+    if (count == 1 && tbset && !stat(tbset, &tbset_status) &&
+        tbset_status.st_size >= 512 * 1024) {
+        count = 2;
+    }
+    return count;
+}
+
+static uint32_t online_cpu_count(void)
+{
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    return online > 0 ? (uint32_t)online : 1u;
+}
+
 static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
+                        uint32_t compiler_threads, bool competing,
                         const char *source, const char *tbset,
                         bool static_tbset,
                         const char *base_native, const char *base_module,
@@ -1262,14 +1298,18 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     const char *allow_zero_eflags_stub =
         getenv("LATC_AOT_ALLOW_ZERO_EFLAGS_STUB") ?
         "LATC_AOT_ALLOW_ZERO_EFLAGS_STUB=1" : NULL;
-    long online = sysconf(_SC_NPROCESSORS_ONLN);
-    uint32_t aot_thread_count = online > 0 ?
-        MAX(1u, MIN(8u, (uint32_t)online / config->workers)) : 1u;
-    struct stat tbset_status;
-    if (aot_thread_count == 1 && tbset &&
-        !stat(tbset, &tbset_status) &&
-        tbset_status.st_size >= 512 * 1024) {
-        aot_thread_count = 2;
+    uint32_t aot_thread_count = compiler_thread_count(config, tbset);
+    if (compiler_threads) {
+        aot_thread_count = compiler_threads;
+    }
+    struct stat source_status;
+    bool parallel_shards = !pe && !base_native && !base_module && !static_tbset &&
+        aot_thread_count >= 2 && !stat(source, &source_status) &&
+        source_status.st_size >= INT64_C(64) * 1024 * 1024;
+    const char *shard_jobs = NULL;
+    if (parallel_shards) {
+        aot_thread_count = MAX(1u, aot_thread_count / 2u);
+        shard_jobs = "LATC_NATIVE_SHARD_JOBS=2";
     }
     char *aot_threads = g_strdup_printf("LATC_AOT_THREADS=%u",
                                          aot_thread_count);
@@ -1303,7 +1343,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         g_strdup_printf("LATC_SCRIPT_DIR=%s", script_dir) : NULL;
     const char *disable_local_dispatch =
         getenv("LATC_DISABLE_LOCAL_DISPATCH");
-    const char *environment[20];
+    const char *environment[22];
     size_t environment_count = 0;
     environment[environment_count++] = "PATH=/usr/bin:/bin";
     environment[environment_count++] = "LANG=C";
@@ -1321,6 +1361,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (allow_zero_eflags_stub) {
         environment[environment_count++] = allow_zero_eflags_stub;
     }
+    if (shard_jobs) environment[environment_count++] = shard_jobs;
     environment[environment_count++] = closure_environment;
     environment[environment_count++] = selection_environment;
     if (pe_config_environment) {
@@ -1339,6 +1380,14 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (child == 0) {
         if (setpgid(0, 0)) {
             _exit(126);
+        }
+        if (competing) {
+            errno = 0;
+            if (nice(LATCD_COMPETING_NICE) == -1 && errno) _exit(126);
+#ifdef SYS_ioprio_set
+            /* Class 1 is process I/O; class 3 is idle best-effort I/O. */
+            (void)syscall(SYS_ioprio_set, 1, 0, 3u << 13);
+#endif
         }
         struct rlimit inherited_cpu;
         rlim_t cpu_seconds = config->cpu_seconds;
@@ -1424,10 +1473,11 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
             (base_native || base_module ? "incremental" : "initial");
         fprintf(stderr,
                 "latcd: timing compiler source=%s mode=%s status=%s "
-                "wall_ms=%" PRIi64 " maxrss_kib=%ld keys=%" PRIi64 "\n",
+                "wall_ms=%" PRIi64 " maxrss_kib=%ld keys=%" PRIi64
+                " threads=%u\n",
                 digest_text, mode, ok ? "ok" : "failed",
                 (g_get_monotonic_time() - compiler_started) / 1000,
-                usage.ru_maxrss, tbset_keys);
+                usage.ru_maxrss, tbset_keys, aot_thread_count);
     }
     if (!WIFEXITED(status)) {
         return fail(error, error_size, "compiler terminated by signal");
@@ -3523,7 +3573,10 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     close(placeholder);
     unlink(native);
     if (timing_job) timing_job->compiler_attempts++;
-    int compiler_result = run_compiler(config, worker_index, snapshot,
+    uint32_t compiler_threads = timing_job ? timing_job->compiler_threads : 0;
+    bool competing = timing_job && timing_job->competing;
+    int compiler_result = run_compiler(config, worker_index,
+                                       compiler_threads, competing, snapshot,
                                        compile_tbset, static_tbset,
                                        base_native, base_module, native,
                                        module, digest, error, sizeof(error));
@@ -3555,7 +3608,8 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
             timing_job->compile_retries++;
             timing_job->full_fallbacks++;
         }
-        compiler_result = run_compiler(config, worker_index, snapshot,
+        compiler_result = run_compiler(config, worker_index,
+                                       compiler_threads, competing, snapshot,
                                        full_compile_tbset, static_tbset,
                                        NULL, NULL, native, module, digest,
                                        error, sizeof(error));
@@ -3597,7 +3651,8 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
             timing_job->compile_retries++;
             timing_job->full_fallbacks++;
         }
-        compiler_result = run_compiler(config, worker_index, snapshot,
+        compiler_result = run_compiler(config, worker_index,
+                                       compiler_threads, competing, snapshot,
                                        full_compile_tbset, static_tbset,
                                        NULL, NULL, native, module, digest,
                                        error, sizeof(error));
@@ -4102,19 +4157,129 @@ static void write_stats_locked(LatcdService *service)
     g_free(temporary);
 }
 
-static LatcdJob *queue_take_next_locked(LatcdService *service,
-                                        int64_t *next_ready_at_us)
+static uint64_t job_work_score(const LatcdJob *job)
 {
-    *next_ready_at_us = 0;
-    if (!service->queue->len) {
-        return NULL;
+    uint64_t work = job->source_size;
+    struct stat tbset_status;
+    if (job->tbset && !stat(job->tbset, &tbset_status) &&
+        tbset_status.st_size > 0) {
+        work = MAX(work, (uint64_t)tbset_status.st_size);
     }
-    int64_t now = g_get_monotonic_time();
-    guint selected = 0;
+    return work ? work : 1;
+}
+
+static bool dominated_by_running_job_locked(LatcdService *service,
+                                             const LatcdJob *candidate,
+                                             uint64_t candidate_work)
+{
+    GHashTableIter iterator;
+    gpointer value;
+    g_hash_table_iter_init(&iterator, service->active);
+    while (g_hash_table_iter_next(&iterator, NULL, &value)) {
+        LatcdJob *job = value;
+        if (job == candidate || !job->running) continue;
+        uint64_t running_work = job->work_score ?
+            job->work_score : job_work_score(job);
+        if (running_work / LATCD_DOMINANT_WORK_RATIO >= candidate_work) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static gint deferred_job_compare(gconstpointer left, gconstpointer right)
+{
+    const LatcdJob *a = *(LatcdJob * const *)left;
+    const LatcdJob *b = *(LatcdJob * const *)right;
+    if (a->priority != b->priority) {
+        return a->priority > b->priority ? -1 : 1;
+    }
+    uint64_t a_work = job_work_score(a);
+    uint64_t b_work = job_work_score(b);
+    if (a_work != b_work) return a_work > b_work ? -1 : 1;
+    if (a->sequence == b->sequence) return 0;
+    return a->sequence < b->sequence ? -1 : 1;
+}
+
+typedef struct LatcdPeerSummary {
+    uint64_t runner_up;
+    guint count;
+} LatcdPeerSummary;
+
+static void ready_peer_summary_locked(LatcdService *service,
+                                      const LatcdJob *best, int64_t now,
+                                      LatcdPeerSummary *summary)
+{
+    memset(summary, 0, sizeof(*summary));
+    for (guint i = 0; i < service->queue->len; i++) {
+        LatcdJob *job = g_ptr_array_index(service->queue, i);
+        if (job == best ||
+            (!service->config->flush_only && !job->batch) ||
+            job->priority != best->priority ||
+            g_hash_table_contains(service->running_sources, job->source_key) ||
+            (!service->stopping && job->ready_at_us > now)) {
+            continue;
+        }
+        summary->count++;
+        summary->runner_up = MAX(summary->runner_up, job_work_score(job));
+    }
+    if (!service->deferred) return;
+    GHashTableIter iterator;
+    gpointer value;
+    g_hash_table_iter_init(&iterator, service->deferred);
+    while (g_hash_table_iter_next(&iterator, NULL, &value)) {
+        LatcdJob *job = value;
+        if (job == best || job->priority != best->priority ||
+            (!service->config->flush_only && !job->batch) ||
+            job->ready_at_us != 0 ||
+            g_hash_table_contains(service->running_sources, job->source_key)) {
+            continue;
+        }
+        summary->count++;
+        summary->runner_up = MAX(summary->runner_up, job_work_score(job));
+    }
+}
+
+static uint32_t running_compiler_threads_locked(LatcdService *service)
+{
+    uint32_t threads = 0;
+    GHashTableIter iterator;
+    gpointer value;
+    g_hash_table_iter_init(&iterator, service->active);
+    while (g_hash_table_iter_next(&iterator, NULL, &value)) {
+        LatcdJob *job = value;
+        if (job->running) threads += job->compiler_threads;
+    }
+    return threads;
+}
+
+static uint64_t exclusive_work_threshold(void)
+{
+    const char *text = getenv("LATCD_EXCLUSIVE_WORK_BYTES");
+    if (!text || !*text) return LATCD_EXCLUSIVE_DEFAULT_BYTES;
+    char *end = NULL;
+    errno = 0;
+    guint64 value = g_ascii_strtoull(text, &end, 0);
+    if (errno || !end || *end || !value) return LATCD_EXCLUSIVE_DEFAULT_BYTES;
+    return value;
+}
+
+static LatcdJob *select_queue_candidate_locked(LatcdService *service,
+                                                int64_t now,
+                                                LatcdJob *skip,
+                                                guint *selected,
+                                                uint64_t *selected_work,
+                                                int64_t *next_ready_at_us)
+{
     LatcdJob *best = NULL;
-    uint64_t best_work = 0;
+    *selected = 0;
+    *selected_work = 0;
     for (guint i = 0; i < service->queue->len; i++) {
         LatcdJob *candidate = g_ptr_array_index(service->queue, i);
+        if (candidate == skip ||
+            (service->exclusive_worker != UINT32_MAX && !candidate->exclusive)) {
+            continue;
+        }
         if (g_hash_table_contains(service->running_sources,
                                   candidate->source_key)) {
             continue;
@@ -4126,36 +4291,92 @@ static LatcdJob *queue_take_next_locked(LatcdService *service,
             }
             continue;
         }
-        struct stat tbset_status;
-        uint64_t candidate_work = candidate->source_size;
-        if (service->config->flush_only && candidate->tbset &&
-            !stat(candidate->tbset, &tbset_status) &&
-            tbset_status.st_size > 0) {
-            candidate_work = tbset_status.st_size;
-        }
+        uint64_t candidate_work = job_work_score(candidate);
         bool preferred = !best;
-        if (best && service->config->flush_only) {
-            preferred = candidate_work > best_work ||
-                (candidate_work == best_work &&
-                 (candidate->priority > best->priority ||
-                  (candidate->priority == best->priority &&
-                   candidate->sequence < best->sequence)));
+        if (best && candidate->priority != best->priority) {
+            preferred = candidate->priority > best->priority;
         } else if (best) {
-            preferred = candidate->priority > best->priority ||
-                (candidate->priority == best->priority &&
-                 candidate->sequence < best->sequence);
+            bool candidate_batch = service->config->flush_only ||
+                                   candidate->batch;
+            bool best_batch = service->config->flush_only || best->batch;
+            if (candidate_batch != best_batch) {
+                /* Interactive requests stay responsive behind closed batches. */
+                preferred = !candidate_batch;
+            } else if (candidate_batch && candidate_work != *selected_work) {
+                /* Largest-known-work first reduces the batch makespan tail. */
+                preferred = candidate_work > *selected_work;
+            } else {
+                preferred = candidate->sequence < best->sequence;
+            }
         }
         if (preferred) {
-            selected = i;
+            *selected = i;
             best = candidate;
-            best_work = candidate_work;
+            *selected_work = candidate_work;
         }
     }
+    return best;
+}
+
+static LatcdJob *queue_take_next_locked(LatcdService *service,
+                                        uint32_t worker_index,
+                                        int64_t *next_ready_at_us)
+{
+    *next_ready_at_us = 0;
+    if (!service->queue->len) {
+        return NULL;
+    }
+    if (service->exclusive_worker != UINT32_MAX &&
+        service->exclusive_worker != worker_index) {
+        return NULL;
+    }
+    int64_t now = g_get_monotonic_time();
+    guint selected = 0;
+    uint64_t best_work = 0;
+    LatcdJob *best = select_queue_candidate_locked(
+        service, now, NULL, &selected, &best_work, next_ready_at_us);
     if (!best) {
         return NULL;
     }
+    bool closed_batch = service->config->flush_only || best->batch;
+    LatcdPeerSummary peers;
+    ready_peer_summary_locked(service, best, now, &peers);
+    guint pending_tail_count = peers.count;
+    bool exclusive = service->exclusive_worker != UINT32_MAX;
+    if (!exclusive && closed_batch) {
+        bool configured_exclusive = best_work >= exclusive_work_threshold() &&
+            (peers.runner_up == 0 ||
+             best_work / LATCD_EXCLUSIVE_WORK_RATIO >= peers.runner_up);
+        exclusive = configured_exclusive;
+    }
+    uint32_t running_threads = running_compiler_threads_locked(service);
+    uint32_t online = online_cpu_count();
+    if (running_threads >= online) return NULL;
+    uint32_t compiler_threads = compiler_thread_count(service->config,
+                                                       best->tbset);
+    if (closed_batch && pending_tail_count == 0 && running_threads == 0) {
+        compiler_threads = MIN(online, 8u);
+    }
+    compiler_threads = MIN(compiler_threads, online - running_threads);
+    if (getenv("LATCD_COMPILE_TIMING")) {
+        fprintf(stderr,
+                "latcd: timing scheduler decision source=%s"
+                " pending_tail=%u running_threads=%u online=%u"
+                " compiler_threads=%u\n",
+                best->source_key, pending_tail_count, running_threads,
+                online, compiler_threads);
+    }
     g_ptr_array_remove_index(service->queue, selected);
     service->queued_bytes -= best->source_size;
+    best->work_score = best_work;
+    best->exclusive = exclusive;
+    best->compiler_threads = compiler_threads;
+    best->competing = dominated_by_running_job_locked(service, best, best_work);
+    if (best->competing) {
+        best->compiler_threads = MIN(best->compiler_threads,
+                                     LATCD_COMPETING_THREADS);
+    }
+    if (exclusive) service->exclusive_worker = worker_index;
     g_hash_table_add(service->running_sources,
                      g_strdup(best->source_key));
     best->running = true;
@@ -4226,7 +4447,8 @@ static void *compiler_worker(void *opaque)
                 return NULL;
             }
             int64_t next_ready_at_us = 0;
-            job = queue_take_next_locked(service, &next_ready_at_us);
+            job = queue_take_next_locked(service, worker->index,
+                                         &next_ready_at_us);
             if (!job) {
                 if (next_ready_at_us) {
                     int64_t wait_us = next_ready_at_us -
@@ -4257,6 +4479,17 @@ static void *compiler_worker(void *opaque)
         }
         if (!job->eligible_at_us || job->eligible_at_us == INT64_MAX) {
             job->eligible_at_us = job->run_started_at_us;
+        }
+        if (compile_timing_enabled()) {
+            int64_t queue_wait_ms = job->run_started_at_us > job->eligible_at_us ?
+                (job->run_started_at_us - job->eligible_at_us) / 1000 : 0;
+            fprintf(stderr,
+                    "latcd: timing scheduler event=start source=%s worker=%u"
+                    " batch=%u exclusive=%u work_score=%" PRIu64
+                    " queue_wait_ms=%" PRIi64
+                    "\n",
+                    job->source_key, worker->index, job->batch, job->exclusive,
+                    job->work_score, queue_wait_ms);
         }
         pthread_mutex_unlock(&service->lock);
         LatcdResponseV2 response = {
@@ -4382,6 +4615,13 @@ static void *compiler_worker(void *opaque)
             const char *mode = job->static_tbset ? "static" :
                 (covered_job ? "covered" :
                  (incremental_job ? "incremental" : "initial"));
+            if (covered_job) {
+                job->zero_delta_runs++;
+            } else if (incremental_job) {
+                job->incremental_runs++;
+            } else {
+                job->initial_runs++;
+            }
             uint64_t reported_published_sequence = result ? 0 :
                 (job->dirty ? job->compile_sequence : job->accepted_sequence);
             fprintf(stderr,
@@ -4390,13 +4630,16 @@ static void *compiler_worker(void *opaque)
                     " compile_sequence=%" PRIu64
                     " published_sequence=%" PRIu64
                     " input_keys=%" PRIi64 " delta_keys=%" PRIi64
+                    " source_bytes=%" PRIu64 " batch=%u exclusive=%u"
+                    " work_score=%" PRIu64
                     " arrival_us=%" PRIi64 " eligible_us=%" PRIi64
                     " run_start_us=%" PRIi64 " publish_start_us=%" PRIi64
                     " publish_finish_us=%" PRIi64 " finished_us=%" PRIi64
                     " request_to_run_ms=%" PRIi64
                     " queue_wait_ms=%" PRIi64 " run_ms=%" PRIi64
                     " publish_ms=%" PRIi64 " total_ms=%" PRIi64
-                    " pipeline_runs=%" PRIu64
+                    " pipeline_runs=%" PRIu64 " initial_runs=%" PRIu64
+                    " incremental_runs=%" PRIu64 " zero_delta_runs=%" PRIu64
                     " compiler_attempts=%" PRIu64
                     " compile_retries=%" PRIu64
                     " full_fallbacks=%" PRIu64
@@ -4407,6 +4650,8 @@ static void *compiler_worker(void *opaque)
                     (job->finished_at_us - job->run_started_at_us) / 1000,
                     job->accepted_sequence, job->compile_sequence,
                     reported_published_sequence, compile_keys, delta_keys,
+                    job->source_size, job->batch, job->exclusive,
+                    job->work_score,
                     job->request_arrived_at_us, job->eligible_at_us,
                     job->run_started_at_us, job->publish_started_at_us,
                     job->publish_finished_at_us, job->finished_at_us,
@@ -4418,7 +4663,9 @@ static void *compiler_worker(void *opaque)
                     (job->publish_finished_at_us - job->publish_started_at_us) / 1000,
                     job->finished_at_us > job->request_arrived_at_us ?
                         (job->finished_at_us - job->request_arrived_at_us) / 1000 : 0,
-                    job->pipeline_runs, job->compiler_attempts,
+                    job->pipeline_runs, job->initial_runs,
+                    job->incremental_runs, job->zero_delta_runs,
+                    job->compiler_attempts,
                     job->compile_retries, job->full_fallbacks,
                     job->covered_fallbacks, job->dirty_merges,
                     job->dirty_requeues);
@@ -4478,6 +4725,10 @@ static void *compiler_worker(void *opaque)
             pthread_cond_broadcast(&service->ready);
             pthread_mutex_unlock(&service->lock);
             continue;
+        }
+        if (job->exclusive) {
+            job->exclusive = false;
+            service->exclusive_worker = UINT32_MAX;
         }
         g_hash_table_remove(service->active, job->key);
         write_stats_locked(service);
@@ -4600,6 +4851,21 @@ static void mark_deferred_source_ready_locked(LatcdService *service,
     }
 }
 
+static bool source_held_by_other_session_locked(LatcdService *service,
+                                                 const char *source_key,
+                                                 const LatcdSession *closing)
+{
+    GHashTableIter iterator;
+    gpointer value;
+    g_hash_table_iter_init(&iterator, service->sessions);
+    while (g_hash_table_iter_next(&iterator, NULL, &value)) {
+        LatcdSession *session = value;
+        if (session == closing || session->closed) continue;
+        if (g_hash_table_contains(session->sources, source_key)) return true;
+    }
+    return false;
+}
+
 static void mark_session_sources_ready_locked(LatcdService *service,
                                               LatcdSession *session,
                                               uint64_t session_id)
@@ -4608,6 +4874,9 @@ static void mark_session_sources_ready_locked(LatcdService *service,
     gpointer source_key;
     g_hash_table_iter_init(&iterator, session->sources);
     while (g_hash_table_iter_next(&iterator, &source_key, NULL)) {
+        if (source_held_by_other_session_locked(service, source_key, session)) {
+            continue;
+        }
         mark_deferred_source_ready_locked(service, source_key, session_id);
     }
 }
@@ -4980,6 +5249,7 @@ static void service_defer_request_locked(
             service->deferred_bytes += deferred->source_size - previous_size;
         }
         deferred->priority = MAX(deferred->priority, request->priority);
+        deferred->batch = true;
         deferred->ready_at_us = ready ? 0 : INT64_MAX;
         deferred->eligible_at_us = ready ? g_get_monotonic_time() : INT64_MAX;
         if (tbset_changed) deferred->dirty_merges++;
@@ -5000,6 +5270,7 @@ static void service_defer_request_locked(
         memcpy(deferred->digest, response->source_sha256,
                sizeof(deferred->digest));
         deferred->priority = request->priority;
+        deferred->batch = true;
         deferred->sequence = accepted_sequence;
         deferred->accepted_sequence = accepted_sequence;
         deferred->source_size = source_size;
@@ -5343,6 +5614,7 @@ static bool schedule_one_deferred_locked(LatcdService *service,
         }
         active->source_size = MAX(active->source_size, deferred->source_size);
         active->priority = MAX(active->priority, deferred->priority);
+        active->batch = active->batch || deferred->batch;
         if (!active->running) {
             active->ready_at_us = 0;
             active->eligible_at_us = g_get_monotonic_time();
@@ -5389,18 +5661,24 @@ static unsigned schedule_ready_deferred_locked(LatcdService *service)
     if (!service->deferred) return 0;
     for (;;) {
         bool progress = false;
+        GPtrArray *ready = g_ptr_array_new();
         GHashTableIter iterator;
         gpointer value;
         g_hash_table_iter_init(&iterator, service->deferred);
         while (g_hash_table_iter_next(&iterator, NULL, &value)) {
             LatcdJob *job = value;
-            if (job->ready_at_us) continue;
+            if (!job->ready_at_us) g_ptr_array_add(ready, job);
+        }
+        g_ptr_array_sort(ready, (GCompareFunc)deferred_job_compare);
+        for (guint i = 0; i < ready->len; i++) {
+            LatcdJob *job = g_ptr_array_index(ready, i);
             if (schedule_one_deferred_locked(service, job)) {
                 scheduled++;
                 progress = true;
                 break;
             }
         }
+        g_ptr_array_free(ready, TRUE);
         if (!progress) break;
     }
     if (scheduled) write_stats_locked(service);
@@ -6132,6 +6410,7 @@ static int run_service(const LatcdConfig *config)
         .sessions_active = 0,
         .sessions_closed = 0,
         .deferred_bytes = 0,
+        .exclusive_worker = UINT32_MAX,
     };
     load_persisted_source_states(&service);
     LatcdWorker *worker_args = g_new0(LatcdWorker, config->workers);

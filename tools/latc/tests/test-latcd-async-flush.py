@@ -317,6 +317,8 @@ os.execv(%r, [%r, *sys.argv[1:]])
             assert 'latcd: timing flush event=request ' in timing_log
             assert 'latcd: timing flush event=complete ' in timing_log
             assert 'latcd: timing current event=' in timing_log
+            assert 'latcd: timing scheduler event=start ' in timing_log
+            assert ' threads=' in timing_log
             parser = script_dir.parents[0] / 'scripts' / \
                 'summarize-cache-generation-timing.py'
             parsed = subprocess.run([sys.executable, str(parser),
@@ -325,8 +327,11 @@ os.execv(%r, [%r, *sys.argv[1:]])
             assert parsed.returncode == 0, parsed.stderr
             timing = json.loads(parsed.stdout)
             assert sum(item['job_runs'] for item in timing['sources'].values()) > 0
+            assert any(item['compiler_threads']
+                       for item in timing['sources'].values())
             assert timing['events']['flush']
             assert timing['events']['current']
+            assert timing['events']['scheduler']
     print('test-latcd-async-flush: PASS')
 
 
