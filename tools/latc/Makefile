@@ -1360,6 +1360,11 @@ test-aot-v2-source-sync:
 	python3 tests/test-aot-v2-source-sync.py \
 	  scripts/sync-aot-v2-sources.py
 
+.PHONY: test-wine64-chrome-fixtures
+test: test-wine64-chrome-fixtures
+test-wine64-chrome-fixtures:
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/wine64-chrome/test-fixtures.py -v
+
 test-prepare-runner-source:
 	python3 tests/test-prepare-runner-source.py \
 	  scripts/prepare-runner-source.py $(abspath ../..)
