@@ -48,7 +48,8 @@ FORMAT_OBJ := $(BUILD)/format/bundle.o
 		test-aot-v2-dynamic-semantics test-aot-v2-invalidation \
 test-aot-v2-fork test-aot-v2-session-lifecycle \
 test-aot-v2-deferred-compile test-latcd-once \
-		test-latcd-service test-latcd-scheduler test-latcd-pipeline test-latcd-runner \
+		test-latcd-service test-latcd-scheduler test-latcd-pipeline \
+		test-latcd-single-generation test-latcd-runner \
 		test-aot-v2-real-app test-aot-v2-m4 \
 		test-aot-v2-complex-apps test-aot-v2-complex-performance \
 		test-aot-v2-sanitize test-aot-v2-tsan test-aot-v2-libfuzzer \
@@ -1562,6 +1563,12 @@ test-latcd-pipeline:
 	@test -n "$(INSTALL_PREFIX)" -a -n "$(X86_GUEST)" -a -n "$(WORK)" || \
 	  { echo "usage: make test-latcd-pipeline INSTALL_PREFIX=... X86_GUEST=... WORK=..."; exit 2; }
 	python3 tests/test-latcd-pipeline.py "$(INSTALL_PREFIX)" "$(X86_GUEST)" "$(WORK)"
+
+.PHONY: test-latcd-single-generation
+test-latcd-single-generation:
+	@test -n "$(INSTALL_PREFIX)" -a -n "$(X86_GUEST)" -a -n "$(WORK)" || \
+	  { echo "usage: make test-latcd-single-generation INSTALL_PREFIX=... X86_GUEST=... WORK=..."; exit 2; }
+	python3 tests/test-latcd-single-generation.py "$(INSTALL_PREFIX)" "$(X86_GUEST)" "$(WORK)"
 
 sync-aot-v2-sources:
 	python3 scripts/sync-aot-v2-sources.py

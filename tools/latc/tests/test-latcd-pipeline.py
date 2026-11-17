@@ -148,6 +148,7 @@ os.execv(real, [real, *sys.argv[1:]])
         "LATCD_COMPILE_TMPDIR": str(work),
         "LD_LIBRARY_PATH": str(runtime),
         "LATCD_COMPILE_TIMING": "1",
+        "LATCD_SINGLE_GENERATION": "0",
     })
     daemon_stderr = (work / "daemon.stderr").open("w")
     daemon = subprocess.Popen([

@@ -597,6 +597,17 @@ indices; when every index has one record per compiler invocation, their number
 is the effective per-job source translation thread count rather than merely the
 requested environment value.
 
+`LATCD_SINGLE_GENERATION` controls the per-source cache-generation policy and
+defaults to enabled. When a compiler job starts, the daemon freezes the accepted
+key set as that source's only generation. Successful publication marks the
+source terminal. Later requests for the same source are acknowledged without
+mutating the canonical tbset or creating another native/module generation; keys
+not covered by the frozen cache remain JIT fallbacks. The terminal state is
+recovered from a valid persisted current after daemon restart. Set
+`LATCD_SINGLE_GENERATION=0` to restore the legacy multi-generation behavior.
+Statistics and timing events expose terminal sources and ignored late requests
+and keys.
+
 After a runner session closes, the queued source set is scheduled as a finite
 batch. Priority remains authoritative. At equal priority, interactive requests
 stay ahead of batch work, and batch jobs use descending known work size

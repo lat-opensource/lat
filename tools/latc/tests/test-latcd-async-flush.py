@@ -22,7 +22,8 @@ def main():
     assert not sys.argv[4:] or deferred or static_failure or static_duplicate
     work.mkdir(mode=0o700)
     env = dict(os.environ, TMPDIR=str(work), LATCD_COMPILE_TMPDIR=str(work),
-               LD_LIBRARY_PATH=str(prefix / 'lib'), LATCD_COMPILE_TIMING='1')
+               LD_LIBRARY_PATH=str(prefix / 'lib'), LATCD_COMPILE_TIMING='1',
+               LATCD_SINGLE_GENERATION='0')
     latc, latcd, runner = [prefix / 'bin' / name for name in
                           ('latc', 'latcd', 'latx-x86_64')]
     other = work / 'other-elf'

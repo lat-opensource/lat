@@ -35,6 +35,7 @@ latcd: timing deferred event=ready source={SOURCE} session=0000000000000001 mono
 latcd: timing flush event=request request=9 operation=3 targets=1 accepted_sequence=2 monotonic_us=1200
 latcd: timing flush event=complete request=9 status=0 all_published=1 published_sequence=2 wall_ms=2 monotonic_us=1202
 latcd: timing current event=published source={SOURCE} sequence=2 wall_ms=3 monotonic_us=1203
+latcd: timing single_generation event=ignore source={SOURCE} request=9 sequence=2 keys=4
 latcd: timing job source={OTHER} mode=failed status=failed wall_ms=9 accepted_sequence=3 compile_sequence=3 published_sequence=0 input_keys=-1 delta_keys=-1
 latc: AOT worker 0 tbs=4 relocations=2
 latc: AOT worker 1 tbs=3 relocations=1
@@ -102,6 +103,7 @@ assert result["events"]["deferred"][0]["event"] == "ready"
 assert result["events"]["flush"][0]["event"] == "request"
 assert result["events"]["flush"][1]["event"] == "complete"
 assert result["events"]["current"][0]["event"] == "published"
+assert result["events"]["single_generation"][0]["event"] == "ignore"
 assert result["events"]["scheduler"][0]["worker"] == "0"
 assert result["workers"] == {"indices": {"0": 1, "1": 1}, "records": 2}
 assert result["sources"][OTHER]["job_failures"] == 1

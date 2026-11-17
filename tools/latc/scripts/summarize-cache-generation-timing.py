@@ -32,7 +32,8 @@ PUBLISH_PHASE = re.compile(
     r"latcd: timing publish_phase (?P<body>.*)")
 TIMING_EVENT = re.compile(
     r"latcd: timing "
-    r"(?P<kind>session|deferred|flush|current|scheduler) (?P<body>.*)")
+    r"(?P<kind>session|deferred|flush|current|scheduler|single_generation)"
+    r" (?P<body>.*)")
 RUNTIME_STATS = re.compile(
     r"latx: AOT v2 runtime stats (?P<body>.*)")
 RUNNER_EXIT = re.compile(
@@ -81,7 +82,7 @@ def parse(path):
     sources = {}
     discovery = []
     events = {"session": [], "deferred": [], "flush": [], "current": [],
-              "scheduler": []}
+              "scheduler": [], "single_generation": []}
     workers = {}
     with open(path, encoding="utf-8", errors="replace") as stream:
         for line in stream:

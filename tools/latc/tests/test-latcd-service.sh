@@ -14,6 +14,7 @@ guest=$5
 work=$6
 script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 export LATC_FAKE_REAL=$latc
+export LATCD_SINGLE_GENERATION=${LATCD_SINGLE_GENERATION:-0}
 rm -rf "$work"
 mkdir -m 700 -p "$work"
 

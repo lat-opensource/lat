@@ -85,6 +85,12 @@ static long superseded_grace_seconds(void);
 #define LATCD_MAX_SESSIONS 4096u
 #define LATCD_MAX_SESSION_PARTICIPANTS 4096u
 
+static bool single_generation_enabled(void)
+{
+    const char *value = getenv("LATCD_SINGLE_GENERATION");
+    return !value || strcmp(value, "0");
+}
+
 typedef struct LatcdConfig {
     const char *socket_path;
     const char *cache_dir;
@@ -221,6 +227,9 @@ typedef struct LatcdSourceState {
     uint64_t runtime_accepted_sequence;
     uint64_t published_sequence;
     uint64_t failed_sequence;
+    uint64_t single_generation_sequence;
+    bool single_generation_frozen;
+    bool single_generation_complete;
 } LatcdSourceState;
 
 typedef struct LatcdSessionParticipant {
@@ -292,6 +301,9 @@ typedef struct LatcdService {
     uint64_t sessions_active;
     uint64_t sessions_closed;
     uint64_t deferred_bytes;
+    uint64_t single_generation_ignored_requests;
+    uint64_t single_generation_ignored_keys;
+    bool single_generation;
     uint32_t exclusive_worker;
 } LatcdService;
 
@@ -1302,15 +1314,6 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (compiler_threads) {
         aot_thread_count = compiler_threads;
     }
-    struct stat source_status;
-    bool parallel_shards = !pe && !base_native && !base_module && !static_tbset &&
-        aot_thread_count >= 2 && !stat(source, &source_status) &&
-        source_status.st_size >= INT64_C(64) * 1024 * 1024;
-    const char *shard_jobs = NULL;
-    if (parallel_shards) {
-        aot_thread_count = MAX(1u, aot_thread_count / 2u);
-        shard_jobs = "LATC_NATIVE_SHARD_JOBS=2";
-    }
     char *aot_threads = g_strdup_printf("LATC_AOT_THREADS=%u",
                                          aot_thread_count);
     char *native_base = base_native ?
@@ -1343,7 +1346,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         g_strdup_printf("LATC_SCRIPT_DIR=%s", script_dir) : NULL;
     const char *disable_local_dispatch =
         getenv("LATC_DISABLE_LOCAL_DISPATCH");
-    const char *environment[22];
+    const char *environment[21];
     size_t environment_count = 0;
     environment[environment_count++] = "PATH=/usr/bin:/bin";
     environment[environment_count++] = "LANG=C";
@@ -1361,7 +1364,6 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (allow_zero_eflags_stub) {
         environment[environment_count++] = allow_zero_eflags_stub;
     }
-    if (shard_jobs) environment[environment_count++] = shard_jobs;
     environment[environment_count++] = closure_environment;
     environment[environment_count++] = selection_environment;
     if (pe_config_environment) {
@@ -4095,6 +4097,21 @@ static uint64_t session_participant_count_locked(const LatcdService *service)
     return count;
 }
 
+static uint64_t single_generation_complete_count_locked(
+    const LatcdService *service)
+{
+    uint64_t count = 0;
+    GHashTableIter iterator;
+    gpointer value;
+    if (!service->source_states) return 0;
+    g_hash_table_iter_init(&iterator, service->source_states);
+    while (g_hash_table_iter_next(&iterator, NULL, &value)) {
+        LatcdSourceState *state = value;
+        count += state->single_generation_complete;
+    }
+    return count;
+}
+
 static void write_stats_locked(LatcdService *service)
 {
     if (!service->config->stats_path) {
@@ -4102,7 +4119,7 @@ static void write_stats_locked(LatcdService *service)
     }
     char *temporary = g_strdup_printf("%s.tmp.%ld",
         service->config->stats_path, (long)getpid());
-    char contents[1536];
+    char contents[2048];
     int length = snprintf(contents, sizeof(contents),
         "{\"requests\":%" PRIu64 ",\"queued\":%" PRIu64
         ",\"deduplicated\":%" PRIu64 ",\"cache_hits\":%" PRIu64
@@ -4123,6 +4140,10 @@ static void write_stats_locked(LatcdService *service)
         ",\"session_participants\":%" PRIu64
         ",\"deferred_sources\":%u"
         ",\"deferred_bytes\":%" PRIu64
+        ",\"single_generation\":%u"
+        ",\"single_generation_complete_sources\":%" PRIu64
+        ",\"single_generation_ignored_requests\":%" PRIu64
+        ",\"single_generation_ignored_keys\":%" PRIu64
         ",\"cache_owner_pid\":%ld}\n",
         service->requests, service->queued, service->deduplicated,
         service->cache_hits, service->compiled, service->failed,
@@ -4139,6 +4160,10 @@ static void write_stats_locked(LatcdService *service)
         session_participant_count_locked(service),
         service->deferred ? g_hash_table_size(service->deferred) : 0,
         service->deferred_bytes,
+        service->single_generation,
+        single_generation_complete_count_locked(service),
+        service->single_generation_ignored_requests,
+        service->single_generation_ignored_keys,
         (long)getpid());
     int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd >= 0) {
@@ -4471,6 +4496,21 @@ static void *compiler_worker(void *opaque)
         }
         write_stats_locked(service);
         job->compile_sequence = job->accepted_sequence;
+        if (service->single_generation) {
+            LatcdSourceState *single_state = source_state_locked(
+                service, job->source_key);
+            if (!single_state->single_generation_frozen &&
+                !single_state->single_generation_complete) {
+                single_state->single_generation_frozen = true;
+                single_state->single_generation_sequence = job->compile_sequence;
+                if (compile_timing_enabled()) {
+                    fprintf(stderr,
+                            "latcd: timing single_generation event=freeze"
+                            " source=%s sequence=%" PRIu64 "\n",
+                            job->source_key, job->compile_sequence);
+                }
+            }
+        }
         job->run_started_at_us = g_get_monotonic_time();
         job->pipeline_runs++;
         if (!job->request_arrived_at_us) {
@@ -4688,6 +4728,17 @@ static void *compiler_worker(void *opaque)
                 published_sequence > source_state->published_sequence) {
                 source_state->published_sequence = published_sequence;
             }
+            if (service->single_generation) {
+                source_state->single_generation_frozen = false;
+                source_state->single_generation_complete = true;
+                source_state->single_generation_sequence = published_sequence;
+                if (compile_timing_enabled()) {
+                    fprintf(stderr,
+                            "latcd: timing single_generation event=complete"
+                            " source=%s sequence=%" PRIu64 "\n",
+                            job->source_key, published_sequence);
+                }
+            }
             if (!job->static_tbset &&
                 source_state->failed_sequence <= published_sequence) {
                 source_state->failed_sequence = 0;
@@ -4698,6 +4749,10 @@ static void *compiler_worker(void *opaque)
             g_hash_table_remove(service->negative, job->key);
         } else {
             service->failed++;
+            if (service->single_generation) {
+                source_state->single_generation_frozen = false;
+                source_state->single_generation_sequence = 0;
+            }
             /* This failed job is removed, including requests accepted while
              * it was running. None can wait for a nonexistent retry job. */
             journal_receipt_admission_failed_locked(service, job);
@@ -4707,7 +4762,8 @@ static void *compiler_worker(void *opaque)
                     job->key, response.status,
                     response.message[0] ? response.message : "unknown error");
         }
-        if (!result && job->tbset_canonical && job->dirty) {
+        if (!result && job->tbset_canonical && job->dirty &&
+            !service->single_generation) {
             job->running = false;
             job->dirty = false;
             job->dirty_requeues++;
@@ -5130,7 +5186,13 @@ static void load_persisted_source_states(LatcdService *service)
             LatcdSourceState *state = source_state_locked(service, source_key);
             state->accepted_sequence = known.sequence;
             state->runtime_accepted_sequence = known.sequence;
-            if (fully_published) state->published_sequence = known.sequence;
+            if (fully_published) {
+                state->published_sequence = known.sequence;
+                if (service->single_generation) {
+                    state->single_generation_complete = true;
+                    state->single_generation_sequence = known.sequence;
+                }
+            }
             else state->failed_sequence = known.sequence;
             if (known.sequence > service->next_sequence) {
                 service->next_sequence = known.sequence;
@@ -5328,6 +5390,65 @@ static int service_queue_request(LatcdService *service, int source_fd,
         g_free(temporary_dir);
         return -1;
     }
+    char source_key[65];
+    digest_hex(response->source_sha256, source_key);
+    bool request_counted = false;
+    if (service->single_generation) {
+        pthread_mutex_lock(&service->lock);
+        service->requests++;
+        if (source_reused) service->source_reuses++;
+        else service->source_snapshots++;
+        request_counted = true;
+        LatcdSourceState *single_state = source_state_locked(
+            service, source_key);
+        if (single_state->single_generation_frozen ||
+            single_state->single_generation_complete) {
+            bool covered = single_state->single_generation_complete &&
+                ((!tbset && cache_contains(service->config,
+                                          response->source_sha256)) ||
+                 (tbset && cache_contains_tbset(
+                     service->config, response->source_sha256, tbset)));
+            uint64_t terminal_sequence =
+                single_state->single_generation_sequence ?
+                single_state->single_generation_sequence :
+                single_state->published_sequence;
+            response->status = LATCD_STATUS_OK;
+            response->accepted_sequence = terminal_sequence;
+            response->published_sequence = terminal_sequence;
+            if (covered) {
+                service->cache_hits++;
+                g_strlcpy(response->message, "single-generation cache hit",
+                          sizeof(response->message));
+            } else {
+                uint64_t ignored_keys = tbset ?
+                    tbset_record_count(tbset, response->source_sha256) : 0;
+                if (ignored_keys == UINT64_MAX) ignored_keys = 0;
+                service->single_generation_ignored_requests++;
+                service->single_generation_ignored_keys += ignored_keys;
+                snprintf(response->message, sizeof(response->message),
+                         "single generation %s: late keys left to JIT",
+                         single_state->single_generation_complete ?
+                         "complete" : "frozen");
+                if (compile_timing_enabled()) {
+                    fprintf(stderr,
+                            "latcd: timing single_generation event=ignore"
+                            " source=%s request=%" PRIu64
+                            " sequence=%" PRIu64 " keys=%" PRIu64 "\n",
+                            source_key, request->request_id, terminal_sequence,
+                            ignored_keys);
+                }
+            }
+            write_stats_locked(service);
+            pthread_mutex_unlock(&service->lock);
+            unlink(snapshot);
+            if (tbset) unlink(tbset);
+            g_free(snapshot);
+            g_free(tbset);
+            g_free(temporary_dir);
+            return 0;
+        }
+        pthread_mutex_unlock(&service->lock);
+    }
     bool tbset_canonical = false;
     bool tbset_changed = false;
     bool static_tbset = request->operation == LATCD_OP_SUBMIT_STATIC_KEYS;
@@ -5353,8 +5474,6 @@ static int service_queue_request(LatcdService *service, int source_fd,
     g_free(temporary_dir);
     char key[130];
     digest_hex(response->source_sha256, key);
-    char source_key[65];
-    memcpy(source_key, key, 65);
     if (static_tbset) {
         gchar *contents = NULL;
         gsize size = 0;
@@ -5390,11 +5509,13 @@ static int service_queue_request(LatcdService *service, int source_fd,
     uint64_t source_size = snapshot_status.st_size;
 
     pthread_mutex_lock(&service->lock);
-    service->requests++;
-    if (source_reused) service->source_reuses++;
-    else service->source_snapshots++;
-    uint64_t accepted_sequence = ++service->next_sequence;
+    if (!request_counted) {
+        service->requests++;
+        if (source_reused) service->source_reuses++;
+        else service->source_snapshots++;
+    }
     LatcdSourceState *source_state = source_state_locked(service, source_key);
+    uint64_t accepted_sequence = ++service->next_sequence;
     uint64_t previous_accepted = source_state->accepted_sequence;
     source_state->accepted_sequence = accepted_sequence;
     response->accepted_sequence = accepted_sequence;
@@ -6410,6 +6531,7 @@ static int run_service(const LatcdConfig *config)
         .sessions_active = 0,
         .sessions_closed = 0,
         .deferred_bytes = 0,
+        .single_generation = single_generation_enabled(),
         .exclusive_worker = UINT32_MAX,
     };
     load_persisted_source_states(&service);
