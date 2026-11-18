@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "tbplan.h"
+#include "cfg-timing.h"
 #include "tbset.h"
 #include "lat-tb-key-set.h"
 #include "lat-aot-v2.h"
@@ -87,9 +88,17 @@ static void hash_key(GChecksum *sum, unsigned kind, const LatTbKey *key)
     g_checksum_update(sum, (const guchar *)&flags, sizeof(flags));
 }
 
+static int plan_fsync(int fd, gint64 *sync_us)
+{
+    gint64 start = sync_us ? g_get_monotonic_time() : 0;
+    int result = fsync(fd);
+    if (sync_us) *sync_us += latc_cfg_timing_elapsed(start);
+    return result;
+}
+
 static int save_shard(const char *directory, GKeyFile *manifest, size_t index,
                        unsigned kind, const LatTbKeySet *keys, GPtrArray *created,
-                       char *error, size_t error_size)
+                       gint64 *sync_us, char *error, size_t error_size)
 {
     char *name = g_strdup_printf("%s-%08zu.tbset", kind ? "static" : "required", index);
     char *path = g_build_filename(directory, name, NULL);
@@ -99,7 +108,7 @@ static int save_shard(const char *directory, GKeyFile *manifest, size_t index,
     if (fd >= 0) {
         g_ptr_array_add(created, g_strdup(path));
         result = lat_tb_key_set_write_fd(fd, keys, error, error_size);
-        if (!result && (fchmod(fd, 0400) || fsync(fd)))
+        if (!result && (fchmod(fd, 0400) || plan_fsync(fd, sync_us)))
             result = fail(error, error_size, "cannot synchronize plan shard");
         if (close(fd) && !result) result = fail(error, error_size, "cannot close plan shard");
     }
@@ -137,8 +146,11 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
     char *source_sha = NULL;
     bool made_directory = false;
     int result = -1;
-    if (cfg_analyze_elf(source, &options, &program, error, error_size) ||
-        latc_tbset_prepare_discovery(input, source, &program, static_input,
+    gint64 cfg_start = latc_cfg_timing_start();
+    if (cfg_analyze_elf(source, &options, &program, error, error_size)) goto out;
+    gint64 cfg_us = latc_cfg_timing_elapsed(cfg_start);
+    gint64 discovery_start = cfg_start ? g_get_monotonic_time() : 0;
+    if (latc_tbset_prepare_discovery(input, source, &program, static_input,
                                       digest, error, error_size) ||
         lat_tb_key_set_read_file(input, digest, &requested, error, error_size)) goto out;
     source_sha = file_sha(source, true);
@@ -148,6 +160,7 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
                         g_ascii_xdigit_value(source_sha[2*i+1]);
         if (digest[i] != byte) { fail(error, error_size, "plan source identity changed"); goto out; }
     }
+    if (cfg_start) latc_cfg_timing_report(source_sha, "plan", "full", cfg_us);
     ElfFile elf;
     elf_load(source, &elf);
     uint64_t base = UINT64_MAX;
@@ -163,6 +176,8 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
         LatTbKey key = {.guest_rva = tb->start - base, .flags = 3};
         g_array_append_val(sets[tb->observed ? 0 : 1], key);
     }
+    gint64 discovery_us = latc_cfg_timing_elapsed(discovery_start);
+    gint64 closure_start = cfg_start ? g_get_monotonic_time() : 0;
     closure = latc_tb_closure_new(source, &program, error, error_size);
     if (!closure) goto out;
     bool done = false;
@@ -191,6 +206,10 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
     size_t supported = sets[1]->len;
     latc_tbset_filter_static_keys(source, base, (LatTbKey *)sets[1]->data, &supported);
     g_array_set_size(sets[1], supported);
+    gint64 closure_us = latc_cfg_timing_elapsed(closure_start);
+    gint64 write_start = cfg_start ? g_get_monotonic_time() : 0;
+    gint64 sync_us = 0;
+    gint64 *sync_time = cfg_start ? &sync_us : NULL;
     if (mkdir(directory, 0700)) { fail(error, error_size, "cannot create plan directory"); goto out; }
     made_directory = true;
     size_t shards = 0;
@@ -201,7 +220,7 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
                 .count = MIN(batch_size, sets[kind]->len - i), .sequence = requested.sequence};
             memcpy(part.source_sha256, digest, 32);
             if (save_shard(directory, manifest, shards++, kind, &part, created,
-                             error, error_size)) goto out;
+                             sync_time, error, error_size)) goto out;
             for (size_t j = 0; j < part.count; j++) hash_key(sum, kind, &part.keys[j]);
             total += part.count;
         }
@@ -219,7 +238,8 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
     char *data = g_key_file_to_data(manifest, &length, NULL);
     int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     if (fd >= 0) g_ptr_array_add(created, g_strdup(path));
-    if (fd < 0 || write(fd, data, length) != (ssize_t)length || fchmod(fd, 0400) || fsync(fd))
+    if (fd < 0 || write(fd, data, length) != (ssize_t)length ||
+        fchmod(fd, 0400) || plan_fsync(fd, sync_time))
         fail(error, error_size, "cannot commit translation plan");
     else result = 0;
     if (fd >= 0 && close(fd) && !result) result = fail(error, error_size, "cannot close plan");
@@ -227,8 +247,19 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
     g_free(data);
     if (!result) {
         fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (fd < 0 || fsync(fd)) result = fail(error, error_size, "cannot synchronize plan directory");
+        if (fd < 0 || plan_fsync(fd, sync_time))
+            result = fail(error, error_size, "cannot synchronize plan directory");
         if (fd >= 0) close(fd);
+    }
+    if (!result && cfg_start) {
+        gint64 write_us = latc_cfg_timing_elapsed(write_start) - sync_us;
+        fprintf(stderr, "latc: compile timing source=%s"
+                " plan_discovery_ms=%" G_GINT64_FORMAT
+                " plan_closure_ms=%" G_GINT64_FORMAT
+                " plan_shard_write_ms=%" G_GINT64_FORMAT
+                " plan_sync_ms=%" G_GINT64_FORMAT "\n",
+                source_sha, discovery_us / 1000, closure_us / 1000,
+                write_us / 1000, sync_us / 1000);
     }
     if (!result) fprintf(stderr,
         "latc: discovery plan complete required=%u static=%u shards=%zu frontier=0\n",

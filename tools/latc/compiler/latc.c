@@ -3,6 +3,7 @@
 #endif
 
 #include "cfg_program.h"
+#include "cfg-timing.h"
 #include "bundle.h"
 #include "tbset.h"
 #include "tbplan.h"
@@ -422,9 +423,11 @@ static int compile_bundle(const char *input, const char *output,
         (!strcmp(selection, "exact") || !strcmp(selection, "exact-static"));
     /* Exact batches have already completed discovery.  Only their executable
      * ranges and explicit keys are needed by the bundle's translation worker. */
+    gint64 cfg_start = latc_cfg_timing_start();
     int analyze_result = exact ?
         cfg_load_exec_ranges(input, &program, error, sizeof(error)) :
         cfg_analyze_elf(input, &options, &program, error, sizeof(error));
+    gint64 cfg_us = latc_cfg_timing_elapsed(cfg_start);
     if (analyze_result != 0) {
         fprintf(stderr, "latc: %s\n", error); return 1;
     }
@@ -447,6 +450,15 @@ static int compile_bundle(const char *input, const char *output,
                                error, sizeof(error));
     cfg_program_destroy(&program);
     if (rc) { fprintf(stderr, "latc: %s\n", error); return 1; }
+    if (cfg_start) {
+        LatcBundleInfo info;
+        char timing_error[256];
+        const char *source = latc_bundle_inspect(output, &info, 0, timing_error,
+                                                 sizeof(timing_error)) == 0 ?
+            info.guest_sha256 : "unknown";
+        latc_cfg_timing_report(source, "stage1_bundle",
+                               exact ? "ranges" : "full", cfg_us);
+    }
     printf("output=%s\n", output);
     return 0;
 }
@@ -879,16 +891,19 @@ int main(int argc, char **argv)
             int fd = exact ? open(argv[4], O_RDONLY | O_CLOEXEC) : -1;
             bool pe = fd >= 0 && lat_pe_image_has_magic_fd_v2(fd);
             if (fd >= 0) close(fd);
+            gint64 cfg_start = latc_cfg_timing_start();
             int analyze_result = pe ?
                 cfg_load_exec_ranges(argv[4], &program, error, sizeof(error)) :
                 cfg_analyze_elf(argv[4], &options, &program,
                                 error, sizeof(error));
+            gint64 cfg_us = latc_cfg_timing_elapsed(cfg_start);
             if (analyze_result ||
                 (argc == 5 && file_digest(argv[4], digest,
                                           error, sizeof(error)))) {
                 fprintf(stderr, "latc: %s\n", error);
                 return 1;
             }
+            gint64 apply_start = cfg_start ? g_get_monotonic_time() : 0;
             if (argc == 6) {
                 size_t matched, unmatched, ignored;
                 if (latc_tbset_apply(argv[5], argv[4], &program, true,
@@ -899,8 +914,22 @@ int main(int argc, char **argv)
                     return 1;
                 }
             }
+            gint64 apply_us = latc_cfg_timing_elapsed(apply_start);
+            char source[65];
+            if (cfg_start) {
+                digest_hex(digest, source);
+                latc_cfg_timing_report(source, "emit_aot_v2", "full", cfg_us);
+            }
+            gint64 pack_start = cfg_start ? g_get_monotonic_time() : 0;
             result = lat_aot_v2_emit_module_sources_with_cfg(
                 argv[2], argv[3], &program, digest, error, sizeof(error));
+            if (cfg_start) {
+                fprintf(stderr, "latc: compile timing source=%s"
+                        " emit_tbset_apply_ms=%" G_GINT64_FORMAT
+                        " emit_module_pack_ms=%" G_GINT64_FORMAT "\n",
+                        source, apply_us / 1000,
+                        latc_cfg_timing_elapsed(pack_start) / 1000);
+            }
             cfg_program_destroy(&program);
         }
         if (result) {
