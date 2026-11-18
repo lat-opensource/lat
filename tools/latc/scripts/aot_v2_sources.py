@@ -71,7 +71,11 @@ def load_generated_sources(repository_root: Path,
     mapped_imports = set()
     for entry in result:
         if config_new_world:
-            mapped = entry.target.is_relative_to(imported_root)
+            try:
+                entry.target.relative_to(imported_root)
+                mapped = True
+            except ValueError:
+                mapped = False
         else:
             try:
                 entry.target.relative_to(imported_root)
