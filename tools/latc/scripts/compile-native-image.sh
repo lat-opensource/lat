@@ -69,6 +69,11 @@ compile_part()
     directory=$3
     mkdir "$directory"
     missing=$directory/missing.tbset
+    if [ -n "${LATC_SHARED_STAGE1_BUNDLE:-}" ]; then
+        export LATC_BUNDLE_TBSET=$part
+    else
+        unset LATC_BUNDLE_TBSET
+    fi
     status=0
     LATC_NATIVE_IMAGE_OUT="$image" LATC_NATIVE_MISSING_OUT="$missing" \
         "$script_dir/compile-aot.sh" "$latc" "$runner" "$guest" \
@@ -129,6 +134,20 @@ if [ "$planned" -eq 1 ]; then
         "$latc" validate-native-base "$paired" "$LATC_NATIVE_BASE"
     fi
     report_timing plan_prepare
+    case "${LATC_REUSE_STAGE1_BUNDLE:-1}" in
+        0) ;;
+        1)
+            shared_stage1=$work/stage1.la64
+            "$latc" compile "$guest" -o "$shared_stage1" --runner "$runner" \
+                >/dev/null
+            report_timing stage1_bundle
+            export LATC_SHARED_STAGE1_BUNDLE=$shared_stage1
+            ;;
+        *)
+            echo 'latc: invalid LATC_REUSE_STAGE1_BUNDLE' >&2
+            exit 2
+            ;;
+    esac
     while read -r mode name; do
         case "$mode" in exact|exact-static) ;; *) exit 1 ;; esac
         case "$name" in required-*.tbset|static-*.tbset) ;; *) exit 1 ;; esac

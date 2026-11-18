@@ -40,16 +40,30 @@ if [ -z "$tbset" ]; then
     "$latc" emit-static-tbset "$guest" -o "$tbset" >/dev/null
 fi
 
-if [ -n "$tbset" ]; then
-    "$latc" compile "$guest" -o "$work/stage1.la64" --runner "$runner" \
+stage1=${LATC_SHARED_STAGE1_BUNDLE:-$work/stage1.la64}
+if [ -n "${LATC_SHARED_STAGE1_BUNDLE:-}" ]; then
+    if [ ! -s "$stage1" ] || [ ! -x "$stage1" ]; then
+        echo "latc: shared stage1 bundle is missing or not executable" >&2
+        exit 1
+    fi
+elif [ -n "$tbset" ]; then
+    "$latc" compile "$guest" -o "$stage1" --runner "$runner" \
         --tbset "$tbset" --tbset-ignore-outside-exec >/dev/null
+    report_timing stage1_bundle
 else
-    "$latc" compile "$guest" -o "$work/stage1.la64" --runner "$runner" \
+    "$latc" compile "$guest" -o "$stage1" --runner "$runner" \
         >/dev/null
+    report_timing stage1_bundle
 fi
-report_timing stage1_bundle
+if [ -n "${LATC_SHARED_STAGE1_BUNDLE:-}" ]; then
+    if [ -z "$tbset" ]; then
+        echo "latc: shared stage1 bundle requires a TB set" >&2
+        exit 1
+    fi
+    export LATC_BUNDLE_TBSET=$tbset
+fi
 HOME="$work/home" LATX_AOT=1 LATX_AOT_V2=0 LATX_AOT_V2_AUTOSTART=0 LATC_EMIT_AOT=1 \
-    LATC_NAMED_GUEST="$named_guest" "$work/stage1.la64"
+    LATC_NAMED_GUEST="$named_guest" "$stage1"
 report_timing translate_export
 if [ -n "${LATC_NATIVE_IMAGE_OUT:-}" ]; then
     if [ ! -s "$LATC_NATIVE_IMAGE_OUT" ]; then

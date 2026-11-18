@@ -103,14 +103,23 @@ elif command == 'compile':
     if os.environ.get('EXPECT_EXACT_STATIC'):
         assert os.environ['LATC_TBSET_SELECTION'] == 'exact-static'
         assert os.environ['LATC_NATIVE_STATIC_CHECK'] == '1'
-    data = pathlib.Path(a[a.index('--tbset') + 1]).read_bytes()
-    keys = [r[0] for r in struct.iter_unpack('<QII', data[64:])]
+    tbset_arg = None
+    if '--tbset' in a:
+        tbset_arg = a[a.index('--tbset') + 1]
+        data = pathlib.Path(tbset_arg).read_bytes()
+        keys = [r[0] for r in struct.iter_unpack('<QII', data[64:])]
+    else:
+        keys = []
     if os.environ.get('LATC_NATIVE_BASE_MODULE'):
         covered = set(json.loads(pathlib.Path(os.environ['LATC_NATIVE_BASE_MODULE']).read_text()))
         assert not covered.intersection(keys), (covered, keys)
     failure = int(os.environ.get('FAILURE', '0'))
-    code = '#!/usr/bin/env python3\nimport json, os, pathlib, sys\n'
+    code = '#!/usr/bin/env python3\nimport json, os, pathlib, struct, sys\n'
+    code += 'source=os.environ.get("LATC_BUNDLE_TBSET")\n'
+    code += 'data=pathlib.Path(source).read_bytes() if source else None\n'
     code += 'keys=' + repr(keys) + '\n'
+    code += 'keys=[r[0] for r in struct.iter_unpack("<QII", data[64:])] if data else keys\n'
+    code += 'open(os.environ["BUNDLE_RUNS"], "a").write(str(len(keys))+"\\n")\n'
     code += 'status=' + str(failure) + ' or (75 if len(keys)>2 else 0)\n'
     code += 'p=pathlib.Path(os.environ["LATC_NATIVE_IMAGE_OUT"])\n'
     code += 'p.write_text(json.dumps(keys))\nsys.exit(status)\n'
@@ -131,7 +140,8 @@ else:
 ''')
         fake.chmod(0o700)
         env = {**os.environ, 'REAL_LATC': latc, 'INPUT': str(source),
-               'TMPDIR': str(work), 'CALLS': str(work / 'calls')}
+               'TMPDIR': str(work), 'CALLS': str(work / 'calls'),
+               'BUNDLE_RUNS': str(work / 'bundle-runs')}
         output = work / 'image'
         for mode in ('success', 'static', 'exact-static', 'multi-plan', 'ordinary-failure', 'merge-failure',
                      'singleton-exhaustion', 'nonmodule-exhaustion',
@@ -161,6 +171,7 @@ else:
             if mode in ('singleton-exhaustion', 'nonmodule-exhaustion'):
                 run_env['FAILURE'] = '75'
             (work / 'calls').write_text('')
+            (work / 'bundle-runs').write_text('')
             args = [script, '--module', fake, work / 'runner', guest, output]
             if mode == 'nonmodule-exhaustion':
                 args.remove('--module')
@@ -174,10 +185,12 @@ else:
                 assert result.returncode == 0, result.stderr
                 assert json.loads(output.read_text()) == [key[0] for key in keys]
                 if paired:
-                    assert calls.count('compile') == (0 if mode == 'paired-empty' else 1)
+                    assert calls.count('compile') == 1, (mode, calls)
                     assert calls.count('merge-native') == (0 if mode == 'paired-empty' else 1)
                     assert calls.count('missing-module-tbset') == 9
                 else:
+                    expected_compiles = 9 if mode == 'exact-static' else 1
+                    assert calls.count('compile') == expected_compiles, (mode, calls)
                     assert calls.count('split-tbset') == (0 if mode == 'multi-plan' else 4)
                     assert calls.count('merge-native') == (8 if mode == 'multi-plan' else 4)
             else:

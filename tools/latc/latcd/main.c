@@ -1346,7 +1346,10 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         g_strdup_printf("LATC_SCRIPT_DIR=%s", script_dir) : NULL;
     const char *disable_local_dispatch =
         getenv("LATC_DISABLE_LOCAL_DISPATCH");
-    const char *environment[21];
+    const char *reuse_stage1 = getenv("LATC_REUSE_STAGE1_BUNDLE");
+    char *reuse_stage1_environment = reuse_stage1 ?
+        g_strdup_printf("LATC_REUSE_STAGE1_BUNDLE=%s", reuse_stage1) : NULL;
+    const char *environment[22];
     size_t environment_count = 0;
     environment[environment_count++] = "PATH=/usr/bin:/bin";
     environment[environment_count++] = "LANG=C";
@@ -1374,6 +1377,9 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     if (disable_local_dispatch && *disable_local_dispatch) {
         environment[environment_count++] = "LATC_DISABLE_LOCAL_DISPATCH=1";
+    }
+    if (reuse_stage1_environment) {
+        environment[environment_count++] = reuse_stage1_environment;
     }
     environment[environment_count++] = "LATC_SKIP_FINAL_INSPECT=1";
     environment[environment_count] = NULL;
@@ -1428,6 +1434,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         g_free(trusted_digest);
         g_free(closure_environment);
         g_free(selection_environment);
+        g_free(reuse_stage1_environment);
         return fail(error, error_size, "cannot start compiler: %s",
                     strerror(errno));
     }
@@ -1465,6 +1472,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     g_free(trusted_digest);
     g_free(closure_environment);
     g_free(selection_environment);
+    g_free(reuse_stage1_environment);
     if (waited < 0) {
         return fail(error, error_size, "cannot wait for compiler: %s",
                     strerror(errno));

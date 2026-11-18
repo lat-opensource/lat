@@ -39,6 +39,7 @@ FORMAT_OBJ := $(BUILD)/format/bundle.o
 .PHONY: all clean test test-native test-native-shell test-native-long-tb \
 	 test-native-config-replay test-native-tu-config test-native-config-plan test-native-constants \
 	 test-native-tu-extract \
+ test-external-tbset-selection \
 	test-aot-native test-spec-analyze test-spec-gzip test-spec-gzip-aot \
 		test-spec-gzip-native test-specint-native test-aot-v2 \
 		test-specint-aot-v2 \
@@ -79,6 +80,12 @@ test-native-config-plan:
 test-native-tu-extract:
 	@test -n "$(INSTALL_PREFIX)" -a -n "$(EXPORTS)" -a -n "$(PLANS)" -a -n "$(WORK)"
 	python3 tests/test-native-tu-extract.py "$(INSTALL_PREFIX)/bin/latc" "$(EXPORTS)" "$(PLANS)" "$(WORK)"
+
+test-external-tbset-selection:
+	@test -n "$(AOT_V2_LATC)" -a -n "$(AOT_V2_RUNNER)" -a -n "$(AOT_V2_RUNTIME_DIR)" -a -n "$(EXTERNAL_TBSET_GUEST)" || \
+	  { echo "usage: make test-external-tbset-selection AOT_V2_LATC=... AOT_V2_RUNNER=... AOT_V2_RUNTIME_DIR=... EXTERNAL_TBSET_GUEST=..."; exit 2; }
+	python3 tests/test-external-tbset-selection.py $(AOT_V2_LATC) \
+	  $(AOT_V2_RUNNER) $(AOT_V2_RUNTIME_DIR) $(EXTERNAL_TBSET_GUEST)
 
 $(BUILD)/liblatc_cfg.a: $(CFG_OBJ) $(CAPSTONE_OBJ)
 	$(AR) rcs $@ $^

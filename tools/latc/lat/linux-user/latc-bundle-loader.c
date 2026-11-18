@@ -3,6 +3,7 @@
 #include "latc-bundle-loader.h"
 #include "latc-bundle-format.h"
 #include "lat-aot-v2.h"
+#include "lat-tb-key-set.h"
 
 #include "accel/tcg/internal.h"
 #include "exec/exec-all.h"
@@ -877,6 +878,36 @@ static int read_cfg(void *buffer, size_t size, uint64_t offset)
                  (off_t)(bundle_footer.cfg_offset + offset)) == (ssize_t)size ? 0 : -1;
 }
 
+static int embedded_guest_base(const Elf64_Ehdr *elf, uint64_t *guest_base)
+{
+    if (!elf || !guest_base || elf->e_phentsize != sizeof(Elf64_Phdr) ||
+        !elf->e_phnum || elf->e_phoff > bundle_footer.guest_size ||
+        elf->e_phnum > (bundle_footer.guest_size - elf->e_phoff) /
+                           sizeof(Elf64_Phdr) ||
+        bundle_footer.guest_offset > UINT64_MAX - elf->e_phoff) {
+        return -1;
+    }
+
+    uint64_t base = UINT64_MAX;
+    for (uint16_t i = 0; i < elf->e_phnum; i++) {
+        Elf64_Phdr program;
+        uint64_t offset = bundle_footer.guest_offset + elf->e_phoff +
+                          i * sizeof(program);
+        if (pread(bundle_self_fd, &program, sizeof(program), (off_t)offset) !=
+            (ssize_t)sizeof(program)) {
+            return -1;
+        }
+        if (program.p_type == PT_LOAD && program.p_memsz) {
+            base = MIN(base, program.p_vaddr);
+        }
+    }
+    if (base == UINT64_MAX) {
+        return -1;
+    }
+    *guest_base = base;
+    return 0;
+}
+
 uint64_t latc_bundle_tb_count(void)
 {
     LatcDiskCfgHeader header;
@@ -1000,6 +1031,65 @@ void latc_bundle_pretranslate(struct CPUState *cpu, uint64_t guest_entry)
 #ifdef CONFIG_LATX_AOT
         uint8_t replay_digest[32];
         bool replay = latx_translation_config_native_replay_digest(replay_digest);
+        const char *external_tbset = getenv("LATC_BUNDLE_TBSET");
+        if (external_tbset) {
+            uint8_t source_digest[32];
+            uint64_t guest_base;
+            LatTbKeySet keys = {0};
+            char error[256] = {0};
+            if (latc_bundle_verified_guest_digest(source_digest) != 1 ||
+                embedded_guest_base(&elf, &guest_base)) {
+                fprintf(stderr,
+                        "latc: cannot identify embedded guest for external TB set\n");
+                exit(EXIT_FAILURE);
+            }
+            if (lat_tb_key_set_read_file(external_tbset, source_digest, &keys,
+                                         error, sizeof(error))) {
+                fprintf(stderr, "latc: invalid external TB set: %s\n", error);
+                exit(EXIT_FAILURE);
+            }
+            if (!keys.count) {
+                lat_tb_key_set_destroy(&keys);
+                fprintf(stderr, "latc: external TB set is empty\n");
+                exit(EXIT_FAILURE);
+            }
+            for (size_t i = 0; i < keys.count; i++) {
+                const LatTbKey *key = &keys.keys[i];
+                if (key->guest_rva > UINT64_MAX - guest_base ||
+                    key->guest_rva + guest_base > UINT64_MAX - load_bias) {
+                    lat_tb_key_set_destroy(&keys);
+                    fprintf(stderr,
+                            "latc: external TB key address overflows\n");
+                    exit(EXIT_FAILURE);
+                }
+                uint64_t pc = guest_base + key->guest_rva + load_bias;
+                if (!program_address(pc)) {
+                    lat_tb_key_set_destroy(&keys);
+                    fprintf(stderr,
+                            "latc: external TB key 0x%" PRIx64
+                            " is outside embedded executable ranges\n",
+                            key->guest_rva);
+                    exit(EXIT_FAILURE);
+                }
+                if (replay && !(key->flags & LAT_AOT_TB_PARALLEL)) {
+                    lat_tb_key_set_destroy(&keys);
+                    fprintf(stderr,
+                            "latc: native replay requires parallel TB keys\n");
+                    exit(EXIT_FAILURE);
+                }
+                uint32_t tb_cflags = tbset_cflags(cflags, key->flags);
+                aot_compile_key_add(pc, tb_cflags,
+                                    IS_CODE64 | IS_AOT_BOUNDED);
+            }
+            stat_cfg_tbs = header.tb_count;
+            stat_selected = keys.count;
+            stat_pretranslated = keys.count;
+            stat_failed = 0;
+            lat_tb_key_set_destroy(&keys);
+            pretranslation_complete = true;
+            write_stats();
+            return;
+        }
         for (uint64_t i = 0; i < header.tb_count; i++) {
             LatcDiskTb disk_tb;
             if (read_cfg(&disk_tb, sizeof(disk_tb),
