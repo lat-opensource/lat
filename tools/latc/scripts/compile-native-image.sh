@@ -120,7 +120,25 @@ esac
 if [ "$planned" -eq 1 ]; then
     plan=${LATC_NATIVE_PLAN_DIRECTORY:-$work/plan}
     set --
-    if [ "$static_tbset" -eq 1 ]; then set -- --static; fi
+    case "${LATC_WRITE_PLAN_CFG:-0}" in
+        0) ;;
+        1)
+            plan_config=$plan.config
+            mkdir -m 700 "$work/config-home"
+            case "$guest" in /*) query_source=$guest ;; *) query_source=$PWD/$guest ;; esac
+            ln -s "$query_source" "$work/x86-guest"
+            # Query the same runner, export settings and guest basename as the shards.
+            HOME="$work/config-home" LATX_AOT=1 LATX_AOT_V2=0 LATX_AOT_V2_AUTOSTART=0 \
+                LATC_EMIT_AOT=1 "$runner" --latc-translation-config-out "$plan_config" \
+                "$work/x86-guest" >/dev/null
+            chmod 0400 "$plan_config"
+            export LATC_PLAN_CONFIG_VERIFY=$plan_config
+            set -- --translation-config "$plan_config"
+            report_timing plan_config
+            ;;
+        *) echo 'latc: invalid LATC_WRITE_PLAN_CFG' >&2; exit 2 ;;
+    esac
+    if [ "$static_tbset" -eq 1 ]; then set -- "$@" --static; fi
     "$latc" plan-tbset "$guest" "$tbset" "$plan" "$@"
     report_timing plan
     "$latc" list-tbplan "$guest" "$plan" >"$work/parts"

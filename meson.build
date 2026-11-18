@@ -617,6 +617,7 @@ if 'CONFIG_LATX' in config_host
       'tools/latc/compiler/latc.c',
       'tools/latc/compiler/tbset.c',
       'tools/latc/compiler/tbplan.c',
+      'tools/latc/compiler/plan-cfg.c',
       'tools/latc/aot-v2/common/tb-key-set.c',
       'tools/latc/aot-v2/compiler/module-pack.c',
       'tools/latc/aot-v2/compiler/module-inspect.c',

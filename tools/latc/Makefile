@@ -97,6 +97,7 @@ $(BUILD)/capstone/%.o: $(CAPSTONE_DIR)/%.c
 	  -MMD -MP -c -o $@ $<
 
 $(BUILD)/latc: $(BUILD)/compiler/latc.o $(BUILD)/compiler/tbset.o $(BUILD)/compiler/tbplan.o \
+        $(BUILD)/compiler/plan-cfg.o \
 		$(BUILD)/aot-v2/common/tb-key-set.o \
 		$(BUILD)/aot-v2/compiler/module-pack.o \
 		$(BUILD)/aot-v2/compiler/module-inspect.o \
@@ -451,6 +452,7 @@ $(BUILD)/tests/test-native-migration-v12 \
 	$(BUILD)/tests/test-tbset-selection $(BUILD)/tests/cfg-fixture
 	$(BUILD)/tests/test-tb-closure
 	python3 tests/test-tbplan.py $(BUILD)/latc $(BUILD)/tests/cfg-fixture
+	python3 tests/test-plan-cfg.py $(BUILD)/latc $(BUILD)/tests/cfg-fixture $(BUILD)/tests/test-plan-cfg
 	$(BUILD)/tests/test-static-capability $(BUILD)/tests/cfg-fixture
 	$(BUILD)/tests/test-gpr-writes
 	$(BUILD)/tests/test-gpr-constants
@@ -691,6 +693,15 @@ test: $(BUILD)/tests/test-elf-pointer
 $(BUILD)/tests/test-elf-pointer: tests/test-elf-pointer.c $(BUILD)/liblatc_cfg.a
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(BUILD)/tests/test-plan-cfg: tests/test-plan-cfg.c $(BUILD)/compiler/plan-cfg.o \
+        $(BUILD)/compiler/tbset.o $(BUILD)/aot-v2/common/tb-key-set.o \
+        $(BUILD)/aot-v2/common/translation-config.o $(BUILD)/aot-v2/compiler/module-pack.o \
+        $(BUILD)/native/format/native-image.o $(BUILD)/liblatc_cfg.a
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) -Icompiler $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+test: $(BUILD)/tests/test-plan-cfg
 
 $(BUILD)/tests/test-cfi-entry: tests/test-cfi-entry.c $(BUILD)/liblatc_cfg.a
 	@mkdir -p $(dir $@)
@@ -1587,6 +1598,7 @@ clean:
 	rm -rf $(BUILD)
 
 -include $(CFG_OBJ:.o=.d) $(BUILD)/compiler/latc.d \
+$(BUILD)/compiler/tbplan.d $(BUILD)/compiler/plan-cfg.d \
 	$(BUILD)/compiler/tbset.d $(BUILD)/format/bundle.d \
 	$(BUILD)/native/format/native-tu-plan.d \
 	$(BUILD)/native/format/native-tu-audit.d \

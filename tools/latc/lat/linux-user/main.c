@@ -732,14 +732,14 @@ static int write_translation_config(const LatTranslationConfig *snapshot)
     return 0;
 }
 
-static int load_translation_config(void)
+static int read_translation_config(const char *path, LatTranslationConfig *config)
 {
     uint8_t data[LAT_TRANSLATION_CONFIG_HEADER_SIZE +
         8 * (LAT_CONFIG_FIELD_COUNT + LAT_TRANSLATION_CONFIG_FEATURE_LIMIT)];
     struct stat status;
     char error[256];
     LatTranslationConfig identity;
-    int fd = open(translation_config_input,
+    int fd = open(path,
                   O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0 || fstat(fd, &status) || !S_ISREG(status.st_mode) ||
         status.st_size < LAT_TRANSLATION_CONFIG_HEADER_SIZE ||
@@ -758,8 +758,17 @@ static int load_translation_config(void)
 #endif
                                      FEATURE_WORDS, error, sizeof(error)) ||
         lat_translation_config_decode(data, status.st_size, identity.build_id,
-                                       &replay_config, error, sizeof(error))) {
+                                       config, error, sizeof(error))) {
         fprintf(stderr, "latc: %s\n", error);
+        return -1;
+    }
+    return 0;
+}
+
+static int load_translation_config(void)
+{
+    char error[256];
+    if (read_translation_config(translation_config_input, &replay_config)) {
         return -1;
     }
     /* Incomplete replay is quarantined to verified native-export bundles. */
@@ -775,7 +784,12 @@ static int load_translation_config(void)
                         "compilation replay is not implemented\n");
         return -1;
     }
-    if (replay_config.guest_abi != identity.guest_abi ||
+#ifdef TARGET_X86_64
+    const LatTranslationGuestAbi abi = LAT_CONFIG_ABI_X86_64;
+#else
+    const LatTranslationGuestAbi abi = LAT_CONFIG_ABI_I386;
+#endif
+    if (replay_config.guest_abi != abi ||
         replay_config.feature_count != FEATURE_WORDS ||
         replay_config.compatibility_complete) {
         fprintf(stderr, "latc: unsupported translation configuration domain\n");
@@ -1742,6 +1756,7 @@ int main(int argc, char **argv, char **envp)
         "LATC_DISABLE_PRETRANSLATE", "LATC_EMIT_AOT",
         "LATC_NAMED_GUEST", "LATC_PROFILE_OUT", "LATC_STATS_OUT",
         "LATC_TRANSLATION_CONFIG_FROM", "LATC_PE_TARGET_CONFIG",
+        "LATC_PLAN_CONFIG_VERIFY",
         "LATX_AOT_V2_SOURCE", "LATX_AOT_V2_TEST_HWCAP",
         "LATX_AOT_V2_TEST_LIFECYCLE_ROUNDS",
         "LATX_AOT_V2_TEST_SIGNAL_INVALIDATION_RACE",
@@ -2041,6 +2056,23 @@ int main(int argc, char **argv, char **envp)
     tcg_region_init();
     latx_dt_init();
     if (!translation_config_input) latx_handle_args(exec_path);
+    const char *plan_config_path = getenv("LATC_PLAN_CONFIG_VERIFY");
+    if (plan_config_path) {
+        LatTranslationConfig plan_config;
+        char error[256];
+        if (!latc_bundle_native_export_eligible() || !getenv("LATC_EMIT_AOT") ||
+            translation_config_input || read_translation_config(plan_config_path, &plan_config)) {
+            fprintf(stderr, "latc: invalid plan export configuration snapshot\n");
+            close(execfd);
+            return EXIT_FAILURE;
+        }
+        if (latx_translation_config_verify(env, cpu->tcg_cflags, &plan_config,
+                                           error, sizeof(error))) {
+            fprintf(stderr, "latc: plan export configuration: %s\n", error);
+            close(execfd);
+            return EXIT_FAILURE;
+        }
+    }
     if (translation_config_native_worker) {
         char error[256];
         if (latx_translation_config_verify(env, cpu->tcg_cflags, &replay_config,

@@ -58,7 +58,8 @@ static void usage(const char *name)
     fprintf(stderr, "  %s validate-native-base MODULE NATIVE_IMAGE\n", name);
     fprintf(stderr, "  %s split-tbset TBSET LEFT RIGHT\n", name);
     fprintf(stderr, "  %s plan-tbset X86_ELF TBSET DIRECTORY"
-                    " [--static] [--batch-size N] [--work-budget N]\n", name);
+                    " [--static] [--batch-size N] [--work-budget N]"
+                    " [--translation-config FILE]\n", name);
     fprintf(stderr, "  %s list-tbplan X86_ELF DIRECTORY\n", name);
     fprintf(stderr, "  %s validate-tbplan-module X86_ELF DIRECTORY MODULE\n", name);
     fprintf(stderr, "  %s validate-module-replacement OLD_MODULE NEW_MODULE\n",
@@ -582,9 +583,12 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "plan-tbset")) {
         if (argc < 5) { usage(argv[0]); return 2; }
         bool static_input = false;
+        const char *config_path = NULL;
         size_t batch = 65536, work = 20000;
         for (int i = 5; i < argc; i++) {
             if (!strcmp(argv[i], "--static")) static_input = true;
+            else if (!strcmp(argv[i], "--translation-config") &&
+                     i + 1 < argc && !config_path) config_path = argv[++i];
             else if ((!strcmp(argv[i], "--batch-size") ||
                       !strcmp(argv[i], "--work-budget")) && i + 1 < argc) {
                 bool is_batch = !strcmp(argv[i], "--batch-size");
@@ -599,7 +603,7 @@ int main(int argc, char **argv)
         }
         char error[256] = {0};
         if (latc_tbplan_write(argv[2], argv[3], argv[4], static_input, batch, work,
-                              error, sizeof(error))) {
+                              config_path, error, sizeof(error))) {
             fprintf(stderr, "latc: %s\n", error);
             return 1;
         }

@@ -6,6 +6,7 @@
 
 int latc_tbplan_write(const char *source, const char *input, const char *directory,
                        bool static_input, size_t batch_size, size_t work_budget,
+                       const char *config_path,
                        char *error, size_t error_size);
 /* Prints safe relative shard names/modes only after validating the whole plan. */
 int latc_tbplan_list(const char *source, const char *directory,

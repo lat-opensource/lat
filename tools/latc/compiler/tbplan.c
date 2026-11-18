@@ -3,6 +3,7 @@
 #endif
 #include "tbplan.h"
 #include "cfg-timing.h"
+#include "plan-cfg.h"
 #include "tbset.h"
 #include "lat-tb-key-set.h"
 #include "lat-aot-v2.h"
@@ -13,10 +14,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glib.h>
+#include <linux/fs.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 static int fail(char *error, size_t size, const char *format, ...)
@@ -55,6 +58,23 @@ static char *file_sha(const char *path, bool source)
     char *result = g_strdup(g_checksum_get_string(sum));
     g_checksum_free(sum);
     return result;
+}
+
+static bool parse_sha(const char *hex, uint8_t digest[32])
+{
+    if (!hex || strlen(hex) != 64) return false;
+    for (size_t i = 0; i < 32; i++) {
+        int high = g_ascii_xdigit_value(hex[2 * i]);
+        int low = g_ascii_xdigit_value(hex[2 * i + 1]);
+        if (high < 0 || low < 0) return false;
+        digest[i] = (high << 4) | low;
+    }
+    return true;
+}
+
+static void format_sha(const uint8_t digest[32], char hex[65])
+{
+    for (size_t i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
 }
 
 static int compare_key(const void *a, const void *b)
@@ -129,10 +149,17 @@ static int save_shard(const char *directory, GKeyFile *manifest, size_t index,
 
 int latc_tbplan_write(const char *source, const char *input, const char *directory,
                        bool static_input, size_t batch_size, size_t work_budget,
+                       const char *config_path,
                        char *error, size_t error_size)
 {
     if (!batch_size || batch_size > LAT_AOT_V2_TBSET_RECORD_LIMIT || !work_budget)
         return fail(error, error_size, "invalid plan budget");
+    const char *mode = g_getenv("LATC_WRITE_PLAN_CFG");
+    if (mode && strcmp(mode, "0") && strcmp(mode, "1"))
+        return fail(error, error_size, "invalid LATC_WRITE_PLAN_CFG");
+    bool write_cfg = mode && !strcmp(mode, "1");
+    if (write_cfg != (config_path != NULL))
+        return fail(error, error_size, "plan CFG output requires a translation configuration");
     CfgProgram program = {0};
     CfgAnalyzeOptions options = {.resolve_jump_tables = true};
     LatTbKeySet requested = {0};
@@ -144,23 +171,63 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
     GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
     LatcTbClosure *closure = NULL;
     char *source_sha = NULL;
+    g_autofree char *staging = NULL;
+    g_autofree char *input_sha = NULL;
+    const char *output_dir = directory;
+    LatcPlanCfgIdentity cfg_identity = {.analysis_options = LATC_PLAN_CFG_JUMP_TABLES};
+    LatcPlanCfgInfo cfg_info = {0};
     bool made_directory = false;
     int result = -1;
+    if (write_cfg) {
+        input_sha = file_sha(input, false);
+        if (!parse_sha(input_sha, cfg_identity.input_tbset)) {
+            fail(error, error_size, "cannot hash original plan TB set");
+            goto out;
+        }
+        if (latc_plan_cfg_config_digest(config_path, cfg_identity.translation_config,
+                                        error, error_size)) goto out;
+    }
     gint64 cfg_start = latc_cfg_timing_start();
     if (cfg_analyze_elf(source, &options, &program, error, error_size)) goto out;
     gint64 cfg_us = latc_cfg_timing_elapsed(cfg_start);
+    if (write_cfg) {
+        gint64 artifact_start = latc_cfg_timing_start();
+        source_sha = file_sha(source, true);
+        if (!parse_sha(source_sha, cfg_identity.source)) {
+            fail(error, error_size, "cannot hash plan source");
+            goto out;
+        }
+        if (cfg_start) latc_cfg_timing_report(source_sha, "plan", "full", cfg_us);
+        staging = g_strdup_printf("%s.staging.XXXXXX", directory);
+        if (!mkdtemp(staging)) {
+            fail(error, error_size, "cannot create private plan staging directory");
+            goto out;
+        }
+        made_directory = true;
+        output_dir = staging;
+        g_autofree char *path = g_build_filename(staging, LATC_PLAN_CFG_NAME, NULL);
+        if (latc_plan_cfg_write(path, &cfg_identity, &program, &cfg_info,
+                                 error, error_size)) goto out;
+        g_ptr_array_add(created, g_steal_pointer(&path));
+        if (artifact_start) {
+            fprintf(stderr, "latc: compile timing source=%s plan_cfg_write_ms=%"
+                    G_GINT64_FORMAT " plan_cfg_bytes=%" G_GUINT64_FORMAT "\n",
+                    source_sha, latc_cfg_timing_elapsed(artifact_start) / 1000,
+                    cfg_info.bytes);
+        }
+    }
     gint64 discovery_start = cfg_start ? g_get_monotonic_time() : 0;
     if (latc_tbset_prepare_discovery(input, source, &program, static_input,
                                       digest, error, error_size) ||
         lat_tb_key_set_read_file(input, digest, &requested, error, error_size)) goto out;
-    source_sha = file_sha(source, true);
+    if (!source_sha) source_sha = file_sha(source, true);
     if (!source_sha) { fail(error, error_size, "cannot hash plan source"); goto out; }
     for (unsigned i = 0; i < 32; i++) {
         unsigned byte = (g_ascii_xdigit_value(source_sha[2*i]) << 4) |
                         g_ascii_xdigit_value(source_sha[2*i+1]);
         if (digest[i] != byte) { fail(error, error_size, "plan source identity changed"); goto out; }
     }
-    if (cfg_start) latc_cfg_timing_report(source_sha, "plan", "full", cfg_us);
+    if (cfg_start && !write_cfg) latc_cfg_timing_report(source_sha, "plan", "full", cfg_us);
     ElfFile elf;
     elf_load(source, &elf);
     uint64_t base = UINT64_MAX;
@@ -210,8 +277,16 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
     gint64 write_start = cfg_start ? g_get_monotonic_time() : 0;
     gint64 sync_us = 0;
     gint64 *sync_time = cfg_start ? &sync_us : NULL;
-    if (mkdir(directory, 0700)) { fail(error, error_size, "cannot create plan directory"); goto out; }
-    made_directory = true;
+    if (!write_cfg) {
+        if (mkdir(output_dir, 0700)) { fail(error, error_size, "cannot create plan directory"); goto out; }
+        made_directory = true;
+    } else {
+        g_autofree char *final_input_sha = file_sha(input, false);
+        if (g_strcmp0(input_sha, final_input_sha)) {
+            fail(error, error_size, "original plan TB set changed");
+            goto out;
+        }
+    }
     size_t shards = 0;
     uint64_t total = 0;
     for (unsigned kind = 0; kind < 2; kind++) {
@@ -219,7 +294,7 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
             LatTbKeySet part = {.keys = &g_array_index(sets[kind], LatTbKey, i),
                 .count = MIN(batch_size, sets[kind]->len - i), .sequence = requested.sequence};
             memcpy(part.source_sha256, digest, 32);
-            if (save_shard(directory, manifest, shards++, kind, &part, created,
+            if (save_shard(output_dir, manifest, shards++, kind, &part, created,
                              sync_time, error, error_size)) goto out;
             for (size_t j = 0; j < part.count; j++) hash_key(sum, kind, &part.keys[j]);
             total += part.count;
@@ -233,7 +308,17 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
     g_key_file_set_string(manifest, "plan", "identity", g_checksum_get_string(sum));
     g_key_file_set_uint64(manifest, "plan", "shards", shards);
     g_key_file_set_uint64(manifest, "plan", "keys", total);
-    char *path = g_build_filename(directory, "plan.ini", NULL);
+    if (write_cfg) {
+        char payload_sha[65], config_sha[65];
+        format_sha(cfg_info.payload_sha, payload_sha);
+        format_sha(cfg_identity.translation_config, config_sha);
+        g_key_file_set_string(manifest, "base-cfg", "name", LATC_PLAN_CFG_NAME);
+        g_key_file_set_string(manifest, "base-cfg", "payload-sha256", payload_sha);
+        g_key_file_set_string(manifest, "base-cfg", "input-sha256", input_sha);
+        g_key_file_set_string(manifest, "base-cfg", "config-sha256", config_sha);
+        g_key_file_set_uint64(manifest, "base-cfg", "bytes", cfg_info.bytes);
+    }
+    char *path = g_build_filename(output_dir, "plan.ini", NULL);
     gsize length;
     char *data = g_key_file_to_data(manifest, &length, NULL);
     int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
@@ -246,10 +331,14 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
     g_free(path);
     g_free(data);
     if (!result) {
-        fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        fd = open(output_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd < 0 || plan_fsync(fd, sync_time))
             result = fail(error, error_size, "cannot synchronize plan directory");
         if (fd >= 0) close(fd);
+    }
+    if (!result && write_cfg &&
+        syscall(SYS_renameat2, AT_FDCWD, staging, AT_FDCWD, directory, RENAME_NOREPLACE)) {
+        result = fail(error, error_size, "cannot publish base CFG plan without replacing an existing plan");
     }
     if (!result && cfg_start) {
         gint64 write_us = latc_cfg_timing_elapsed(write_start) - sync_us;
@@ -267,7 +356,7 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
 out:
     if (result) {
         for (guint i = 0; i < created->len; i++) unlink(g_ptr_array_index(created, i));
-        if (made_directory) rmdir(directory);
+        if (made_directory) rmdir(output_dir);
     }
     g_free(source_sha);
     latc_tb_closure_free(closure);
