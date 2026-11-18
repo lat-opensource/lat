@@ -2,6 +2,7 @@
 """Verify one-source generation boundaries with deterministic compile gates."""
 
 import array
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -85,6 +86,138 @@ def make_keys(latc, source, output):
 def current_keys(cache, source_sha):
     manifest = json.loads((cache / f"{source_sha}.current").read_text())
     return set(tb_key_set.read_key_set(cache / manifest["tbset"])[2])
+
+
+def check_plan_cfg_publication(prefix, guest, work):
+    """Use real modules to check replay, restart, and pre-commit rollback."""
+    work.mkdir(mode=0o700)
+    latc = prefix / "bin/latc"
+    latcd = prefix / "bin/latcd"
+    runner = prefix / "bin/latx-x86_64"
+    source_sha = hashlib.sha256(guest.read_bytes()).hexdigest()
+    initial, late = work / "initial.tbset", work / "late.tbset"
+    entry = make_keys(latc, guest, initial)[0][0]
+    tb_key_set.write_key_set(guest, late, {(entry + 5, 3), (entry + 10, 3)})
+    env = {**os.environ, "LD_LIBRARY_PATH": str(prefix / "lib"),
+           "TMPDIR": str(work), "LATCD_COMPILE_TMPDIR": str(work),
+           "LATCD_COMPILE_TIMING": "1", "LATC_REUSE_STAGE1_BUNDLE": "1",
+           "LATC_STAGE1_CFG_MODE": "ranges", "LATC_TBSET_SELECTION": "bounded",
+           "LATC_REUSE_PLAN_CFG": "1"}
+    env.pop("LATCD_SINGLE_GENERATION", None)
+    socket_path = work / "latcd.sock"
+    failpoint = work / "fail-before-manifest"
+
+    def run(label, command, environment=env, ok=True):
+        result = subprocess.run(command, env=environment, capture_output=True,
+                                timeout=60)
+        (work / f"{label}.json").write_text(json.dumps({
+            "argv": list(map(str, command)), "status": result.returncode}) + "\n")
+        (work / f"{label}.stdout").write_bytes(result.stdout)
+        (work / f"{label}.stderr").write_bytes(result.stderr)
+        assert (result.returncode == 0) == ok, (command, result.stderr, result.stdout)
+        return result.stdout
+
+    @contextmanager
+    def serve(label, cache, compatibility=False, write=True):
+        daemon_env = {**env, "LATC_WRITE_PLAN_CFG": str(int(write)),
+                      "LATCD_TEST_FAIL_BEFORE_MANIFEST": str(failpoint)}
+        if compatibility:
+            daemon_env["LATCD_SINGLE_GENERATION"] = "0"
+        stats = work / f"{label}.stats.json"
+        with (work / f"{label}.daemon.log").open("w") as log:
+            daemon = subprocess.Popen([
+                latcd, "--serve", "--socket", socket_path, "--cache-dir", cache,
+                "--latc", latc, "--runner", runner, "--runtime-dir", prefix / "lib",
+                "--stats", stats, "--workers", "1", "--flush-only",
+            ], env=daemon_env, stdout=log, stderr=log)
+            try:
+                wait_for(socket_path.is_socket, timeout=10)
+                yield stats
+            finally:
+                daemon.terminate()
+                assert daemon.wait(timeout=30) == 0
+                if socket_path.exists():
+                    socket_path.unlink()
+
+    def submit_flush(label, keys, ok=True):
+        run(label + "-submit", [latcd, "--submit", "--socket", socket_path,
+                               "--tbset", keys, guest])
+        run(label + "-flush", [latcd, "--flush-source", "--socket", socket_path,
+                              guest], ok=ok)
+
+    def snapshot(label, cache):
+        current = cache / f"{source_sha}.current"
+        before = current.read_bytes()
+        contents = json.loads(before)
+        digests = {name: hashlib.sha256((cache / name).read_bytes()).hexdigest()
+                   for name in (contents[field] for field in ("module", "native", "tbset"))}
+        (work / f"{label}.current").write_bytes(before)
+        (work / f"{label}.files.json").write_text(json.dumps(digests) + "\n")
+        return before, digests
+
+    jit = run("jit", [runner, guest], {**env, "LATX_AOT": "0", "LATX_AOT_V2": "0"})
+
+    def warm(label, cache):
+        stats = work / f"{label}.stats.json"
+        warm_env = {**env, "LATX_AOT": "0", "LATX_AOT_V2": "1",
+                    "LATX_AOT_V2_CACHE_DIR": str(cache),
+                    "LATX_AOT_V2_LATCD_SOCKET": str(work / "absent.sock"),
+                    "LATX_AOT_V2_AUTOSTART": "0", "LATX_AOT_V2_REPORT": "1",
+                    "LATC_DISABLE_PRETRANSLATE": "1", "LATC_STRICT_FILE_AOT": "1",
+                    "LATC_STATS_OUT": str(stats)}
+        assert run(label, [runner, guest], warm_env) == jit
+        log = (work / f"{label}.stderr").read_text()
+        assert "module=registered" in log and "compiler_submissions=0" in log
+        assert read_stats(stats)["runtime_file_tb_gen_attempts"] == 0
+
+    default = work / "default"
+    with serve("default-missing", default, write=False) as stats:
+        submit_flush("default-missing", initial, ok=False)
+        assert read_stats(stats)["failed"] == 1
+        assert not list(default.glob("*.current"))
+    assert "base CFG reuse requires" in (work / "default-missing.daemon.log").read_text()
+
+    with serve("default-cold", default) as stats:
+        submit_flush("default-cold", initial)
+        assert read_stats(stats)["compiled"] == 1 and read_stats(stats)["single_generation"] == 1
+        original = snapshot("default-cold", default)
+    assert "mode=artifact" in (work / "default-cold.daemon.log").read_text()
+    with serve("default-restart", default) as stats:
+        submit_flush("default-zero-delta", initial)
+        counters = read_stats(stats)
+        assert counters["compiled"] == 0 and counters["failed"] == 0 and counters["cache_hits"] == 1
+        assert snapshot("default-restart", default) == original
+    warm("default-warm", default)
+
+    compat = work / "compat"
+    with serve("compat-fail", compat, compatibility=True) as stats:
+        submit_flush("compat-cold", initial)
+        assert read_stats(stats)["single_generation"] == 0
+        original = snapshot("compat-cold", compat)
+        failpoint.touch()
+        submit_flush("compat-fail", late, ok=False)
+        assert not failpoint.exists() and read_stats(stats)["failed"] == 1
+        assert snapshot("compat-after-failure", compat) == original
+    assert "injected failure before manifest commit" in (work / "compat-fail.daemon.log").read_text()
+    warm("compat-failed-warm", compat)
+    with serve("compat-recovery", compat, compatibility=True) as stats:
+        submit_flush("compat-recovery", late)
+        recovered = snapshot("compat-recovery", compat)
+        assert recovered != original
+        assert json.loads(recovered[0])["published_sequence"] > json.loads(original[0])["published_sequence"]
+        assert not any((compat / name).exists() for name in original[1])
+        assert read_stats(stats)["compiled"] == 1 and read_stats(stats)["failed"] == 0
+        expected = {(entry + offset, 3) for offset in (0, 5, 10)}
+        assert expected <= current_keys(compat, source_sha)
+        module = compat / json.loads(recovered[0])["module"]
+        keys = work / "recovered-module.tbset"
+        run("compat-keys", [latc, "emit-module-tbset", module, "-o", keys])
+        assert expected <= set(tb_key_set.read_key_set(keys)[2])
+    log = (work / "compat-recovery.daemon.log").read_text()
+    assert "mode=incremental status=ok" in log and "role=emit_aot_v2" not in log
+    warm("compat-recovered-warm", compat)
+    assert not list(work.glob("latc-aot-v2-compile.*"))
+    print("test-latcd-pipeline: PASS plan-CFG default restart/zero-delta and compatibility rollback/recovery")
 
 
 def main():
@@ -356,6 +489,7 @@ os.execv(real, [real, *sys.argv[1:]])
     assert " dirty_requeues=1" in jobs[1], jobs[1]
     print("test-latcd-pipeline: PASS initial=1 incremental=1 "
           "zero_delta=0 shared_sessions=2 retry=1 restart=1")
+    check_plan_cfg_publication(prefix, guest, work / "replay")
 
 
 if __name__ == "__main__":
