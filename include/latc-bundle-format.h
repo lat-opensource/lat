@@ -6,6 +6,7 @@
 #define LATC_BUNDLE_MAGIC "LATCBND1"
 #define LATC_CFG_MAGIC "LATCCFG1"
 #define LATC_BUNDLE_VERSION 4u
+#define LATC_BUNDLE_RANGES_ONLY_VERSION 5u
 #define LATC_CFG_VERSION 5u
 
 /* Retryable offline translation failure, not a guest exit status. */

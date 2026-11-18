@@ -138,8 +138,16 @@ if [ "$planned" -eq 1 ]; then
         0) ;;
         1)
             shared_stage1=$work/stage1.la64
+            case "${LATC_STAGE1_CFG_MODE:-ranges}" in
+                full) set -- ;;
+                ranges) set -- --ranges-only ;;
+                *) echo 'latc: invalid LATC_STAGE1_CFG_MODE' >&2; exit 2 ;;
+            esac
+            if [ "$timing" -eq 1 ]; then
+                echo "latc: shared Stage1 source=$timing_source mode=${LATC_STAGE1_CFG_MODE:-ranges} pid=$$" >&2
+            fi
             "$latc" compile "$guest" -o "$shared_stage1" --runner "$runner" \
-                >/dev/null
+                "$@" >/dev/null
             report_timing stage1_bundle
             export LATC_SHARED_STAGE1_BUNDLE=$shared_stage1
             ;;

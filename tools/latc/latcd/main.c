@@ -1349,7 +1349,11 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     const char *reuse_stage1 = getenv("LATC_REUSE_STAGE1_BUNDLE");
     char *reuse_stage1_environment = reuse_stage1 ?
         g_strdup_printf("LATC_REUSE_STAGE1_BUNDLE=%s", reuse_stage1) : NULL;
-    const char *environment[22];
+    const char *stage1_mode = getenv("LATC_STAGE1_CFG_MODE");
+    if (!stage1_mode || !*stage1_mode) stage1_mode = "ranges";
+    char *stage1_mode_environment = g_strdup_printf(
+        "LATC_STAGE1_CFG_MODE=%s", stage1_mode);
+    const char *environment[23];
     size_t environment_count = 0;
     environment[environment_count++] = "PATH=/usr/bin:/bin";
     environment[environment_count++] = "LANG=C";
@@ -1381,6 +1385,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (reuse_stage1_environment) {
         environment[environment_count++] = reuse_stage1_environment;
     }
+    environment[environment_count++] = stage1_mode_environment;
     environment[environment_count++] = "LATC_SKIP_FINAL_INSPECT=1";
     environment[environment_count] = NULL;
     int64_t compiler_started = g_get_monotonic_time();
@@ -1435,6 +1440,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         g_free(closure_environment);
         g_free(selection_environment);
         g_free(reuse_stage1_environment);
+        g_free(stage1_mode_environment);
         return fail(error, error_size, "cannot start compiler: %s",
                     strerror(errno));
     }
@@ -1473,6 +1479,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     g_free(closure_environment);
     g_free(selection_environment);
     g_free(reuse_stage1_environment);
+    g_free(stage1_mode_environment);
     if (waited < 0) {
         return fail(error, error_size, "cannot wait for compiler: %s",
                     strerror(errno));
@@ -1484,10 +1491,10 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         fprintf(stderr,
                 "latcd: timing compiler source=%s mode=%s status=%s "
                 "wall_ms=%" PRIi64 " maxrss_kib=%ld keys=%" PRIi64
-                " threads=%u\n",
+                " threads=%u stage1_cfg_mode=%s\n",
                 digest_text, mode, ok ? "ok" : "failed",
                 (g_get_monotonic_time() - compiler_started) / 1000,
-                usage.ru_maxrss, tbset_keys, aot_thread_count);
+                usage.ru_maxrss, tbset_keys, aot_thread_count, stage1_mode);
     }
     if (!WIFEXITED(status)) {
         return fail(error, error_size, "compiler terminated by signal");

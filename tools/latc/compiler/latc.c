@@ -35,7 +35,7 @@ static void usage(const char *name)
             "  %s analyze [--json] X86_ELF\n"
             "  %s emit-static-tbset X86_ELF -o FILE\n"
             "  %s compile X86_IMAGE -o OUTPUT --runner RUNNER [--tbset FILE]"
-            " [--tbset-ignore-outside-exec] [--aot FILE]\n"
+            " [--tbset-ignore-outside-exec] [--aot FILE] [--ranges-only]\n"
             "  %s inspect [--json] BUNDLE\n", name, name, name, name);
     fprintf(stderr, "  %s inspect-native [--json] IMAGE\n", name);
     fprintf(stderr, "  %s mark-native-x86 IMAGE\n", name);
@@ -411,7 +411,8 @@ static int compile_module(const char *input, const char *output,
 
 static int compile_bundle(const char *input, const char *output,
                           const char *runner, const char *tbset,
-                          int tbset_ignore_outside_exec, const char *aot)
+                          int tbset_ignore_outside_exec, const char *aot,
+                          bool ranges_only)
 {
     CfgProgram program;
     uint8_t guest_digest[32];
@@ -421,10 +422,19 @@ static int compile_bundle(const char *input, const char *output,
     const char *selection = getenv("LATC_TBSET_SELECTION");
     bool exact = tbset && selection &&
         (!strcmp(selection, "exact") || !strcmp(selection, "exact-static"));
+    if (ranges_only) {
+        int fd = open(input, O_RDONLY | O_CLOEXEC);
+        bool pe = fd >= 0 && lat_pe_image_has_magic_fd_v2(fd);
+        if (fd >= 0) close(fd);
+        if (pe) {
+            fprintf(stderr, "latc: --ranges-only requires an ELF input\n");
+            return 1;
+        }
+    }
     /* Exact batches have already completed discovery.  Only their executable
      * ranges and explicit keys are needed by the bundle's translation worker. */
     gint64 cfg_start = latc_cfg_timing_start();
-    int analyze_result = exact ?
+    int analyze_result = (exact || ranges_only) ?
         cfg_load_exec_ranges(input, &program, error, sizeof(error)) :
         cfg_analyze_elf(input, &options, &program, error, sizeof(error));
     gint64 cfg_us = latc_cfg_timing_elapsed(cfg_start);
@@ -446,7 +456,7 @@ static int compile_bundle(const char *input, const char *output,
         known_guest_digest = guest_digest;
     }
     int rc = latc_bundle_write(runner, input, output, aot, &program,
-                               known_guest_digest,
+                               known_guest_digest, ranges_only,
                                error, sizeof(error));
     cfg_program_destroy(&program);
     if (rc) { fprintf(stderr, "latc: %s\n", error); return 1; }
@@ -457,7 +467,7 @@ static int compile_bundle(const char *input, const char *output,
                                                  sizeof(timing_error)) == 0 ?
             info.guest_sha256 : "unknown";
         latc_cfg_timing_report(source, "stage1_bundle",
-                               exact ? "ranges" : "full", cfg_us);
+                               (exact || ranges_only) ? "ranges" : "full", cfg_us);
     }
     printf("output=%s\n", output);
     return 0;
@@ -635,6 +645,7 @@ int main(int argc, char **argv)
         const char *tbset = NULL;
         const char *aot = NULL;
         int tbset_ignore_outside_exec = 0;
+        bool ranges_only = false;
         for (int i = 3; i < argc; i++) {
             if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) output = argv[++i];
             else if (strcmp(argv[i], "--runner") == 0 && i + 1 < argc) runner = argv[++i];
@@ -642,11 +653,16 @@ int main(int argc, char **argv)
             else if (strcmp(argv[i], "--tbset-ignore-outside-exec") == 0)
                 tbset_ignore_outside_exec = 1;
             else if (strcmp(argv[i], "--aot") == 0 && i + 1 < argc) aot = argv[++i];
+            else if (strcmp(argv[i], "--ranges-only") == 0) ranges_only = true;
             else { usage(argv[0]); return 2; }
         }
-        if (!output || !runner) { usage(argv[0]); return 2; }
+        if (!output || !runner ||
+            (ranges_only && (tbset || aot || tbset_ignore_outside_exec))) {
+            usage(argv[0]);
+            return 2;
+        }
         return compile_bundle(input, output, runner, tbset,
-                              tbset_ignore_outside_exec, aot);
+                              tbset_ignore_outside_exec, aot, ranges_only);
     }
     if (strcmp(argv[1], "compile-module") == 0) {
         const char *input = argv[2];

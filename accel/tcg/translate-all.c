@@ -1448,6 +1448,11 @@ static size_t aot_tb_metadata_size(size_t size)
         }
         size = MAX(size,
             (per_region + 2 * MAX_TB_IN_CACHE) * slot * (2 * threads));
+        if (g_strcmp0(getenv("LATC_COMPILE_TIMING"), "1") == 0) {
+            fprintf(stderr, "latc: AOT TB metadata keys=%" PRIu64
+                    " threads=%zu per_region=%" PRIu64 " bytes=%zu\n",
+                    count, threads, per_region, size);
+        }
     }
 #endif
     return size;

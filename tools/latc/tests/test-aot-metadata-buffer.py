@@ -28,6 +28,7 @@ def main():
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +36,7 @@ def main():
 #include <sys/wait.h>
 #include <unistd.h>
 #include "latc-bundle-format.h"
+#include "lat-tb-key-set.h"
 #define CONFIG_USER_ONLY 1
 #define CONFIG_LATX_TU 1
 #define MAX_TB_IN_CACHE 510
@@ -56,7 +58,10 @@ static unsigned int tcg_aot_thread_count(void) { return threads; }
 static size_t qemu_icache_linesize = 64;
 static int bundle_self_fd = 1;
 static LatcDiskFooter bundle_footer;
+static LatTbKeySet bundle_ranges_keys;
 static LatcDiskCfgHeader header;
+static int g_strcmp0(const char *a, const char *b)
+{ return a ? (b ? strcmp(a, b) : 1) : -!!b; }
 static int read_cfg(void *p, size_t size, uint64_t offset)
 { assert(!offset && size == sizeof(header)); memcpy(p, &header, size); return 0; }
 '''
@@ -118,6 +123,17 @@ int main(void)
     assert(!tcg_region_alloc(&ctx));
     assert(region.agg_size_full == 4096 - TCG_HIGHWATER);
     for (unsigned i = 0; i < 6; i++) expect_failure(i);
+    bundle_footer.version = LATC_BUNDLE_RANGES_ONLY_VERSION;
+    header.tb_count = 0;
+    for (size_t keys = 65533; keys <= 65536; keys++) {
+        bundle_ranges_keys.count = keys;
+        assert(latc_bundle_tb_count() == keys);
+        for (threads = 1; threads <= 32; threads++) {
+            size_t size = aot_tb_metadata_size(4096);
+            assert(size == ((keys + threads - 1) / threads +
+                            2 * MAX_TB_IN_CACHE) * 448 * (2 * threads));
+        }
+    }
     bundle_self_fd = -1;
     assert(latc_bundle_tb_count() == 0);
     return 0;
@@ -128,7 +144,8 @@ int main(void)
         (path / "test.c").write_text(harness + functions + checks)
         subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
             "-std=gnu99", "-Wall", "-Wextra", "-Werror",
-            "-I", str(root / "include"), str(path / "test.c"),
+            "-I", str(root / "include"), "-I", str(root / "tools/latc/aot-v2/include"),
+            str(path / "test.c"),
             "-o", str(path / "test"),
         ], check=True)
         subprocess.run([str(path / "test")], check=True)

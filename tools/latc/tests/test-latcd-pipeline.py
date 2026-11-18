@@ -119,6 +119,7 @@ if len(sys.argv) > 1 and sys.argv[1] == 'compile-module':
         stream.write(json.dumps({{'count': count, 'args': sys.argv[1:],
             'native_base': os.getenv('LATC_NATIVE_BASE'),
             'reuse_stage1': os.getenv('LATC_REUSE_STAGE1_BUNDLE'),
+            'stage1_mode': os.getenv('LATC_STAGE1_CFG_MODE'),
             'native_base_module': os.getenv('LATC_NATIVE_BASE_MODULE')}}) + '\\n')
     if (root / 'fail-next').exists():
         (root / 'fail-next').unlink()
@@ -151,6 +152,7 @@ os.execv(real, [real, *sys.argv[1:]])
         "LATCD_COMPILE_TIMING": "1",
         "LATCD_SINGLE_GENERATION": "0",
         "LATC_REUSE_STAGE1_BUNDLE": "0",
+        "LATC_STAGE1_CFG_MODE": "full",
     })
     daemon_stderr = (work / "daemon.stderr").open("w")
     daemon = subprocess.Popen([
@@ -338,6 +340,7 @@ os.execv(real, [real, *sys.argv[1:]])
     records = [json.loads(line) for line in compile_log.read_text().splitlines()]
     assert [record["count"] for record in records] == [1, 2, 3, 4, 5, 6, 7], records
     assert all(record["reuse_stage1"] == "0" for record in records), records
+    assert all(record["stage1_mode"] == "full" for record in records), records
     assert records[0]["native_base"] is None, records[0]
     assert records[1]["native_base"] or records[1]["native_base_module"], records[1]
     assert set(tb_key_set.read_key_set(work / "seen-1.tbset")[2]) == initial

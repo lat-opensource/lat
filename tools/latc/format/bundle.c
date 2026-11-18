@@ -92,8 +92,14 @@ static int write_cfg(FILE *out, const CfgProgram *p, uint64_t *size_out)
 int latc_bundle_write(const char *runner_path, const char *guest_path,
                       const char *output_path, const char *aot_path,
                       const CfgProgram *program, const uint8_t guest_digest[32],
-                      char *error, size_t error_size)
+                      bool ranges_only, char *error, size_t error_size)
 {
+    if (ranges_only && (aot_path || program->function_count ||
+                        program->tb_count || program->edge_count ||
+                        !program->exec_range_count)) {
+        errno = EINVAL;
+        return fail(error, error_size, "invalid ranges-only CFG");
+    }
     FILE *runner = fopen(runner_path, "rb");
     if (!runner) return fail(error, error_size, runner_path);
     FILE *guest = fopen(guest_path, "rb");
@@ -130,7 +136,8 @@ int latc_bundle_write(const char *runner_path, const char *guest_path,
         selected_tb_count += program->tbs[i].selected;
     LatcDiskFooter footer = {
         .magic = {'L','A','T','C','B','N','D','1'},
-        .version = LATC_BUNDLE_VERSION,
+        .version = ranges_only ? LATC_BUNDLE_RANGES_ONLY_VERSION :
+                                  LATC_BUNDLE_VERSION,
         .footer_size = sizeof(footer),
         .runner_size = runner_size,
         .guest_offset = runner_size,
@@ -183,7 +190,12 @@ int latc_bundle_inspect(const char *path, LatcBundleInfo *info,
         fseeko(fp, total - (off_t)sizeof(LatcDiskFooter), SEEK_SET)) goto invalid;
     LatcDiskFooter f;
     if (fread(&f, sizeof(f), 1, fp) != 1) goto out;
-    if (memcmp(f.magic, "LATCBND1", 8) || f.version != LATC_BUNDLE_VERSION ||
+    if (memcmp(f.magic, LATC_BUNDLE_MAGIC, 8) ||
+        (f.version != LATC_BUNDLE_VERSION &&
+         f.version != LATC_BUNDLE_RANGES_ONLY_VERSION) ||
+        (f.version == LATC_BUNDLE_RANGES_ONLY_VERSION &&
+         (f.aot_size || f.function_count || f.tb_count || f.edge_count ||
+          f.selected_tb_count)) ||
         f.footer_size != sizeof(f) || f.guest_offset != f.runner_size ||
         f.cfg_offset != f.guest_offset + f.guest_size ||
         f.aot_offset != f.cfg_offset + f.cfg_size ||

@@ -19,7 +19,7 @@ int main(int argc, char **argv)
         program.tbs[i].semantic_flags = CFG_TB_CODE64 | CFG_TB_PARALLEL;
     }
     int result = latc_bundle_write(argv[2], argv[1], argv[3], NULL, &program,
-                                   NULL, error, sizeof(error));
+                                   NULL, false, error, sizeof(error));
     cfg_program_destroy(&program);
     if (result) fprintf(stderr, "%s\n", error);
     return result ? 1 : 0;

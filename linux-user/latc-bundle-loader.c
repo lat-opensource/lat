@@ -57,6 +57,10 @@ static uint64_t stat_bundle_verify_ns, stat_guest_extract_ns;
 static uint64_t stat_aot_prepare_ns;
 static LatcDiskExecRange *bundle_exec_ranges;
 static uint64_t bundle_exec_range_count;
+static LatTbKeySet bundle_ranges_keys;
+static uint64_t bundle_ranges_guest_base;
+
+static void prepare_ranges_only_bundle(void);
 
 static char *expand_pid_path(const char *pattern)
 {
@@ -657,7 +661,11 @@ int latc_bundle_inject_argv(int *argc, char ***argv)
         pread(self, &footer, sizeof(footer), st.st_size - (off_t)sizeof(footer)) !=
             (ssize_t)sizeof(footer)) goto out;
     if (memcmp(footer.magic, LATC_BUNDLE_MAGIC, 8) != 0) goto out;
-    if (footer.version != LATC_BUNDLE_VERSION ||
+    if ((footer.version != LATC_BUNDLE_VERSION &&
+         footer.version != LATC_BUNDLE_RANGES_ONLY_VERSION) ||
+        (footer.version == LATC_BUNDLE_RANGES_ONLY_VERSION &&
+         (footer.aot_size || footer.function_count || footer.tb_count ||
+          footer.edge_count || footer.selected_tb_count)) ||
         footer.footer_size != sizeof(footer) ||
         footer.guest_offset != footer.runner_size ||
         footer.cfg_offset != footer.guest_offset + footer.guest_size ||
@@ -718,6 +726,9 @@ int latc_bundle_inject_argv(int *argc, char ***argv)
     bundle_footer = footer;
     bundle_self_fd = self;
     self = -1;
+    if (footer.version == LATC_BUNDLE_RANGES_ONLY_VERSION) {
+        prepare_ranges_only_bundle();
+    }
     if (footer.aot_size) {
         started = monotonic_ns();
         const char *home = getenv("HOME");
@@ -908,6 +919,78 @@ static int embedded_guest_base(const Elf64_Ehdr *elf, uint64_t *guest_base)
     return 0;
 }
 
+static void prepare_ranges_only_bundle(void)
+{
+    const char *path = getenv("LATC_BUNDLE_TBSET");
+    LatcDiskCfgHeader header;
+    Elf64_Ehdr elf;
+    uint8_t digest[32];
+    char error[256] = {0};
+
+    if (!path || !*path || !getenv("LATC_EMIT_AOT") ||
+        getenv("LATC_DISABLE_PRETRANSLATE")) {
+        fprintf(stderr, "latc: ranges-only bundle requires an external TB set and AOT pretranslation\n");
+        exit(EXIT_FAILURE);
+    }
+    if (bundle_footer.cfg_size < sizeof(header) ||
+        read_cfg(&header, sizeof(header), 0) ||
+        memcmp(header.magic, LATC_CFG_MAGIC, 8) ||
+        header.version != LATC_CFG_VERSION || header.record_size != sizeof(header) ||
+        header.function_count || header.tb_count || header.edge_count ||
+        header.string_size || !header.exec_range_count ||
+        header.exec_range_count > SIZE_MAX / sizeof(*bundle_exec_ranges) ||
+        (bundle_footer.cfg_size - sizeof(header)) % sizeof(*bundle_exec_ranges) ||
+        header.exec_range_count !=
+            (bundle_footer.cfg_size - sizeof(header)) / sizeof(*bundle_exec_ranges)) {
+        fprintf(stderr, "latc: invalid ranges-only CFG\n");
+        exit(EXIT_FAILURE);
+    }
+    size_t range_size = header.exec_range_count * sizeof(*bundle_exec_ranges);
+    bundle_exec_ranges = malloc(range_size);
+    if (!bundle_exec_ranges || read_cfg(bundle_exec_ranges, range_size, sizeof(header))) {
+        fprintf(stderr, "latc: cannot read embedded executable ranges\n");
+        exit(EXIT_FAILURE);
+    }
+    bundle_exec_range_count = header.exec_range_count;
+    for (size_t i = 0; i < bundle_exec_range_count; i++) {
+        const LatcDiskExecRange *range = &bundle_exec_ranges[i];
+        if (!range->size || range->size - 1 > UINT64_MAX - range->start) {
+            fprintf(stderr, "latc: invalid embedded executable range\n");
+            exit(EXIT_FAILURE);
+        }
+    }
+    if (bundle_footer.guest_size < sizeof(elf) ||
+        pread(bundle_self_fd, &elf, sizeof(elf), bundle_footer.guest_offset) !=
+            sizeof(elf) || memcmp(elf.e_ident, ELFMAG, SELFMAG) ||
+        elf.e_ident[EI_CLASS] != ELFCLASS64 || elf.e_machine != EM_X86_64 ||
+        (elf.e_type != ET_EXEC && elf.e_type != ET_DYN) ||
+        embedded_guest_base(&elf, &bundle_ranges_guest_base) ||
+        latc_bundle_verified_guest_digest(digest) != 1) {
+        fprintf(stderr, "latc: cannot identify embedded guest for external TB set\n");
+        exit(EXIT_FAILURE);
+    }
+
+    /* This snapshot is the sole input to metadata sizing and translation. */
+    if (lat_tb_key_set_read_file(path, digest, &bundle_ranges_keys,
+                                 error, sizeof(error))) {
+        fprintf(stderr, "latc: invalid external TB set: %s\n", error);
+        exit(EXIT_FAILURE);
+    }
+    if (!bundle_ranges_keys.count) {
+        fprintf(stderr, "latc: external TB set is empty\n");
+        exit(EXIT_FAILURE);
+    }
+    for (size_t i = 0; i < bundle_ranges_keys.count; i++) {
+        uint64_t rva = bundle_ranges_keys.keys[i].guest_rva;
+        if (rva > UINT64_MAX - bundle_ranges_guest_base ||
+            !program_address(bundle_ranges_guest_base + rva)) {
+            fprintf(stderr, "latc: external TB key 0x%" PRIx64
+                    " is outside embedded executable ranges\n", rva);
+            exit(EXIT_FAILURE);
+        }
+    }
+}
+
 uint64_t latc_bundle_tb_count(void)
 {
     LatcDiskCfgHeader header;
@@ -915,6 +998,9 @@ uint64_t latc_bundle_tb_count(void)
 
     if (bundle_self_fd < 0) {
         return 0;
+    }
+    if (bundle_footer.version == LATC_BUNDLE_RANGES_ONLY_VERSION) {
+        return bundle_ranges_keys.count;
     }
     if (bundle_footer.cfg_size < sizeof(header) ||
         read_cfg(&header, sizeof(header), 0) ||
@@ -948,6 +1034,7 @@ invalid:
 void latc_bundle_pretranslate(struct CPUState *cpu, uint64_t guest_entry)
 {
     if (bundle_self_fd < 0 || !cpu) return;
+    bool ranges_only = bundle_footer.version == LATC_BUNDLE_RANGES_ONLY_VERSION;
     uint64_t load_bias = 0;
 #if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
     if (bundle_pe_source_fd >= 0) {
@@ -958,48 +1045,73 @@ void latc_bundle_pretranslate(struct CPUState *cpu, uint64_t guest_entry)
     } else
 #endif
     {
-    Elf64_Ehdr elf;
-    if (bundle_footer.guest_size < sizeof(elf) ||
-        pread(bundle_self_fd, &elf, sizeof(elf),
-              (off_t)bundle_footer.guest_offset) != sizeof(elf) ||
-        (elf.e_type != ET_EXEC && elf.e_type != ET_DYN) ||
-        (elf.e_type == ET_DYN && guest_entry < elf.e_entry)) {
-        fprintf(stderr, "latc: invalid embedded ELF load bias\n");
-        return;
-    }
-    load_bias = elf.e_type == ET_DYN ? guest_entry - elf.e_entry : 0;
+        Elf64_Ehdr elf;
+        if (bundle_footer.guest_size < sizeof(elf) ||
+            pread(bundle_self_fd, &elf, sizeof(elf),
+                  (off_t)bundle_footer.guest_offset) != sizeof(elf) ||
+            (elf.e_type != ET_EXEC && elf.e_type != ET_DYN) ||
+            (elf.e_type == ET_DYN && guest_entry < elf.e_entry)) {
+            fprintf(stderr, "latc: invalid embedded ELF load bias\n");
+            if (ranges_only) exit(EXIT_FAILURE);
+            return;
+        }
+        load_bias = elf.e_type == ET_DYN ? guest_entry - elf.e_entry : 0;
     }
     LatcDiskCfgHeader header;
-    if (read_cfg(&header, sizeof(header), 0) ||
+    if (!ranges_only && (read_cfg(&header, sizeof(header), 0) ||
         memcmp(header.magic, LATC_CFG_MAGIC, 8) ||
-        header.version != LATC_CFG_VERSION || header.record_size != sizeof(header)) {
+        header.version != LATC_CFG_VERSION || header.record_size != sizeof(header))) {
         fprintf(stderr, "latc: invalid embedded CFG\n");
         return;
     }
-    uint64_t range_offset = sizeof(header) +
-        header.function_count * sizeof(LatcDiskFunction);
-    bundle_exec_range_count = header.exec_range_count;
-    bundle_exec_ranges = calloc(header.exec_range_count,
-                                sizeof(*bundle_exec_ranges));
-    if (header.exec_range_count && (!bundle_exec_ranges ||
-        read_cfg(bundle_exec_ranges,
-                 header.exec_range_count * sizeof(*bundle_exec_ranges),
-                 range_offset))) {
-        free(bundle_exec_ranges);
-        bundle_exec_ranges = NULL;
-        bundle_exec_range_count = 0;
-        fprintf(stderr, "latc: invalid embedded executable ranges\n");
-        return;
+    if (!ranges_only) {
+        uint64_t range_offset = sizeof(header) +
+            header.function_count * sizeof(LatcDiskFunction);
+        bundle_exec_range_count = header.exec_range_count;
+        bundle_exec_ranges = calloc(header.exec_range_count,
+                                    sizeof(*bundle_exec_ranges));
+        if (header.exec_range_count && (!bundle_exec_ranges ||
+            read_cfg(bundle_exec_ranges,
+                     header.exec_range_count * sizeof(*bundle_exec_ranges),
+                     range_offset))) {
+            free(bundle_exec_ranges);
+            bundle_exec_ranges = NULL;
+            bundle_exec_range_count = 0;
+            fprintf(stderr, "latc: invalid embedded executable ranges\n");
+            return;
+        }
     }
     for (uint64_t i = 0; i < bundle_exec_range_count; i++) {
-        if (bundle_exec_ranges[i].start > UINT64_MAX - load_bias) {
+        LatcDiskExecRange *range = &bundle_exec_ranges[i];
+        if (range->start > UINT64_MAX - load_bias ||
+            (ranges_only && range->size - 1 > UINT64_MAX - load_bias - range->start)) {
             free(bundle_exec_ranges);
             bundle_exec_ranges = NULL;
             bundle_exec_range_count = 0;
             fprintf(stderr, "latc: embedded executable range overflows\n");
+            if (ranges_only) exit(EXIT_FAILURE);
             return;
         }
-        bundle_exec_ranges[i].start += load_bias;
+        range->start += load_bias;
+    }
+    if (ranges_only) {
+#ifdef CONFIG_LATX_AOT
+        uint32_t cflags = curr_cflags(cpu);
+        stat_selected = stat_pretranslated = bundle_ranges_keys.count;
+        for (size_t i = 0; i < bundle_ranges_keys.count; i++) {
+            const LatTbKey *key = &bundle_ranges_keys.keys[i];
+            uint64_t pc = bundle_ranges_guest_base + key->guest_rva + load_bias;
+            aot_compile_key_add(pc, tbset_cflags(cflags, key->flags),
+                                IS_CODE64 | IS_AOT_BOUNDED);
+        }
+        lat_tb_key_set_destroy(&bundle_ranges_keys);
+        pretranslation_complete = true;
+        write_stats();
+        return;
+#else
+        fprintf(stderr, "latc: this runner was built without AOT export\n");
+        exit(EXIT_FAILURE);
+#endif
     }
     if (getenv("LATC_DISABLE_PRETRANSLATE")) {
         stat_cfg_tbs = header.tb_count;
