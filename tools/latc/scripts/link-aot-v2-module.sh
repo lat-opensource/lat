@@ -39,7 +39,17 @@ case "$output" in /*) ;; *) output="$(pwd)/$output";; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/latc-aot-v2-link.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 
-if [ -n "$tbset" ]; then
+reuse_plan_cfg=${LATC_REUSE_PLAN_CFG:-0}
+case "$reuse_plan_cfg" in 0|1) ;; *) echo 'latc: invalid LATC_REUSE_PLAN_CFG' >&2; exit 2 ;; esac
+if [ "$reuse_plan_cfg" -eq 1 ] && [ -z "${LATC_NATIVE_BASE:-}" ]; then
+    if [ -z "$tbset" ] || [ -z "$guest" ] || [ -z "${LATC_NATIVE_PLAN_DIRECTORY:-}" ]; then
+        echo 'latc: base CFG reuse requires a current job plan, guest and original TB set' >&2
+        exit 1
+    fi
+    "$latc" emit-aot-v2 "$native_image" "$work" --guest "$guest" --tbset "$tbset" \
+        --plan-directory "$LATC_NATIVE_PLAN_DIRECTORY" \
+        --translation-config "$LATC_NATIVE_PLAN_DIRECTORY.config" >/dev/null
+elif [ -n "$tbset" ]; then
     "$latc" emit-aot-v2 "$native_image" "$work" "$guest" "$tbset" >/dev/null
 elif [ -n "$guest" ]; then
     "$latc" emit-aot-v2 "$native_image" "$work" "$guest" >/dev/null

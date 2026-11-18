@@ -949,6 +949,7 @@ static int tbset_apply(const char *path, const char *source_path,
                      CfgProgram *program,
                      bool ignore_outside_exec, size_t *matched,
                      size_t *unmatched, size_t *ignored, uint8_t digest[32],
+                     const uint8_t expected_sha256[32],
                      bool discovery, bool input_static,
                      char *error, size_t error_size)
 {
@@ -957,7 +958,8 @@ static int tbset_apply(const char *path, const char *source_path,
     LatTbKeySet set;
     if (source_identity(source_path, digest, &load_base, &pe,
                         error, error_size) ||
-        lat_tb_key_set_read_file(path, digest, &set, error, error_size)) {
+        lat_tb_key_set_read_file_verified(path, digest, expected_sha256,
+                                          &set, error, error_size)) {
         return -1;
     }
     size_t hit = 0, miss = 0, skip = 0;
@@ -1170,8 +1172,17 @@ int latc_tbset_apply(const char *path, const char *source_path,
                      char *error, size_t error_size)
 {
     return tbset_apply(path, source_path, program, ignore_outside_exec,
-                        matched, unmatched, ignored, digest, false, false,
+                        matched, unmatched, ignored, digest, NULL, false, false,
                         error, error_size);
+}
+
+int latc_tbset_apply_verified(const char *path, const char *source_path,
+                              CfgProgram *program, uint8_t digest[32],
+                              const uint8_t expected_sha256[32],
+                              char *error, size_t error_size)
+{
+    return tbset_apply(path, source_path, program, true, NULL, NULL, NULL,
+                        digest, expected_sha256, false, false, error, error_size);
 }
 
 int latc_tbset_prepare_discovery(const char *path, const char *source_path,
@@ -1180,7 +1191,7 @@ int latc_tbset_prepare_discovery(const char *path, const char *source_path,
                                   char *error, size_t error_size)
 {
     return tbset_apply(path, source_path, program, true, NULL, NULL, NULL,
-                        digest, true, static_input, error, error_size);
+                        digest, NULL, true, static_input, error, error_size);
 }
 
 int latc_tbset_write_static(const char *path, const char *source_path,

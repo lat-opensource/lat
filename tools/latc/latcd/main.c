@@ -1353,10 +1353,13 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (!stage1_mode || !*stage1_mode) stage1_mode = "ranges";
     char *stage1_mode_environment = g_strdup_printf(
         "LATC_STAGE1_CFG_MODE=%s", stage1_mode);
-    const char *write_cfg = getenv("LATC_WRITE_PLAN_CFG");
+    const char *write_cfg = pe ? NULL : getenv("LATC_WRITE_PLAN_CFG");
     g_autofree char *write_cfg_environment = write_cfg ?
         g_strdup_printf("LATC_WRITE_PLAN_CFG=%s", write_cfg) : NULL;
-    const char *environment[24];
+    const char *reuse_cfg = pe ? NULL : getenv("LATC_REUSE_PLAN_CFG");
+    g_autofree char *reuse_cfg_environment = reuse_cfg ?
+        g_strdup_printf("LATC_REUSE_PLAN_CFG=%s", reuse_cfg) : NULL;
+    const char *environment[25];
     size_t environment_count = 0;
     environment[environment_count++] = "PATH=/usr/bin:/bin";
     environment[environment_count++] = "LANG=C";
@@ -1390,6 +1393,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     environment[environment_count++] = stage1_mode_environment;
     if (write_cfg_environment) environment[environment_count++] = write_cfg_environment;
+    if (reuse_cfg_environment) environment[environment_count++] = reuse_cfg_environment;
     environment[environment_count++] = "LATC_SKIP_FINAL_INSPECT=1";
     environment[environment_count] = NULL;
     int64_t compiler_started = g_get_monotonic_time();
@@ -1495,11 +1499,11 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         fprintf(stderr,
                 "latcd: timing compiler source=%s mode=%s status=%s "
                 "wall_ms=%" PRIi64 " maxrss_kib=%ld keys=%" PRIi64
-                " threads=%u stage1_cfg_mode=%s write_plan_cfg=%s\n",
+                " threads=%u stage1_cfg_mode=%s write_plan_cfg=%s reuse_plan_cfg=%s\n",
                 digest_text, mode, ok ? "ok" : "failed",
                 (g_get_monotonic_time() - compiler_started) / 1000,
                 usage.ru_maxrss, tbset_keys, aot_thread_count, stage1_mode,
-                write_cfg ? write_cfg : "0");
+                write_cfg ? write_cfg : "0", reuse_cfg ? reuse_cfg : "0");
     }
     if (!WIFEXITED(status)) {
         return fail(error, error_size, "compiler terminated by signal");

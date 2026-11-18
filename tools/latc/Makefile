@@ -619,7 +619,7 @@ $(BUILD)/tests/test-key-journal: aot-v2/tests/test-key-journal.c \
 $(BUILD)/tests/test-tb-key-set: aot-v2/tests/test-tb-key-set.c \
 		$(BUILD)/aot-v2/common/tb-key-set.o
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 test: $(BUILD)/tests/test-latcd-coverage
 test: $(BUILD)/tests/test-latcd-channel

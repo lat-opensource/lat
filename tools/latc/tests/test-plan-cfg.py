@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+KEY = struct.Struct('<QII')
+
 
 def run(args, env=None):
     return subprocess.run([str(arg) for arg in args], env=env,
@@ -60,6 +62,7 @@ def main():
         assert payload[:8] == b'LATPCFG\0' and artifact.stat().st_mode & 0o777 == 0o400
         assert len(payload) == int(cfg['bytes'])
         assert hashlib.sha256(payload[304:]).hexdigest() == cfg['payload-sha256']
+        assert hashlib.sha256(payload[:304]).hexdigest() == cfg['header-sha256']
         assert hashlib.sha256(input_set.read_bytes()).hexdigest() == cfg['input-sha256']
         bad_input = root / 'bad.tbset'
         bad_input.write_bytes(input_set.read_bytes()[:-1])
@@ -108,6 +111,44 @@ def main():
             assert result.returncode != 0 and not list(root.glob('*.staging.*'))
         assert not (root / 'bad-plan').exists() and payload == artifact.read_bytes()
         success([latc, 'list-tbplan', guest, plan], env)
+
+        output = root / 'output'
+        output.mkdir()
+
+        def emit_rejected(keys, directory, message, config_path=config):
+            result = run([latc, 'emit-aot-v2', root / 'not-native', output,
+                          '--guest', guest, '--tbset', keys, '--plan-directory', directory,
+                          '--translation-config', config_path],
+                         {**env, 'LATC_COMPILE_TIMING': '1'})
+            assert result.returncode == 1 and message in result.stderr, result.stderr
+            assert b'cfg_analysis' not in result.stderr and not list(output.iterdir())
+
+        other_key = next(key for key in KEY.iter_unpack(data[64:]) if key[0] != entry - base)
+        other_input = root / 'other.tbset'
+        other_input.write_bytes(input_set.read_bytes()[:64] + KEY.pack(*other_key))
+        emit_rejected(other_input, plan, b'original TB set digest mismatch')
+        emit_rejected(bad_input, plan, b'TB key set header is invalid')
+        emit_rejected(input_set, baseline, b'base CFG artifact missing')
+        shutil_plan = root / 'incomplete-artifact'
+        shutil_plan.mkdir(mode=0o700)
+        manifest = shutil_plan / 'plan.ini'
+        manifest.write_bytes((plan / 'plan.ini').read_bytes())
+        manifest.chmod(0o400)
+        emit_rejected(input_set, shutil_plan, b'invalid private base CFG artifact file')
+        broken = shutil_plan / 'base.cfg'
+        broken.write_bytes(payload[:-1] + bytes([payload[-1] ^ 1]))
+        broken.chmod(0o400)
+        emit_rejected(input_set, shutil_plan, b'payload digest mismatch')
+        broken.chmod(0o600)
+        corrupted_header = bytearray(payload)
+        corrupted_header[32 + 7 * 8] ^= 1  # Jump-table count is not a payload record.
+        broken.write_bytes(corrupted_header)
+        broken.chmod(0o400)
+        emit_rejected(input_set, shutil_plan, b'header digest mismatch')
+        other_config = root / 'other.config'
+        config_bytes = config.read_bytes()
+        other_config.write_bytes(config_bytes[:-1] + bytes([config_bytes[-1] ^ 1]))
+        emit_rejected(input_set, plan, b'translation configuration mismatch', other_config)
     print('test-plan-cfg: PASS')
 
 

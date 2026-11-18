@@ -48,6 +48,9 @@ static void usage(const char *name)
     fprintf(stderr, "  %s emit-aot-v2 NATIVE_IMAGE OUTPUT_DIRECTORY"
                     " [X86_IMAGE [TBSET]]\n",
             name);
+    fprintf(stderr, "  %s emit-aot-v2 NATIVE_IMAGE OUTPUT_DIRECTORY"
+                    " --guest X86_ELF --tbset FILE --plan-directory DIR"
+                    " --translation-config FILE\n", name);
     fprintf(stderr,
             "  %s compile-module X86_IMAGE -o MODULE --runner RUNNER"
             " --runtime-dir DIRECTORY [--tbset FILE [--static-tbset]]\n",
@@ -894,51 +897,85 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "emit-aot-v2") == 0) {
         char error[256] = {0};
-        if (argc < 4 || argc > 6) {
+        const char *guest = NULL, *tbset = NULL, *plan = NULL, *config = NULL;
+        if (argc > 4 && g_str_has_prefix(argv[4], "--")) {
+            if (argc != 12) { usage(argv[0]); return 2; }
+            for (int i = 4; i < argc; i += 2) {
+                if (!strcmp(argv[i], "--guest") && !guest) guest = argv[i + 1];
+                else if (!strcmp(argv[i], "--tbset") && !tbset) tbset = argv[i + 1];
+                else if (!strcmp(argv[i], "--plan-directory") && !plan) plan = argv[i + 1];
+                else if (!strcmp(argv[i], "--translation-config") && !config) config = argv[i + 1];
+                else { usage(argv[0]); return 2; }
+            }
+        } else if (argc >= 4 && argc <= 6) {
+            if (argc > 4) guest = argv[4];
+            if (argc > 5) tbset = argv[5];
+        } else {
             usage(argv[0]);
             return 2;
         }
         int result;
-        if (argc == 4) {
+        if (!guest) {
             result = lat_aot_v2_emit_module_sources(
                 argv[2], argv[3], error, sizeof(error));
         } else {
-            CfgProgram program;
+            CfgProgram program = {0};
             CfgAnalyzeOptions options = {.resolve_jump_tables = true};
-            uint8_t digest[32];
+            uint8_t digest[32], applied_digest[32], tbset_digest[32];
             const char *selection = getenv("LATC_TBSET_SELECTION");
-            bool exact = argc == 6 && selection && !strcmp(selection, "exact");
-            int fd = exact ? open(argv[4], O_RDONLY | O_CLOEXEC) : -1;
+            bool exact = !plan && tbset && selection && !strcmp(selection, "exact");
+            int fd = exact ? open(guest, O_RDONLY | O_CLOEXEC) : -1;
             bool pe = fd >= 0 && lat_pe_image_has_magic_fd_v2(fd);
             if (fd >= 0) close(fd);
             gint64 cfg_start = latc_cfg_timing_start();
-            int analyze_result = pe ?
-                cfg_load_exec_ranges(argv[4], &program, error, sizeof(error)) :
-                cfg_analyze_elf(argv[4], &options, &program,
-                                error, sizeof(error));
+            int analyze_result;
+            if (plan) {
+                analyze_result = latc_tbplan_load_base_cfg(
+                    guest, plan, config, &program, digest, tbset_digest,
+                    error, sizeof(error));
+            } else if (pe) {
+                analyze_result = cfg_load_exec_ranges(guest, &program,
+                                                       error, sizeof(error));
+            } else {
+                analyze_result = cfg_analyze_elf(guest, &options, &program,
+                                                 error, sizeof(error));
+            }
             gint64 cfg_us = latc_cfg_timing_elapsed(cfg_start);
             if (analyze_result ||
-                (argc == 5 && file_digest(argv[4], digest,
-                                          error, sizeof(error)))) {
+                (!tbset && file_digest(guest, digest, error, sizeof(error)))) {
                 fprintf(stderr, "latc: %s\n", error);
+                cfg_program_destroy(&program);
                 return 1;
             }
             gint64 apply_start = cfg_start ? g_get_monotonic_time() : 0;
-            if (argc == 6) {
-                size_t matched, unmatched, ignored;
-                if (latc_tbset_apply(argv[5], argv[4], &program, true,
-                                     &matched, &unmatched, &ignored, digest,
-                                     error, sizeof(error))) {
+            if (tbset) {
+                int apply_result = plan ?
+                    latc_tbset_apply_verified(tbset, guest, &program, applied_digest,
+                                              tbset_digest, error, sizeof(error)) :
+                    latc_tbset_apply(tbset, guest, &program, true, NULL, NULL,
+                                     NULL, applied_digest, error, sizeof(error));
+                if (apply_result) {
                     fprintf(stderr, "latc: %s\n", error);
                     cfg_program_destroy(&program);
                     return 1;
                 }
+                if (plan && memcmp(digest, applied_digest, sizeof(digest))) {
+                    fprintf(stderr, "latc: base CFG source changed during TB set apply\n");
+                    cfg_program_destroy(&program);
+                    return 1;
+                }
+                memcpy(digest, applied_digest, sizeof(digest));
             }
             gint64 apply_us = latc_cfg_timing_elapsed(apply_start);
             char source[65];
             if (cfg_start) {
                 digest_hex(digest, source);
-                latc_cfg_timing_report(source, "emit_aot_v2", "full", cfg_us);
+                latc_cfg_timing_report(source, "emit_aot_v2",
+                                       plan ? "artifact" : pe ? "ranges" : "full",
+                                       cfg_us);
+                if (plan) fprintf(stderr, "latc: compile timing source=%s"
+                                  " emit_cfg_artifact_read_validate_ms=%"
+                                  G_GINT64_FORMAT "\n", source, cfg_us / 1000);
             }
             gint64 pack_start = cfg_start ? g_get_monotonic_time() : 0;
             result = lat_aot_v2_emit_module_sources_with_cfg(

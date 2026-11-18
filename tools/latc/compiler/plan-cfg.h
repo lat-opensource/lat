@@ -14,6 +14,7 @@ typedef struct LatcPlanCfgIdentity {
 } LatcPlanCfgIdentity;
 
 typedef struct LatcPlanCfgInfo {
+    uint8_t header_sha[32];
     uint8_t payload_sha[32];
     uint64_t bytes;
 } LatcPlanCfgInfo;

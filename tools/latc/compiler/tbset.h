@@ -28,6 +28,11 @@ int latc_tbset_apply(const char *path, const char *source_path,
                      size_t *unmatched, size_t *ignored, uint8_t digest[32],
                      char *error, size_t error_size);
 
+int latc_tbset_apply_verified(const char *path, const char *source_path,
+                              CfgProgram *program, uint8_t digest[32],
+                              const uint8_t expected_sha256[32],
+                              char *error, size_t error_size);
+
 int latc_tbset_prepare_discovery(const char *path, const char *source_path,
                                   CfgProgram *program, bool static_input,
                                   uint8_t digest[32],

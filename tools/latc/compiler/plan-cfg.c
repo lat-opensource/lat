@@ -91,6 +91,15 @@ static uint64_t get64(const uint8_t *src)
     return GUINT64_FROM_LE(value);
 }
 
+static void hash_bytes(const void *data, size_t bytes, uint8_t digest[32])
+{
+    GChecksum *sha = g_checksum_new(G_CHECKSUM_SHA256);
+    gsize length = 32;
+    g_checksum_update(sha, data, bytes);
+    g_checksum_get_digest(sha, digest, &length);
+    g_checksum_free(sha);
+}
+
 static bool payload_size(const uint64_t count[COUNT_FIELDS], uint64_t *size)
 {
     static const size_t width[] = {CFG_FUNCTION_BYTES, CFG_TB_BYTES,
@@ -222,6 +231,7 @@ int latc_plan_cfg_write(const char *path, const LatcPlanCfgIdentity *identity,
             fwrite(header, 1, sizeof(header), file) == sizeof(header) &&
             !fflush(file) && !fchmod(fd, 0400) && !fsync(fd)) {
             memcpy(info->payload_sha, header + CFG_PAYLOAD_SHA, len);
+            hash_bytes(header, sizeof(header), info->header_sha);
             info->bytes = sizeof(header) + size;
             result = 0;
         }
@@ -352,6 +362,7 @@ int latc_plan_cfg_read(const char *path, const LatcPlanCfgIdentity *identity,
     if (!file) return fail(error, error_size, "cannot map base CFG artifact");
     const uint8_t *header = (const void *)g_mapped_file_get_contents(file);
     uint64_t counts[COUNT_FIELDS], bytes;
+    uint8_t digest[32];
     int result = -1;
     if (g_mapped_file_get_length(file) != (size_t)st.st_size ||
         memcmp(header, cfg_magic, sizeof(cfg_magic)) || get32(header + 8) != CFG_VERSION ||
@@ -365,6 +376,13 @@ int latc_plan_cfg_read(const char *path, const LatcPlanCfgIdentity *identity,
         fail(error, error_size, "base CFG artifact identity or version mismatch");
         goto out;
     }
+    if (expected) {
+        hash_bytes(header, CFG_HEADER_BYTES, digest);
+        if (memcmp(digest, expected->header_sha, sizeof(digest))) {
+            fail(error, error_size, "base CFG artifact header digest mismatch");
+            goto out;
+        }
+    }
     for (size_t i = 0; i < COUNT_FIELDS; i++) counts[i] = get64(header + CFG_COUNTS + 8 * i);
     if (!payload_size(counts, &bytes) || bytes != get64(header + CFG_PAYLOAD_BYTES) ||
         bytes != (uint64_t)st.st_size - CFG_HEADER_BYTES) {
@@ -372,12 +390,7 @@ int latc_plan_cfg_read(const char *path, const LatcPlanCfgIdentity *identity,
         goto out;
     }
     const uint8_t *payload = header + CFG_HEADER_BYTES;
-    uint8_t digest[32];
-    gsize digest_size = sizeof(digest);
-    GChecksum *sha = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(sha, payload, bytes);
-    g_checksum_get_digest(sha, digest, &digest_size);
-    g_checksum_free(sha);
+    hash_bytes(payload, bytes, digest);
     if (memcmp(digest, header + CFG_PAYLOAD_SHA, sizeof(digest)) ||
         (expected && memcmp(digest, expected->payload_sha, sizeof(digest)))) {
         fail(error, error_size, "base CFG artifact payload digest mismatch");

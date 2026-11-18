@@ -35,6 +35,12 @@ int lat_tb_key_set_read_file(const char *path,
                              const uint8_t expected_source[32],
                              LatTbKeySet *set,
                              char *error, size_t error_size);
+/* Hash the raw header and records before sorting, without reopening the file. */
+int lat_tb_key_set_read_file_verified(const char *path,
+                                      const uint8_t expected_source[32],
+                                      const uint8_t expected_sha256[32],
+                                      LatTbKeySet *set,
+                                      char *error, size_t error_size);
 int lat_tb_key_set_write_fd(int fd, const LatTbKeySet *set,
                             char *error, size_t error_size);
 int lat_tb_key_set_sort_unique(LatTbKeySet *set,

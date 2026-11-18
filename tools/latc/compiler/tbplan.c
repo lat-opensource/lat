@@ -309,10 +309,12 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
     g_key_file_set_uint64(manifest, "plan", "shards", shards);
     g_key_file_set_uint64(manifest, "plan", "keys", total);
     if (write_cfg) {
-        char payload_sha[65], config_sha[65];
+        char header_sha[65], payload_sha[65], config_sha[65];
+        format_sha(cfg_info.header_sha, header_sha);
         format_sha(cfg_info.payload_sha, payload_sha);
         format_sha(cfg_identity.translation_config, config_sha);
         g_key_file_set_string(manifest, "base-cfg", "name", LATC_PLAN_CFG_NAME);
+        g_key_file_set_string(manifest, "base-cfg", "header-sha256", header_sha);
         g_key_file_set_string(manifest, "base-cfg", "payload-sha256", payload_sha);
         g_key_file_set_string(manifest, "base-cfg", "input-sha256", input_sha);
         g_key_file_set_string(manifest, "base-cfg", "config-sha256", config_sha);
@@ -378,12 +380,63 @@ static bool private_file(const char *path)
         (status.st_mode & 0777) == 0400;
 }
 
+static bool private_directory(const char *path)
+{
+    struct stat status;
+    return !lstat(path, &status) && S_ISDIR(status.st_mode) &&
+        status.st_uid == getuid() && (status.st_mode & 0777) == 0700;
+}
+
+int latc_tbplan_load_base_cfg(const char *source,
+                              const char *directory, const char *config_path,
+                              CfgProgram *program, uint8_t digest[32],
+                              uint8_t tbset_digest[32],
+                              char *error, size_t error_size)
+{
+    g_autoptr(GKeyFile) manifest = g_key_file_new();
+    g_autofree char *path = g_build_filename(directory, "plan.ini", NULL);
+    if (!private_directory(directory) || !private_file(path) ||
+        !g_key_file_load_from_file(manifest, path, G_KEY_FILE_NONE, NULL) ||
+        g_key_file_get_uint64(manifest, "plan", "version", NULL) != 1 ||
+        !g_key_file_get_boolean(manifest, "plan", "complete", NULL)) {
+        return fail(error, error_size, "missing or invalid private plan manifest");
+    }
+    g_autofree char *build = g_key_file_get_string(manifest, "plan", "build", NULL);
+    g_autofree char *guest = g_key_file_get_string(manifest, "plan", "source", NULL);
+    g_autofree char *name = g_key_file_get_string(manifest, "base-cfg", "name", NULL);
+    g_autofree char *header = g_key_file_get_string(manifest, "base-cfg", "header-sha256", NULL);
+    g_autofree char *payload = g_key_file_get_string(manifest, "base-cfg", "payload-sha256", NULL);
+    g_autofree char *tbset = g_key_file_get_string(manifest, "base-cfg", "input-sha256", NULL);
+    g_autofree char *config = g_key_file_get_string(manifest, "base-cfg", "config-sha256", NULL);
+    LatcPlanCfgIdentity identity = {.analysis_options = LATC_PLAN_CFG_JUMP_TABLES};
+    LatcPlanCfgInfo info = {.bytes = g_key_file_get_uint64(manifest, "base-cfg", "bytes", NULL)};
+    if (g_strcmp0(build, LATC_BUILD_ID) || g_strcmp0(name, LATC_PLAN_CFG_NAME) ||
+        !info.bytes || !parse_sha(header, info.header_sha) ||
+        !parse_sha(payload, info.payload_sha) || !parse_sha(tbset, identity.input_tbset)) {
+        return fail(error, error_size, "base CFG artifact missing or manifest identity invalid");
+    }
+    g_autofree char *actual_source = file_sha(source, true);
+    if (!parse_sha(actual_source, identity.source) || g_strcmp0(guest, actual_source)) {
+        return fail(error, error_size, "base CFG artifact source digest mismatch");
+    }
+    uint8_t config_digest[32];
+    if (latc_plan_cfg_config_digest(config_path, identity.translation_config,
+                                    error, error_size)) return -1;
+    if (!parse_sha(config, config_digest) ||
+        memcmp(config_digest, identity.translation_config, 32)) {
+        return fail(error, error_size, "base CFG artifact translation configuration mismatch");
+    }
+    g_autofree char *artifact = g_build_filename(directory, name, NULL);
+    if (latc_plan_cfg_read(artifact, &identity, &info, program, error, error_size)) return -1;
+    memcpy(digest, identity.source, 32);
+    memcpy(tbset_digest, identity.input_tbset, 32);
+    return 0;
+}
+
 static int inspect_plan(const char *source, const char *directory, const char *module,
                       char *error, size_t error_size)
 {
-    struct stat status;
-    if (lstat(directory, &status) || !S_ISDIR(status.st_mode) ||
-        status.st_uid != getuid() || (status.st_mode & 0777) != 0700)
+    if (!private_directory(directory))
         return fail(error, error_size, "invalid private plan directory");
     GKeyFile *manifest = g_key_file_new();
     char *path = g_build_filename(directory, "plan.ini", NULL);

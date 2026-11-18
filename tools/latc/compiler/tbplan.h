@@ -1,6 +1,8 @@
 #ifndef LATC_TBPLAN_H
 #define LATC_TBPLAN_H
 
+#include "cfg_program.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -13,5 +15,10 @@ int latc_tbplan_list(const char *source, const char *directory,
                       char *error, size_t error_size);
 int latc_tbplan_validate_module(const char *source, const char *directory,
                                  const char *module, char *error, size_t error_size);
+int latc_tbplan_load_base_cfg(const char *source,
+                              const char *directory, const char *config_path,
+                              CfgProgram *program, uint8_t digest[32],
+                              uint8_t tbset_digest[32],
+                              char *error, size_t error_size);
 
 #endif

@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <glib.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdarg.h>
@@ -85,8 +86,9 @@ int lat_tb_key_set_sort_unique(LatTbKeySet *set,
     return 0;
 }
 
-int lat_tb_key_set_read_fd(int fd, const uint8_t expected_source[32],
-                           LatTbKeySet *set, char *error, size_t error_size)
+static int read_fd(int fd, const uint8_t expected_source[32],
+                   const uint8_t expected_sha256[32], LatTbKeySet *set,
+                   char *error, size_t error_size)
 {
     if (fd < 0 || !set) {
         errno = EINVAL;
@@ -121,6 +123,20 @@ int lat_tb_key_set_read_fd(int fd, const uint8_t expected_source[32],
         free(keys);
         return fail(error, error_size, "cannot read TB key records");
     }
+    if (expected_sha256) {
+        GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+        uint8_t digest[32];
+        gsize len = sizeof(digest);
+        g_checksum_update(sum, (const uint8_t *)&header, sizeof(header));
+        if (bytes) g_checksum_update(sum, (const uint8_t *)keys, bytes);
+        g_checksum_get_digest(sum, digest, &len);
+        g_checksum_free(sum);
+        if (memcmp(digest, expected_sha256, sizeof(digest))) {
+            free(keys);
+            errno = ENOEXEC;
+            return fail(error, error_size, "original TB set digest mismatch");
+        }
+    }
     memcpy(set->source_sha256, header.source_sha256, 32);
     set->sequence = header.sequence;
     set->count = (size_t)header.record_count;
@@ -132,20 +148,36 @@ int lat_tb_key_set_read_fd(int fd, const uint8_t expected_source[32],
     return 0;
 }
 
+int lat_tb_key_set_read_fd(int fd, const uint8_t expected_source[32],
+                           LatTbKeySet *set, char *error, size_t error_size)
+{
+    return read_fd(fd, expected_source, NULL, set, error, error_size);
+}
+
+int lat_tb_key_set_read_file_verified(const char *path,
+                                      const uint8_t expected_source[32],
+                                      const uint8_t expected_sha256[32],
+                                      LatTbKeySet *set,
+                                      char *error, size_t error_size)
+{
+    int fd = path ? open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
+    if (fd < 0) {
+        return fail(error, error_size, "cannot open TB key set: %s",
+                    strerror(errno));
+    }
+    int result = read_fd(fd, expected_source, expected_sha256, set,
+                         error, error_size);
+    close(fd);
+    return result;
+}
+
 int lat_tb_key_set_read_file(const char *path,
                              const uint8_t expected_source[32],
                              LatTbKeySet *set,
                              char *error, size_t error_size)
 {
-    int fd = path ? open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW) : -1;
-    if (fd < 0) {
-        return fail(error, error_size, "cannot open TB key set: %s",
-                    strerror(errno));
-    }
-    int result = lat_tb_key_set_read_fd(fd, expected_source, set,
-                                        error, error_size);
-    close(fd);
-    return result;
+    return lat_tb_key_set_read_file_verified(path, expected_source, NULL, set,
+                                             error, error_size);
 }
 
 static int write_all_at(int fd, const void *data, size_t size, off_t offset)
