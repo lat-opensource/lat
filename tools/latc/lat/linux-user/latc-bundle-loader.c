@@ -1035,6 +1035,7 @@ void latc_bundle_pretranslate(struct CPUState *cpu, uint64_t guest_entry)
 {
     if (bundle_self_fd < 0 || !cpu) return;
     bool ranges_only = bundle_footer.version == LATC_BUNDLE_RANGES_ONLY_VERSION;
+    Elf64_Ehdr elf = {0};
     uint64_t load_bias = 0;
 #if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
     if (bundle_pe_source_fd >= 0) {
@@ -1045,7 +1046,6 @@ void latc_bundle_pretranslate(struct CPUState *cpu, uint64_t guest_entry)
     } else
 #endif
     {
-        Elf64_Ehdr elf;
         if (bundle_footer.guest_size < sizeof(elf) ||
             pread(bundle_self_fd, &elf, sizeof(elf),
                   (off_t)bundle_footer.guest_offset) != sizeof(elf) ||
@@ -1149,7 +1149,8 @@ void latc_bundle_pretranslate(struct CPUState *cpu, uint64_t guest_entry)
             uint64_t guest_base;
             LatTbKeySet keys = {0};
             char error[256] = {0};
-            if (latc_bundle_verified_guest_digest(source_digest) != 1 ||
+            if (memcmp(elf.e_ident, ELFMAG, SELFMAG) ||
+                latc_bundle_verified_guest_digest(source_digest) != 1 ||
                 embedded_guest_base(&elf, &guest_base)) {
                 fprintf(stderr,
                         "latc: cannot identify embedded guest for external TB set\n");
