@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 DOWNLOAD = b"LATX-GOAL10-DOWNLOAD\\n" * 4096
 PAGE = b"""<!doctype html><meta charset="utf-8"><title>goal10</title>
 <style>
-#display-proof { display: flex; position: fixed; top: 24px; right: 24px;
+#display-proof { display: flex; position: fixed; bottom: 24px; right: 24px;
                  pointer-events: none; }
 #display-proof i { width: 16px; height: 16px; }
 #display-proof i:nth-child(1) { background: #17c58d; }

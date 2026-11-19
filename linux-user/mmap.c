@@ -1024,16 +1024,19 @@ static void trace_wine_dispatcher_mapping(const char *operation,
                                           int prot, int flags, int fd,
                                           uint64_t offset)
 {
-    if (!getenv("LATX_TRACE_WINE_DISPATCHER_MAPPING") || !len ||
-        start >= 0x7ffe2000 || start + len <= 0x7ffe0000) {
+    if (!getenv("LATX_TRACE_WINE_DISPATCHER_MAPPING") || !len || fd < 0) {
         return;
     }
+    char fd_path[64], target[PATH_MAX] = "unknown";
+    snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+    ssize_t path_length = readlink(fd_path, target, sizeof(target) - 1);
+    if (path_length >= 0) target[path_length] = '\0';
     fprintf(stderr,
             "latx: dispatcher mapping op=%s pid=%d start=0x%llx len=0x%llx "
-            "prot=0x%x flags=0x%x fd=%d offset=0x%llx\n",
+            "prot=0x%x flags=0x%x fd=%d offset=0x%llx path=%s\n",
             operation, getpid(), (unsigned long long)start,
             (unsigned long long)len, prot, flags, fd,
-            (unsigned long long)offset);
+            (unsigned long long)offset, target);
 }
 
 abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
@@ -1526,9 +1529,6 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
                                  aot_v2_offset);
         close(aot_v2_pe_fd);
     }
-#endif
-    mmap_unlock();
-#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
     if (aot_v2_fd >= 0) {
         if (target_prot & PROT_WRITE) {
             close(aot_v2_fd);
@@ -1536,6 +1536,12 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
             latc_aot_v2_note_mmap(aot_v2_fd, start, aot_v2_size,
                                   aot_v2_offset);
         }
+    }
+#endif
+    mmap_unlock();
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    if (aot_v2_fd >= 0 && !(target_prot & PROT_WRITE)) {
+        latc_aot_v2_drain_mmaps();
     }
 #endif
     return start;

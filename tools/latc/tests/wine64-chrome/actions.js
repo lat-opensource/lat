@@ -11,6 +11,8 @@ const {setTimeout: sleep} = require("node:timers/promises");
 const run = process.env.CHROME_ACTION_RUN;
 const profile = process.env.CHROME_ACTION_PROFILE;
 const input = process.env.CHROME_XTEST_INPUT;
+const xwd = process.env.CHROME_XWD || "xwd";
+const cdpTimeout = Number(process.env.CHROME_CDP_TIMEOUT_MS || 60000);
 const expectedHash = "cba25d705da1703d35df9f1f0490422f60f2489fc5edac84cff60900fd3e4c39";
 
 async function until(description, probe, timeout) {
@@ -44,12 +46,12 @@ function executionBoundary(name) {
     }) + "\n");
 }
 
-async function connect(address) {
+async function connect(address, target, WebSocketImpl = WebSocket) {
     const url = new URL(address);
     if (url.protocol !== "ws:" || url.hostname !== "127.0.0.1") {
         throw new Error("Expected a loopback DevTools socket");
     }
-    const ws = new WebSocket(url);
+    const ws = new WebSocketImpl(url);
     const pending = new Map();
     let next = 0;
     ws.addEventListener("message", ({data}) => {
@@ -58,31 +60,43 @@ async function connect(address) {
     });
     await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
+            reject(new Error(`DevTools connection timed out: ${target}`));
             ws.close();
-            reject(new Error("DevTools connection timed out"));
-        }, 10000);
+        }, Math.min(cdpTimeout, 30000));
         ws.addEventListener("open", () => {clearTimeout(timer); resolve();}, {once: true});
-        ws.addEventListener("error", () => {clearTimeout(timer); reject(new Error("DevTools connection failed"));}, {once: true});
+        ws.addEventListener("error", event => {
+            clearTimeout(timer);
+            reject(new Error(`DevTools connection failed: ${target}`, {cause: event.error}));
+        }, {once: true});
     });
     return {
-        call(method, params = {}) {
+        call(method, params = {}, timeout = cdpTimeout, sessionId) {
             return new Promise((resolve, reject) => {
                 const id = ++next;
                 const timer = setTimeout(() => {
                     pending.delete(id);
-                    reject(new Error(`DevTools command timed out: ${method}`));
-                }, 15000);
+                    reject(new Error(`DevTools command timed out: ${method}${sessionId ? ` (${sessionId})` : ""}`));
+                }, timeout);
                 pending.set(id, message => {
+                    if (message.sessionId !== sessionId) return;
                     clearTimeout(timer);
                     pending.delete(id);
                     if (message.error) reject(new Error(`${method}: ${message.error.message}`));
                     else resolve(message.result);
                 });
-                ws.send(JSON.stringify({id, method, params}));
+                ws.send(JSON.stringify({id, method, params, sessionId}));
             });
         },
         close() {ws.close();}
     };
+}
+
+async function attachPage(browser, targetId) {
+    const {sessionId} = await browser.call("Target.attachToTarget", {targetId, flatten: true});
+    if (typeof sessionId !== "string" || !sessionId) {
+        throw new Error(`DevTools did not assign a session for target ${targetId}`);
+    }
+    return {call: (method, params, timeout) => browser.call(method, params, timeout, sessionId)};
 }
 
 async function evaluate(page, expression) {
@@ -91,11 +105,69 @@ async function evaluate(page, expression) {
     return reply.result.value;
 }
 
-async function endpoint(base, resource, method = "GET") {
-    const response = await fetch(base + resource, {method, signal: AbortSignal.timeout(10000)});
+async function endpoint(base, resource) {
+    let response;
+    try {
+        response = await fetch(base + resource, {signal: AbortSignal.timeout(10000)});
+    } catch (cause) {
+        throw new Error(`DevTools discovery failed: ${resource}`, {cause});
+    }
     if (!response.ok) throw new Error(`${resource}: HTTP ${response.status}`);
-    const body = await response.text();
-    return body.startsWith("{") || body.startsWith("[") ? JSON.parse(body) : body;
+    return response.json();
+}
+
+async function exerciseTabs(browser, page, originalId, url, record = evidence) {
+    const {targetId} = await browser.call("Target.createTarget", {url});
+    if (typeof targetId !== "string" || !targetId) {
+        throw new Error("DevTools did not create a tab target");
+    }
+    record("created-tab", {id: targetId, url});
+    const tab = await attachPage(browser, targetId);
+    await until("new tab JavaScript", () => evaluate(tab,
+        "document.title === 'GOAL10-TAB-READY' && document.querySelector('#tab').textContent === 'tab-ready'"), 30000);
+    await browser.call("Target.activateTarget", {targetId});
+    await until("second tab activation", () => evaluate(tab, "!document.hidden"), 5000);
+    await browser.call("Target.activateTarget", {targetId: originalId});
+    await until("first tab reactivation", () => evaluate(page, "!document.hidden"), 5000);
+    await browser.call("Target.closeTarget", {targetId});
+    await until("tab closure", async () => {
+        const {targetInfos} = await browser.call("Target.getTargets");
+        return !targetInfos.some(info => info.targetId === targetId);
+    }, 5000);
+}
+
+async function dismissRestore(window, {runTool = tool, pause = sleep, save = evidence} = {}) {
+    const attempts = [];
+    let quiet = false;
+    for (let attempt = 0; attempt < 20; attempt++) {
+        const tree = runTool("xwininfo", ["-root", "-tree"]);
+        const candidates = tree.split("\n").filter(line => line.includes('"Restore pages?"'));
+        let visible;
+        for (const line of candidates) {
+            const id = line.trim().match(/^0x[0-9a-f]+/i)?.[0];
+            if (!id) continue;
+            try {
+                if (/Map State:\s+IsViewable/.test(runTool("xwininfo", ["-id", id]))) {
+                    visible = id;
+                    break;
+                }
+            } catch (error) {
+                if (!/BadWindow|BadDrawable|No such window/.test(String(error.stderr))) throw error;
+            }
+        }
+        if (!visible) {
+            if (quiet) return;
+            runTool(input, ["focus", window]);
+            quiet = true;
+        } else {
+            quiet = false;
+            runTool(input, ["close", visible]);
+            attempts.push({window: visible, command: "WM_DELETE_WINDOW", attempt});
+            save("restore-dismiss-events", attempts);
+        }
+        await pause(250);
+    }
+    throw new Error("Restore pages dialog remained visible after native window-manager close");
 }
 
 async function click(page, selector) {
@@ -109,26 +181,19 @@ async function click(page, selector) {
         await until("first contentful paint", () => evaluate(page,
             "document.readyState === 'complete' && window.goal10FrameTicks >= 2 && performance.getEntriesByName('first-contentful-paint').length > 0"), 120000);
     } catch (error) {
-        evidence("paint-failure", await evaluate(page, "({url:location.href,title:document.title,visibility:document.visibilityState,focus:document.hasFocus(),frames:window.goal10FrameTicks,paint:performance.getEntriesByType('paint')})"));
+        try {
+            const state = await page.call("Runtime.evaluate", {expression: "({url:location.href,title:document.title,visibility:document.visibilityState,focus:document.hasFocus(),frames:window.goal10FrameTicks,paint:performance.getEntriesByType('paint')})", returnByValue: true}, 5000);
+            evidence("paint-failure", state.result.value ?? state);
+        } catch (diagnosticError) {
+            evidence("paint-failure", {diagnosticError: String(diagnosticError)});
+        }
         throw error;
     }
-    tree = tool("xwininfo", ["-root", "-tree"]);
-    const restore = tree.split("\n").find(line => line.includes('"Restore pages?"'));
-    if (restore) {
-        fs.writeFileSync(path.join(run, "restore-dialog.txt"), tree);
-        const restoreWindow = restore.trim().match(/^0x[0-9a-f]+/i)[0];
-        const info = tool("xwininfo", ["-id", restoreWindow]);
-        if (/Map State:\s+IsViewable/.test(info)) {
-            const x = Number(info.match(/Absolute upper-left X:\s+(-?\d+)/)[1]);
-            const y = Number(info.match(/Absolute upper-left Y:\s+(-?\d+)/)[1]);
-            const width = Number(info.match(/Width:\s+(\d+)/)[1]);
-            const point = {x:x + width - 34,y:y + 36};
-            tool(input, ["focus", restoreWindow]);
-            tool(input, ["click", String(point.x), String(point.y)]);
-            evidence("restore-close-click", {window:restoreWindow,point});
-            tool(input, ["focus", window]);
-        }
-    }
+    await dismissRestore(window);
+    const windowInfo = tool("xwininfo", ["-id", window]);
+    const originMatch = windowInfo.match(/Absolute upper-left X:\s*(-?\d+)[\s\S]*Absolute upper-left Y:\s*(-?\d+)/);
+    if (!originMatch) throw new Error("Chrome X11 window position missing");
+    const origin = {x:Number(originMatch[1]),y:Number(originMatch[2])};
     const geometry = await evaluate(page, `(() => {
         const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
         const marker = document.querySelector('#display-proof').getBoundingClientRect();
@@ -136,17 +201,32 @@ async function click(page, selector) {
     })()`);
     const paint = await evaluate(page, "({frames:goal10FrameTicks,fcp:performance.getEntriesByName('first-contentful-paint')[0].startTime})");
     const capture = path.join(run, `ready-${selector.slice(1)}.xwd`);
-    const marker = await until("visible native window", () => {
-        tool("xwd", ["-silent", "-root", "-out", capture]);
-        const output = tool("python3", [path.join(__dirname, "check-window.py"), capture]);
-        const match = output.match(/visible at (\d+),(\d+)/);
-        return match && {x:Number(match[1]),y:Number(match[2])};
-    }, 30000);
     const target = selector.slice(1);
+    let marker;
+    try {
+        marker = await until("visible native window", () => {
+            tool(xwd, ["-silent", "-id", window, "-out", capture]);
+            const output = tool("python3", [path.join(__dirname, "check-window.py"), capture]);
+            const match = output.match(/visible at (\d+),(\d+)/);
+            return match && {x:Number(match[1]),y:Number(match[2])};
+        }, 30000);
+    } catch (error) {
+        const failure = {selector, window, origin, geometry, paint, nativeCapture: capture};
+        try {
+            const result = await page.call("Page.captureScreenshot", {format: "png", fromSurface: true}, 5000);
+            failure.pageCapture = `failed-${target}-page.png`;
+            fs.writeFileSync(path.join(run, failure.pageCapture), Buffer.from(result.data, "base64"));
+        } catch (diagnosticError) {
+            failure.diagnosticError = String(diagnosticError);
+        }
+        evidence(`native-paint-failure-${target}`, failure);
+        throw error;
+    }
     const screen = {
-        x: Math.round(marker.x - geometry.marker.x + geometry.target.x),
-        y: Math.round(marker.y - geometry.marker.y + geometry.target.y)
+        x: Math.round(origin.x + marker.x - geometry.marker.x + geometry.target.x),
+        y: Math.round(origin.y + marker.y - geometry.marker.y + geometry.target.y)
     };
+    evidence(`native-input-${selector.slice(1)}`, {selector, window, origin, marker, geometry, screen});
     const tries = [];
     executionBoundary(`${selector}:begin`);
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -159,7 +239,7 @@ async function click(page, selector) {
                 return down && click ? {down,click} : null;
             })()`), 2000);
             executionBoundary(`${selector}:end`);
-            return {selector, screen, marker, paint, attempt, events};
+            return {selector, screen, origin, marker, paint, attempt, events};
         } catch (error) {
             tries.push(await evaluate(page, "goal10Events"));
         }
@@ -179,13 +259,14 @@ async function main() {
     const target = targets.find(item => item.type === "page" && new URL(item.url).hostname === "127.0.0.1");
     if (!target) throw new Error("Fixture page not found");
     const base = new URL(target.url).origin + "/";
-    const sockets = [];
+    const browserInfo = await endpoint(devtools, "/json/version");
+    const browser = await connect(browserInfo.webSocketDebuggerUrl, "browser");
     try {
-        const page = await connect(target.webSocketDebuggerUrl);
-        sockets.push(page);
+        evidence("browser-version", browserInfo);
+        const page = await attachPage(browser, target.id);
         await page.call("Runtime.enable");
         await page.call("Page.enable");
-        await endpoint(devtools, `/json/activate/${target.id}`, "PUT");
+        await browser.call("Target.activateTarget", {targetId: target.id});
         await page.call("Page.bringToFront");
         const clicks = [await click(page, "#name")];
         executionBoundary("keyboard:begin");
@@ -198,23 +279,8 @@ async function main() {
         await page.call("Page.navigate", {url: base + "?nav=1"});
         await until("navigation", () => evaluate(page,
             "location.search === '?nav=1' && document.readyState === 'complete' && document.title === 'WINCHROME-JS-14'"), 30000);
-        const newTab = await endpoint(devtools, `/json/new?${encodeURIComponent(base + "tab")}`, "PUT");
-        const tab = await connect(newTab.webSocketDebuggerUrl);
-        sockets.push(tab);
-        await until("new tab JavaScript", () => evaluate(tab,
-            "document.title === 'GOAL10-TAB-READY' && document.querySelector('#tab').textContent === 'tab-ready'"), 30000);
-        await endpoint(devtools, `/json/activate/${newTab.id}`, "PUT");
-        await until("second tab activation", () => evaluate(tab, "!document.hidden"), 5000);
-        await endpoint(devtools, `/json/activate/${target.id}`, "PUT");
-        await until("first tab reactivation", () => evaluate(page, "!document.hidden"), 5000);
-        await endpoint(devtools, `/json/close/${newTab.id}`, "PUT");
-        await until("tab closure", async () =>
-            !(await endpoint(devtools, "/json/list")).some(item => item.id === newTab.id), 5000);
+        await exerciseTabs(browser, page, target.id, base + "tab");
 
-        const browserInfo = await endpoint(devtools, "/json/version");
-        const browser = await connect(browserInfo.webSocketDebuggerUrl);
-        sockets.push(browser);
-        evidence("browser-version", browserInfo);
         const downloads = path.join(run, "downloads");
         fs.mkdirSync(downloads);
         await browser.call("Browser.setDownloadBehavior", {
@@ -241,12 +307,15 @@ async function main() {
         });
         console.log(`GOAL10_ACTION_OK download=${hash}`);
     } finally {
-        for (const socket of sockets) socket.close();
+        browser.close();
     }
 }
 
-main().catch(error => {
-    console.error(error.stack);
-    if (error.cause) console.error(error.cause.stack || error.cause);
-    process.exitCode = 1;
-});
+module.exports = {attachPage, connect, dismissRestore, exerciseTabs};
+if (require.main === module) {
+    main().catch(error => {
+        console.error(error.stack);
+        if (error.cause) console.error(error.cause.stack || error.cause);
+        process.exit(1);
+    });
+}

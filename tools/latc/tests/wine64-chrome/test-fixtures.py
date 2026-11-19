@@ -5,7 +5,9 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -23,6 +25,19 @@ def load(name):
 checker = load("check-window")
 fixture = load("fixture-server")
 execution = load("verify-execution")
+jit = load("summarize-jit")
+
+
+class RestoreTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for action-driver tests")
+    def test_dismissal_states(self):
+        subprocess.run(["node", str(Path(__file__).with_name("test-restore.js"))],
+                       check=True, timeout=10)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for action-driver tests")
+    def test_flat_cdp_sessions(self):
+        subprocess.run(["node", str(Path(__file__).with_name("test-cdp.js"))],
+                       check=True, timeout=10)
 
 
 def make_image(bits=24, order=0, padding=0, rows=16, colors=checker.COLORS, alpha=0):
@@ -122,14 +137,15 @@ class ExecutionTest(unittest.TestCase):
         self.maps = self.state / "pid-11/maps"
         self.maps.write_text(f"1000-2000 r-xp 00000000 00:01 1 {self.module}\n")
 
-    def trace(self, entered=True, returned=True, pc="401400"):
+    def trace(self, entered=True, returned=True, pc="401400", reverse=False):
         source = execution.digest(self.image)
         data = (f"latx: AOT v2 discovered PE pid=11 source={source} base=0x400000 "
                 "mapping=0x401000-0x402000\n").encode()
         boundaries = []
         for name in execution.REQUIRED:
             boundaries.append({"name":name + ":begin","offset":len(data)})
-            for kind, enabled in (("entered", entered), ("returned", returned)):
+            events = [("entered", entered), ("returned", returned)]
+            for kind, enabled in reversed(events) if reverse else events:
                 if enabled:
                     data += (f"latx: AOT v2 PE execution {kind} pid=11 pc=0x{pc} "
                              "rsp=0x3000 host=0x1100\n").encode()
@@ -156,6 +172,11 @@ class ExecutionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no paired"):
             execution.verify(self.root, self.image, self.module)
 
+    def test_return_before_entry_in_phase_fails(self):
+        self.trace(reverse=True)
+        with self.assertRaisesRegex(ValueError, "no paired"):
+            execution.verify(self.root, self.image, self.module)
+
     def test_background_gpu_alone_fails(self):
         self.trace()
         (self.state / "process-summary.tsv").write_text("pid\trole\tns_pid\n11\tgpu\t11\n")
@@ -168,10 +189,44 @@ class ExecutionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no paired"):
             execution.verify(self.root, self.image, self.module)
 
+    def test_same_name_in_another_generation_fails(self):
+        self.trace()
+        other = self.root / "stale" / self.module.name
+        self.maps.write_text(f"1000-2000 r-xp 00000000 00:01 1 {other}\n")
+        with self.assertRaisesRegex(ValueError, "no paired"):
+            execution.verify(self.root, self.image, self.module)
+
     def test_outside_guest_mapping_fails(self):
         self.trace(pc="501400")
         with self.assertRaisesRegex(ValueError, "no paired"):
             execution.verify(self.root, self.image, self.module)
+
+
+class JitSummaryTest(unittest.TestCase):
+    def test_publications_not_dispatch_misses(self):
+        pe = jit.PREFIX + b"pid=7 pc=0x1010 flags=0x3 kind=pe source=" + b"a" * 64 + b" rva=0x10\n"
+        anon = jit.PREFIX + b"pid=8 pc=0x2000 flags=0x3 kind=anonymous source=- rva=0x0\n"
+        report = jit.summarize([pe, b"latx: AOT v2 PE miss rva=0x10\n", pe, anon])
+        self.assertEqual(report["observed_by_namespace_pid"], {7: {"pe": 2}, 8: {"anonymous": 1}})
+        self.assertEqual(report["pe_keys"], [{"source_sha256": "a" * 64, "rva": "0x10",
+                                             "flags": "0x3", "published": 2}])
+
+    def test_no_records_fails(self):
+        with self.assertRaisesRegex(ValueError, "no JIT publication"):
+            jit.summarize([b"latx: AOT v2 PE miss rva=0x10\n"])
+
+    def test_complete_record_after_other_log_text(self):
+        event = jit.PREFIX + b"pid=8 pc=0x2000 flags=0x3 kind=anonymous source=- rva=0x0\n"
+        report = jit.summarize([b"latx: dispatcher mapping path=/usr/sh" + event,
+                                b"are/fonts/file.ttf\n"])
+        self.assertEqual(report["observed_by_namespace_pid"], {8: {"anonymous": 1}})
+        self.assertEqual(report["records_after_other_log_text"], 1)
+
+    def test_truncated_or_inconsistent_record_fails(self):
+        with self.assertRaisesRegex(ValueError, "malformed JIT record"):
+            jit.summarize([b"partial log " + jit.PREFIX + b"pid=7 pc=0x1010"])
+        with self.assertRaisesRegex(ValueError, "invalid file attribution"):
+            jit.summarize([jit.PREFIX + b"pid=7 pc=0x10 flags=0x3 kind=elf source=- rva=0x20\n"])
 
 
 if __name__ == "__main__":

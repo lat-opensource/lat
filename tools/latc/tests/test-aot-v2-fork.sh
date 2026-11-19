@@ -39,7 +39,7 @@ grep -q '^FORK_OK parent_aot_child_aot=1 ' "$work/run.stdout"
 grep -q '^FORK_CHILD_AOT_OK$' "$work/run.stdout"
 grep -q '^latx: AOT v2 fork child retained AOT$' "$work/run.stderr"
 test "$(grep -c 'fork child switched to JIT' "$work/run.stderr" || true)" -eq 0
-grep -Eq "module stats source=$source_sha .*module=registered aot_lookups=[1-9]" \
+grep -Eq "^latx: AOT v2 module stats (pid=[1-9][0-9]* )?source=$source_sha .*module=registered aot_lookups=[1-9]" \
   "$work/run.stderr"
 grep -Eq 'direct_targets=[1-9][0-9]* compat_tb_allocations=0' \
   "$work/run.stderr"

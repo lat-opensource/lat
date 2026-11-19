@@ -40,6 +40,7 @@ def phases(run, size):
 
 def native_maps(run, module):
     root = run / "post-action-state/live-state"
+    module_path = module.resolve()
     result = {}
     with (root / "process-summary.tsv").open() as stream:
         for row in csv.DictReader(stream, delimiter="\t"):
@@ -50,7 +51,7 @@ def native_maps(run, module):
                 fields = line.split(maxsplit=5)
                 if len(fields) != 6 or "x" not in fields[1]:
                     continue
-                if Path(fields[5]).name != module.name:
+                if Path(fields[5]) != module_path:
                     continue
                 start, end = (int(value, 16) for value in fields[0].split("-"))
                 ranges.append((start, end))
@@ -64,8 +65,8 @@ def verify(run, image, module):
     modules = native_maps(run, module)
     source = digest(image).encode()
     guest_ranges = {}
-    counts = {name: {kind: Counter() for kind in ("entered", "returned")}
-              for name in intervals}
+    pending = {name: Counter() for name in intervals}
+    completed = {name: Counter() for name in intervals}
     offset = 0
     with trace.open("rb") as stream:
         for line in stream:
@@ -88,10 +89,13 @@ def verify(run, image, module):
             key = pid, pc - matches[0], host
             for name, (begin, end) in intervals.items():
                 if begin <= start and offset <= end:
-                    counts[name][event[1].decode()][key] += 1
+                    if event[1] == b"entered":
+                        pending[name][key] += 1
+                    elif pending[name][key]:
+                        pending[name][key] -= 1
+                        completed[name][key] += 1
     report = {}
-    for name, samples in counts.items():
-        paired = samples["entered"] & samples["returned"]
+    for name, paired in completed.items():
         if not paired or not any(modules[key[0]][0] in ("browser", "renderer", "network") for key in paired):
             raise ValueError("no paired native image execution samples in " + name)
         roles = Counter()

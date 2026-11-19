@@ -105,12 +105,26 @@ static int test_exact_exec_ranges(void)
             }
             if (admitted != cases[c].admitted) goto out;
         }
+        LatGuestElfRangeV2 live[LAT_GUEST_ELF_MAX_EXEC_RANGES];
+        if (lat_guest_elf_project_exec_v2(&info, bias + 0x401000, 0x1000,
+                                         0x1000, live) != 1 ||
+            live[0].begin != bias + 0x401123 || live[0].end != bias + 0x401165 ||
+            lat_guest_elf_project_exec_v2(&info, bias + 0x401140, 0x10,
+                                         0x1140, live) != 1 ||
+            live[0].begin != bias + 0x401140 || live[0].end != bias + 0x401150 ||
+            lat_guest_elf_project_exec_v2(&info, bias + 0x401000, 0x1000,
+                                         0x2000, live) ||
+            lat_guest_elf_project_exec_v2(&info, bias + 0x401165, 0x16,
+                                         0x1165, live) ||
+            lat_guest_elf_project_exec_v2(&info, UINT64_MAX - 0x1000, 0x1001,
+                                         0x1000, live)) goto out;
         LatGuestElfTrackerV2 *tracker = lat_guest_elf_tracker_new_v2();
         const LatGuestElfInfoV2 *tracked;
         int added;
         if (!tracker) goto out;
         int failed = lat_guest_elf_tracker_note_v2(tracker, fd, bias + 0x401000,
-                0x1000, 0x1000, 0x1000, &tracked, &added, error, sizeof(error)) ||
+                0x1000, 0x1000, 0x1000, NULL, NULL, &tracked, &added, error,
+                sizeof(error)) ||
             !added || lat_guest_elf_tracker_remove_range_v2(
                 tracker, bias + 0x401fff, 1) != 1;
         lat_guest_elf_tracker_free_v2(tracker);
@@ -130,6 +144,71 @@ out:
     return result;
 }
 
+static int test_initial_exec_reservation(void)
+{
+    char path[PATH_MAX];
+    const char *temporary = getenv("TMPDIR");
+    if (temporary) {
+        snprintf(path, sizeof(path), "%s/latc-elf-reservation-XXXXXX", temporary);
+    } else {
+        snprintf(path, sizeof(path), "%s/tmp/latc-elf-reservation-XXXXXX",
+                 getenv("HOME"));
+    }
+    int fd = mkstemp(path);
+    if (fd < 0) return -1;
+    unlink(path);
+    Elf64_Ehdr elf = {
+        .e_ident = { ELFMAG0, ELFMAG1, ELFMAG2, ELFMAG3,
+                     ELFCLASS64, ELFDATA2LSB, EV_CURRENT },
+        .e_type = ET_DYN, .e_machine = EM_X86_64, .e_version = EV_CURRENT,
+        .e_ehsize = sizeof(Elf64_Ehdr), .e_phoff = sizeof(Elf64_Ehdr),
+        .e_phentsize = sizeof(Elf64_Phdr), .e_phnum = 2,
+    };
+    Elf64_Phdr phdrs[] = {
+        { .p_type = PT_LOAD, .p_flags = PF_R | PF_X, .p_filesz = 0x1cd8,
+          .p_memsz = 0x1cd8, .p_align = 0x1000 },
+        { .p_type = PT_LOAD, .p_flags = PF_R | PF_W, .p_offset = 0x2a20,
+          .p_vaddr = 0x3a20, .p_filesz = 0xc00, .p_memsz = 0x1069,
+          .p_align = 0x1000 },
+    };
+    int result = -1;
+    if (ftruncate(fd, 0x4000) ||
+        pwrite(fd, &elf, sizeof(elf), 0) != sizeof(elf) ||
+        pwrite(fd, phdrs, sizeof(phdrs), elf.e_phoff) != sizeof(phdrs)) goto out;
+
+    const uint64_t start = UINT64_C(0x555500000000);
+    const uint64_t size = 0x4a89;
+    LatGuestElfInfoV2 info;
+    char error[256];
+    if (lat_guest_elf_inspect_mapping_v2(fd, start, size, 0, 0x1000,
+                                       &info, error, sizeof(error)) ||
+        !info.initial_exec_reservation || info.load_bias != start ||
+        info.guest_begin != start ||
+        info.guest_end != start + 0x5000 || info.exec_range_count != 1 ||
+        info.exec_ranges[0].end != start + 0x2000 ||
+        info.exact_exec_ranges[0].end != start + 0x1cd8) goto out;
+    if (!lat_guest_elf_inspect_mapping_v2(fd, start, 0x4000, 0, 0x1000,
+                                        &info, error, sizeof(error)) ||
+        !lat_guest_elf_inspect_mapping_v2(fd, start + 1, size, 0, 0x1000,
+                                        &info, error, sizeof(error)) ||
+        !lat_guest_elf_inspect_mapping_v2(fd, UINT64_MAX - 0x3fff, size, 0,
+                                        0x1000, &info, error, sizeof(error))) goto out;
+
+    phdrs[1].p_flags |= PF_X;
+    if (pwrite(fd, phdrs, sizeof(phdrs), elf.e_phoff) != sizeof(phdrs) ||
+        !lat_guest_elf_inspect_mapping_v2(fd, start, size, 0, 0x1000,
+                                        &info, error, sizeof(error))) goto out;
+    phdrs[1].p_flags &= ~PF_X;
+    phdrs[1].p_filesz = 0x2000;
+    if (pwrite(fd, phdrs, sizeof(phdrs), elf.e_phoff) != sizeof(phdrs) ||
+        !lat_guest_elf_inspect_mapping_v2(fd, start, size, 0, 0x1000,
+                                        &info, error, sizeof(error))) goto out;
+    result = 0;
+out:
+    close(fd);
+    return result;
+}
+
 static int inspect_once(int fd, uint8_t digest[32])
 {
     LatGuestElfTrackerV2 *tracker = lat_guest_elf_tracker_new_v2();
@@ -140,7 +219,7 @@ static int inspect_once(int fd, uint8_t digest[32])
     int result = !tracker || executable_mapping(
         fd, UINT64_C(0x555500000000), &start, &size, &offset) ||
         lat_guest_elf_tracker_note_v2(tracker, fd, start, size, offset, 4096,
-                                      &info, &added, error, sizeof(error)) ||
+                                      NULL, NULL, &info, &added, error, sizeof(error)) ||
         !added;
     if (!result) {
         memcpy(digest, info->source_sha256, 32);
@@ -355,6 +434,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "exact executable ELF range validation failed\n");
         return 1;
     }
+    if (test_initial_exec_reservation()) {
+        fprintf(stderr, "initial executable ELF reservation validation failed\n");
+        return 1;
+    }
     if (test_identity_cache(argv[1])) {
         fprintf(stderr, "AOT v2 identity cache validation failed\n");
         return 1;
@@ -377,7 +460,7 @@ int main(int argc, char **argv)
         if (fd < 0 || executable_mapping(fd, biases[i], &start, &size,
                                          &offset) ||
             lat_guest_elf_tracker_note_v2(tracker, fd, start, size, offset,
-                                          4096, &info, &added,
+                                          4096, NULL, NULL, &info, &added,
                                           error, sizeof(error)) || !added ||
             info->load_bias != biases[i] ||
             info->preferred_base > UINT64_MAX - info->load_bias ||
@@ -390,7 +473,7 @@ int main(int argc, char **argv)
             return 1;
         }
         if (lat_guest_elf_tracker_note_v2(tracker, fd, start, size, offset,
-                                          4096, &info, &added,
+                                          4096, NULL, NULL, &info, &added,
                                           error, sizeof(error)) || added) {
             fprintf(stderr, "duplicate ELF mapping was registered twice\n");
             close(fd);

@@ -22,6 +22,9 @@ normal window-manager close, residual-process and Crashpad checks.
   guest mappings, the published module's executable host mappings, process
   roles, and action byte-offset boundaries. Lookup-only records, a wrong
   module, missing returns or GPU background activity alone do not pass.
+- `summarize-jit.py`: aggregates generated JIT publications by namespace PID
+  and remaining PE keys by source SHA, RVA and flags. It does not count AOT
+  dispatch misses or prove that all process stderr streams were captured.
 
 The action driver waits for animation frames and first contentful paint before
 input, checks native screen pixels, and uses the marker to translate DOM target
@@ -29,6 +32,12 @@ coordinates into root-screen coordinates. Both trusted mousedown and trusted
 click must arrive on the selected element. Each retry is recorded. It verifies
 the typed value, result text, navigation, second-tab visibility, return to the
 first tab, tab closure, and download size/SHA256.
+
+Restore-pages dialogs are closed with native `WM_DELETE_WINDOW` requests, like
+the enclosing runner's normal browser close. The driver
+waits for their visible windows to disappear, including recreated windows,
+before refocusing the page. A dialog that remains visible fails the run; it
+does not bypass the native-screen marker gate.
 
 ## Run
 
@@ -52,13 +61,15 @@ environment as Chrome, run `node tools/latc/tests/wine64-chrome/actions.js` with
 - `CHROME_ACTION_RUN`: fresh evidence directory, with no existing `downloads/`.
 - `CHROME_ACTION_PROFILE`: persistent profile containing `DevToolsActivePort`.
 - `CHROME_XTEST_INPUT`: absolute path to the compiled native input helper.
+- `CHROME_XWD`: optional absolute path to an XWD-compatible root/window capture helper.
 
 The runner must enable loopback remote debugging and start on the local fixture
 page. Repeat with the same profile/cache to verify restart; do not create a fresh
 profile for the repeat. A successful action driver is not full AOT acceptance:
 prove actual PE execution, classify ELF/PE/anonymous fallback, retain build and
-cache identities, verify active GPU/network sandbox roles after the actions,
-and verify normal shutdown and absence of crashes.
+cache identities, verify the network sandbox after the actions, and verify
+normal shutdown and absence of crashes. GPU-specific checks are separate and
+are only applicable to GPU acceptance runs.
 
 For sampled native execution evidence, set `CHROME_PE_EXECUTION_LOG` to the
 runner's stderr path. The action driver records byte offsets in
@@ -67,3 +78,9 @@ enclosing runner captures `post-action-state/live-state/`. The runner's
 existing `LATC_TRACE_TB_PC`/`LATC_TRACE_TB_MASK` options supply paired execution
 records; choose a bounded sample and retain source/module identities. This
 observation is supplemental to normal repeated functional runs, not a substitute.
+
+For JIT diagnostics, set `LATX_AOT_V2_TRACE_JIT_GENERATED=1` for the runner and
+its exec descendants. Run `python3 summarize-jit.py RUN/guest.stderr` on the
+combined trace. It distinguishes mapped ELF, mapped PE, executable anonymous
+pages and unclassified origins. Check process inventories against the trace;
+missing evidence and unclassified origins must not be treated as zero fallback.

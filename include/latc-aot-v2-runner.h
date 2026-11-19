@@ -96,6 +96,7 @@ bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
 bool latc_aot_v2_note_cached_miss(const LatcAotV2Target *target);
 void latc_aot_v2_trace_generated_file_tb(target_ulong guest_pc,
                                          uint32_t cflags);
+void latc_aot_v2_trace_jit_generated(target_ulong guest_pc, uint32_t cflags);
 bool latc_aot_v2_activate_target(CPUState *cpu,
                                  const LatcAotV2Target *target);
 void latc_aot_v2_release_target(CPUState *cpu, LatcAotV2Target *target);

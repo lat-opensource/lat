@@ -189,6 +189,58 @@ static int digest_fd(int fd, const struct stat *initial, uint8_t digest[32])
     return -1;
 }
 
+static bool initial_exec_reservation(const Elf64_Phdr *phdrs, size_t count,
+                                     uint64_t guest_start, uint64_t mapping_size,
+                                     uint64_t file_offset, uint64_t file_size,
+                                     uint64_t page_size, uint64_t *load_bias)
+{
+    const Elf64_Phdr *first = NULL;
+    uint64_t first_end = 0, image_end = 0;
+
+    if (guest_start != align_down(guest_start, page_size)) {
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const Elf64_Phdr *load = &phdrs[i];
+        if (load->p_type != PT_LOAD) {
+            continue;
+        }
+        if (load->p_filesz > load->p_memsz ||
+            load->p_offset > file_size ||
+            load->p_filesz > file_size - load->p_offset ||
+            load->p_memsz > UINT64_MAX - load->p_vaddr ||
+            ((load->p_offset ^ load->p_vaddr) & (page_size - 1))) {
+            return false;
+        }
+        if (!load->p_memsz) {
+            continue;
+        }
+        uint64_t end = load->p_vaddr + load->p_memsz;
+        if (!first) {
+            /* Only the first PT_LOAD has its final protections in this mmap. */
+            if ((load->p_flags & (PF_R | PF_W | PF_X)) != (PF_R | PF_X) ||
+                load->p_filesz != load->p_memsz ||
+                file_offset != align_down(load->p_offset, page_size) ||
+                align_up(end, page_size, &first_end)) {
+                return false;
+            }
+            first = load;
+        } else if ((load->p_flags & PF_X) || load->p_vaddr < first_end) {
+            return false;
+        }
+        image_end = MAX(image_end, end);
+    }
+    if (!first) {
+        return false;
+    }
+    uint64_t base = align_down(first->p_vaddr, page_size);
+    if (guest_start < base || mapping_size != image_end - base) {
+        return false;
+    }
+    *load_bias = guest_start - base;
+    return true;
+}
+
 int lat_guest_elf_inspect_mapping_v2(int fd, uint64_t guest_start,
                                      uint64_t mapping_size,
                                      uint64_t file_offset,
@@ -227,12 +279,14 @@ int lat_guest_elf_inspect_mapping_v2(int fd, uint64_t guest_start,
     }
 
     uint64_t mapping_end;
-    if (file_offset > UINT64_MAX - mapping_size) {
+    if (file_offset > UINT64_MAX - mapping_size ||
+        guest_start > UINT64_MAX - mapping_size) {
         free(phdrs);
-        return invalid(error, error_size, "mapping file range overflows");
+        return invalid(error, error_size, "mapping range overflows");
     }
     mapping_end = file_offset + mapping_size;
     int found_bias = 0;
+    bool inconsistent_bias = false;
     uint64_t load_bias = 0;
     for (uint16_t i = 0; i < elf.e_phnum; i++) {
         const Elf64_Phdr *phdr = &phdrs[i];
@@ -249,8 +303,7 @@ int lat_guest_elf_inspect_mapping_v2(int fd, uint64_t guest_start,
         }
         uint64_t candidate = guest_start + delta - phdr->p_vaddr;
         if (found_bias && candidate != load_bias) {
-            free(phdrs);
-            return invalid(error, error_size, "mapped ELF has inconsistent load bias");
+            inconsistent_bias = true;
         }
         load_bias = candidate;
         found_bias = 1;
@@ -260,11 +313,20 @@ int lat_guest_elf_inspect_mapping_v2(int fd, uint64_t guest_start,
         return invalid(error, error_size,
                        "mapping does not contain a PT_LOAD");
     }
+    if (inconsistent_bias &&
+        (elf.e_type != ET_DYN ||
+         !initial_exec_reservation(phdrs, elf.e_phnum, guest_start, mapping_size,
+                                   file_offset, status.st_size, page_size,
+                                   &load_bias))) {
+        free(phdrs);
+        return invalid(error, error_size, "mapped ELF has inconsistent load bias");
+    }
 
     LatGuestElfInfoV2 output = {
         .device = (uint64_t)status.st_dev,
         .inode = (uint64_t)status.st_ino,
         .elf_type = elf.e_type,
+        .initial_exec_reservation = inconsistent_bias,
         .load_bias = load_bias,
         .preferred_base = UINT64_MAX,
         .guest_begin = UINT64_MAX,
@@ -290,6 +352,13 @@ int lat_guest_elf_inspect_mapping_v2(int fd, uint64_t guest_start,
         output.guest_begin = MIN(output.guest_begin, begin);
         output.guest_end = MAX(output.guest_end, end);
         if (phdr->p_flags & PF_X) {
+            if (phdr->p_filesz > phdr->p_memsz ||
+                phdr->p_offset > (uint64_t)status.st_size ||
+                phdr->p_filesz > (uint64_t)status.st_size - phdr->p_offset) {
+                free(phdrs);
+                return invalid(error, error_size,
+                               "mapped ELF executable file range is invalid");
+            }
             if (output.exec_range_count == LAT_GUEST_ELF_MAX_EXEC_RANGES) {
                 free(phdrs);
                 return invalid(error, error_size,
@@ -299,6 +368,11 @@ int lat_guest_elf_inspect_mapping_v2(int fd, uint64_t guest_start,
                 (LatGuestElfRangeV2){
                     .begin = load_bias + phdr->p_vaddr,
                     .end = load_bias + phdr->p_vaddr + phdr->p_memsz,
+                };
+            output.exec_file_ranges[output.exec_range_count] =
+                (LatGuestElfRangeV2){
+                    .begin = phdr->p_offset,
+                    .end = phdr->p_offset + phdr->p_filesz,
                 };
             output.exec_ranges[output.exec_range_count++] =
                 (LatGuestElfRangeV2){ .begin = begin, .end = end };
@@ -313,6 +387,32 @@ int lat_guest_elf_inspect_mapping_v2(int fd, uint64_t guest_start,
     }
     *info = output;
     return 0;
+}
+
+size_t lat_guest_elf_project_exec_v2(const LatGuestElfInfoV2 *info,
+                                    uint64_t guest_start, uint64_t mapping_size,
+                                    uint64_t file_offset,
+                                    LatGuestElfRangeV2 ranges[LAT_GUEST_ELF_MAX_EXEC_RANGES])
+{
+    if (guest_start > UINT64_MAX - mapping_size ||
+        file_offset > UINT64_MAX - mapping_size) {
+        return 0;
+    }
+    size_t count = 0;
+    for (size_t i = 0; i < info->exec_range_count; i++) {
+        const LatGuestElfRangeV2 *file = &info->exec_file_ranges[i];
+        uint64_t begin = MAX(file->begin, file_offset);
+        uint64_t end = MIN(file->end, file_offset + mapping_size);
+        if (begin >= end) {
+            continue;
+        }
+        uint64_t address = guest_start + (begin - file_offset);
+        if (address != info->exact_exec_ranges[i].begin + (begin - file->begin)) {
+            continue;
+        }
+        ranges[count++] = (LatGuestElfRangeV2){ address, address + (end - begin) };
+    }
+    return count;
 }
 
 LatGuestElfTrackerV2 *lat_guest_elf_tracker_new_v2(void)
@@ -341,6 +441,8 @@ int lat_guest_elf_tracker_note_v2(LatGuestElfTrackerV2 *tracker, int fd,
                                   uint64_t mapping_size,
                                   uint64_t file_offset,
                                   uint64_t page_size,
+                                  LatGuestElfVerifyReservationV2 verify,
+                                  void *opaque,
                                   const LatGuestElfInfoV2 **info,
                                   int *added, char *error,
                                   size_t error_size)
@@ -368,6 +470,19 @@ int lat_guest_elf_tracker_note_v2(LatGuestElfTrackerV2 *tracker, int fd,
                                          file_offset, page_size, &inspected,
                                          error, error_size)) {
         return -1;
+    }
+    if (inspected.initial_exec_reservation) {
+        if (!verify) {
+            return invalid(error, error_size,
+                           "mapped ELF reservation requires live code verification");
+        }
+        if (verify(fd, &inspected, opaque)) {
+            if (errno == EAGAIN) {
+                return -1;
+            }
+            return invalid(error, error_size,
+                           "mapped ELF reservation has unverified live code");
+        }
     }
     for (guint i = 0; i < tracker->entries->len; i++) {
         LatGuestElfInfoV2 *entry = g_ptr_array_index(tracker->entries, i);

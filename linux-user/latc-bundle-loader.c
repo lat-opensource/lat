@@ -10,6 +10,7 @@
 #include "latx-config.h"
 #include "jrra.h"
 #include "tcg/tcg.h"
+#include "latc-aot-v2-runner.h"
 #if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
 #include "pe-image.h"
 #endif
@@ -49,10 +50,6 @@ static bool strict_program_aot;
 static bool strict_file_aot;
 static char *stats_output_pattern;
 
-bool latc_aot_v2_is_file_pc(target_ulong guest_pc);
-void latc_aot_v2_trace_generated_file_tb(target_ulong guest_pc,
-                                         uint32_t cflags);
-void latc_aot_v2_note_jit_key(target_ulong guest_pc, uint32_t cflags);
 static bool stat_pretranslation_disabled;
 static bool stat_aot_cache_hit;
 static uint64_t stat_bundle_verify_ns, stat_guest_extract_ns;
@@ -270,6 +267,7 @@ void latc_bundle_note_tb_generated(uint64_t guest_pc, uint32_t cflags)
 {
     bool program_pc = program_address(guest_pc);
     bool file_pc = latc_aot_v2_is_file_pc(guest_pc);
+    latc_aot_v2_trace_jit_generated(guest_pc, cflags);
     if (file_pc && getenv("LATC_TRACE_GENERATED_KEY")) {
         fprintf(stderr,
                 "latx: generated file TB pc=0x%llx pid=%d cflags=0x%x\n",

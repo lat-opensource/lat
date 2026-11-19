@@ -72,6 +72,7 @@ typedef struct LatAotV2ModuleStats {
     _Atomic size_t live_instances;
     int source_fd;
     bool pe_image;
+    bool reservation_origin;
     GHashTable *jit_tbset;
     GHashTable *pending_tbset;
     GHashTable *committed_tbset;
@@ -134,7 +135,6 @@ extern int latx_wine;
 static _Atomic uint64_t wine_dispatcher_cached_target;
 static _Atomic size_t wine_dispatcher_probe_generation = SIZE_MAX;
 static _Atomic size_t module_stats_count;
-static _Atomic int64_t next_pe_manifest_sync_us;
 static _Atomic uint64_t pe_manifest_resync_begin;
 static _Atomic uint64_t pe_manifest_resync_end;
 static bool prepared;
@@ -160,16 +160,25 @@ static _Atomic bool deferred_pending_keys;
 static _Atomic unsigned deferred_flush_failures;
 typedef struct LatAotV2PendingMapping {
     int fd;
+    uint64_t mapping_id;
     uint64_t guest_start;
     uint64_t mapping_size;
     uint64_t file_offset;
     struct LatAotV2PendingMapping *next;
 } LatAotV2PendingMapping;
+typedef struct LatAotV2ElfProvenance {
+    uint8_t sha256[32];
+    uint64_t base;
+    LatGuestElfRangeV2 range;
+} LatAotV2ElfProvenance;
 typedef struct LatAotV2SourceMapping {
     int fd;
+    uint64_t mapping_id;
+    bool reservation_origin;
     uint64_t guest_start;
     uint64_t mapping_size;
     uint64_t file_offset;
+    bool provenance_recorded;
     struct LatAotV2SourceMapping *next;
 } LatAotV2SourceMapping;
 static LatAotV2PendingMapping *pending_mapping_head;
@@ -177,6 +186,8 @@ static _Atomic bool pending_key_discovery;
 static _Atomic bool key_discovery_failed;
 static LatAotV2PendingMapping **pending_mapping_tail = &pending_mapping_head;
 static LatAotV2SourceMapping *source_mappings;
+static GArray *elf_provenance;
+static uint64_t next_source_mapping_id;
 typedef struct LatAotV2PeSourceMapping {
     int fd;
     uint64_t guest_start;
@@ -399,6 +410,7 @@ static const char *cached_trace_wine_dispatcher;
 static const char *cached_disabled_exec_source;
 static const char *cached_exec_source_only;
 static bool cached_disable_exec;
+static bool cached_trace_jit_generated;
 
 void latc_aot_v2_consume_environment(void)
 {
@@ -418,6 +430,8 @@ void latc_aot_v2_consume_environment(void)
     cached_disabled_exec_source = getenv("LATX_AOT_V2_DISABLE_EXEC_SOURCE");
     cached_exec_source_only = getenv("LATX_AOT_V2_EXEC_SOURCE_ONLY");
     cached_disable_exec = getenv("LATX_AOT_V2_DISABLE_EXEC") != NULL;
+    const char *trace_jit = getenv("LATX_AOT_V2_TRACE_JIT_GENERATED");
+    cached_trace_jit_generated = trace_jit && !strcmp(trace_jit, "1");
 }
 
 bool latc_aot_v2_strict_enabled(void)
@@ -680,6 +694,9 @@ enum {
 static int register_discovered_module(const LatGuestElfInfoV2 *info,
                                       LatAotV2RuntimeInstance **instance,
                                       char *error, size_t error_size);
+static int verify_initial_exec_reservation(int fd,
+                                           const LatGuestElfInfoV2 *info,
+                                           void *opaque);
 static void digest_hex(const uint8_t digest[32], char output[65]);
 
 static void recycle_retired_instances_locked(void);
@@ -1191,6 +1208,10 @@ static gboolean tbset_entry_equal(gconstpointer left, gconstpointer right)
 static LatAotV2ModuleStats *add_module_stats(
     const LatGuestElfInfoV2 *info, LatAotV2ModuleState state, int source_fd)
 {
+    uint64_t begin = info->initial_exec_reservation ?
+                     info->exact_exec_ranges[0].begin : info->guest_begin;
+    uint64_t end = info->initial_exec_reservation ?
+                   info->exact_exec_ranges[0].end : info->guest_end;
     for (LatAotV2ModuleStats *stats = atomic_load_explicit(
              &module_stats, memory_order_acquire); stats;
          stats = stats->next) {
@@ -1200,9 +1221,10 @@ static LatAotV2ModuleStats *add_module_stats(
                 atomic_load(&stats->source_base) != info->load_bias + info->preferred_base) {
                 atomic_store(&key_discovery_failed, true);
             }
-            atomic_store_explicit(&stats->guest_begin, info->guest_begin,
+            stats->reservation_origin = info->initial_exec_reservation;
+            atomic_store_explicit(&stats->guest_begin, begin,
                                   memory_order_release);
-            atomic_store_explicit(&stats->guest_end, info->guest_end,
+            atomic_store_explicit(&stats->guest_end, end,
                                   memory_order_release);
             atomic_store_explicit(&stats->source_base,
                                   info->load_bias + info->preferred_base,
@@ -1221,6 +1243,7 @@ static LatAotV2ModuleStats *add_module_stats(
     }
     stats->source_fd = source_fd >= 0 ?
         fcntl(source_fd, F_DUPFD_CLOEXEC, 3) : -1;
+    stats->reservation_origin = info->initial_exec_reservation;
     stats->key_exec_range_count = info->exec_range_count;
     for (unsigned i = 0; i < info->exec_range_count; i++) {
         stats->key_exec_ranges[i].begin = info->exact_exec_ranges[i].begin -
@@ -1238,9 +1261,9 @@ static LatAotV2ModuleStats *add_module_stats(
                                                  g_free, NULL);
     memcpy(stats->source_sha256, info->source_sha256,
            sizeof(stats->source_sha256));
-    atomic_store_explicit(&stats->guest_begin, info->guest_begin,
+    atomic_store_explicit(&stats->guest_begin, begin,
                           memory_order_relaxed);
-    atomic_store_explicit(&stats->guest_end, info->guest_end,
+    atomic_store_explicit(&stats->guest_end, end,
                           memory_order_relaxed);
     atomic_store_explicit(&stats->source_base,
                           info->load_bias + info->preferred_base,
@@ -1369,6 +1392,30 @@ static bool pe_source_for_pc(target_ulong pc, LatGuestPeSourceV2 *source)
     return found;
 }
 
+static bool elf_source_for_pc(uint64_t pc, uint8_t digest[32], uint64_t *rva)
+{
+    bool found = false;
+
+    pthread_mutex_lock(&elf_tracker_lock);
+    for (guint i = 0; elf_provenance && i < elf_provenance->len; i++) {
+        const LatAotV2ElfProvenance *source =
+            &g_array_index(elf_provenance, LatAotV2ElfProvenance, i);
+        if (pc < source->range.begin || pc >= source->range.end) {
+            continue;
+        }
+        if (found && (*rva != pc - source->base ||
+                      memcmp(digest, source->sha256, 32))) {
+            found = false;
+            break;
+        }
+        memcpy(digest, source->sha256, 32);
+        *rva = pc - source->base;
+        found = true;
+    }
+    pthread_mutex_unlock(&elf_tracker_lock);
+    return found;
+}
+
 static bool pe_source_image_registered_for_pc(uint64_t pc)
 {
     bool registered = false;
@@ -1401,6 +1448,49 @@ static bool pe_source_image_registered_for_pc(uint64_t pc)
 bool latc_aot_v2_is_file_pc(target_ulong guest_pc)
 {
     return module_stats_for_pc(guest_pc) || pe_source_for_pc(guest_pc, NULL);
+}
+
+void latc_aot_v2_trace_jit_generated(target_ulong guest_pc, uint32_t cflags)
+{
+    if (!cached_trace_jit_generated) {
+        return;
+    }
+
+    LatGuestPeSourceV2 pe;
+    uint8_t elf_digest[32];
+    const char *kind = "unclassified";
+    char source[65] = "-";
+    uint64_t rva = 0;
+    uint64_t elf_rva;
+    int page_flags = page_get_flags(guest_pc);
+
+    if (pe_source_for_pc(guest_pc, &pe)) {
+        kind = "pe";
+        digest_hex(pe.sha256, source);
+        rva = pe.rva;
+    } else if ((page_flags & PAGE_EXEC) &&
+               elf_source_for_pc(guest_pc, elf_digest, &elf_rva)) {
+        kind = "elf";
+        digest_hex(elf_digest, source);
+        rva = elf_rva;
+    } else if ((page_flags & (PAGE_EXEC | PAGE_ANON)) == (PAGE_EXEC | PAGE_ANON)) {
+        LatAotV2ModuleStats *stats = module_stats_for_pc(guest_pc);
+        if (!stats || !stats->pe_image) {
+            kind = "anonymous";
+        }
+    }
+
+    /* One write keeps records intact in the shared Wine process log. */
+    char line[256];
+    int len = snprintf(line, sizeof(line),
+                       "latx: AOT v2 JIT generated pid=%d pc=0x%llx "
+                       "flags=0x%x kind=%s source=%s rva=0x%llx\n",
+                       getpid(), (unsigned long long)guest_pc,
+                       aot_v2_semantic_flags(cflags), kind, source,
+                       (unsigned long long)rva);
+    assert(len > 0 && len < sizeof(line));
+    ssize_t written = write(STDERR_FILENO, line, len);
+    (void)written;
 }
 
 void latc_aot_v2_key_scope_enter(CPUState *cpu, uint32_t cflags, bool atomic_step)
@@ -1783,23 +1873,6 @@ static LatAotV2ModuleStats *live_pe_stats_for_pc(uint64_t guest_pc)
     return pe_stats_for_pc(guest_pc, true);
 }
 
-static bool pe_manifest_sync_due(void)
-{
-    const int64_t interval_us = 100 * 1000;
-    int64_t now = g_get_monotonic_time();
-    int64_t next = atomic_load_explicit(&next_pe_manifest_sync_us,
-                                        memory_order_relaxed);
-
-    while (now >= next) {
-        if (atomic_compare_exchange_weak_explicit(
-                &next_pe_manifest_sync_us, &next, now + interval_us,
-                memory_order_relaxed, memory_order_relaxed)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static bool pe_manifest_changed(const char *manifest)
 {
     static pthread_mutex_t signature_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1827,22 +1900,6 @@ static bool pe_manifest_changed(const char *manifest)
     return changed;
 }
 
-static void sync_collect_pe_manifest(void)
-{
-    const char *manifest = getenv("LATX_AOT_V2_PE_MANIFEST");
-
-    if (!manifest || !*manifest || !getenv("LATX_AOT_V2_COLLECT_ONLY") ||
-        !getenv("LATX_AOT_V2_COLLECT_PE_ONLY") || have_mmap_lock()) {
-        return;
-    }
-    if (!pe_manifest_changed(manifest) && !pe_manifest_sync_due()) {
-        return;
-    }
-    mmap_lock();
-    sync_pe_manifest(0, false);
-    mmap_unlock();
-}
-
 static void sync_lookup_pe_manifest(target_ulong guest_pc)
 {
     const char *manifest = getenv("LATX_AOT_V2_PE_MANIFEST");
@@ -1859,11 +1916,19 @@ static void sync_lookup_pe_manifest(target_ulong guest_pc)
                     module_stats_for_pc(guest_pc))) {
         return;
     }
+    bool changed = pe_manifest_changed(manifest);
+    if (getenv("LATX_AOT_V2_TRACE_PE_CANDIDATES")) {
+        fprintf(stderr,
+                "latx: PE manifest sync pid=%d pc=0x%llx resync=%d changed=%d\n",
+                getpid(), (unsigned long long)guest_pc, resync, changed);
+    }
+    if (!resync && !changed) {
+        return;
+    }
     if (have_mmap_lock()) {
         sync_pe_manifest(guest_pc, true);
         return;
     }
-    if (!resync && !pe_manifest_sync_due()) return;
     mmap_lock();
     sync_pe_manifest(guest_pc, true);
     mmap_unlock();
@@ -1882,7 +1947,7 @@ void latc_aot_v2_note_jit_key(target_ulong guest_pc, uint32_t cflags)
     LatAotV2ModuleStats *collect_stats = pe_only ?
         live_pe_stats_for_pc(guest_pc) : module_stats_for_pc(guest_pc);
     if (pe_only && !collect_stats) {
-        sync_collect_pe_manifest();
+        sync_lookup_pe_manifest(guest_pc);
         collect_stats = live_pe_stats_for_pc(guest_pc);
         if (!collect_stats) {
             return;
@@ -2284,22 +2349,51 @@ static int precompile_source(int source_fd, char *error, size_t error_size)
     return 0;
 }
 
+static void record_elf_provenance(LatAotV2SourceMapping *mapping,
+                                  const LatGuestElfInfoV2 *info)
+{
+    LatGuestElfRangeV2 ranges[LAT_GUEST_ELF_MAX_EXEC_RANGES];
+
+    if (!cached_trace_jit_generated || mapping->provenance_recorded) {
+        return;
+    }
+    size_t count = lat_guest_elf_project_exec_v2(info, mapping->guest_start,
+                                                mapping->mapping_size,
+                                                mapping->file_offset, ranges);
+    if (!count) {
+        return;
+    }
+    if (!elf_provenance) {
+        elf_provenance = g_array_new(FALSE, FALSE, sizeof(LatAotV2ElfProvenance));
+    }
+    LatAotV2ElfProvenance source = { .base = info->load_bias + info->preferred_base };
+    memcpy(source.sha256, info->source_sha256, sizeof(source.sha256));
+    for (size_t i = 0; i < count; i++) {
+        source.range = ranges[i];
+        g_array_append_val(elf_provenance, source);
+    }
+    mapping->provenance_recorded = true;
+}
+
 static void drain_mappings(void)
 {
     if (have_mmap_lock()) {
         return;
     }
+    bool lock_mappings = false;
     for (;;) {
+        if (lock_mappings) {
+            mmap_lock();
+        }
         pthread_mutex_lock(&elf_tracker_lock);
         LatAotV2PendingMapping *pending = pending_mapping_head;
         if (!pending) {
             atomic_store_explicit(&pending_key_discovery, false, memory_order_release);
             pthread_mutex_unlock(&elf_tracker_lock);
+            if (lock_mappings) {
+                mmap_unlock();
+            }
             break;
-        }
-        pending_mapping_head = pending->next;
-        if (!pending_mapping_head) {
-            pending_mapping_tail = &pending_mapping_head;
         }
         if (!elf_tracker) {
             lat_guest_elf_set_cache_directory_v2(lat_aot_cache_path());
@@ -2311,7 +2405,27 @@ static void drain_mappings(void)
         int result = !elf_tracker || lat_guest_elf_tracker_note_v2(
             elf_tracker, pending->fd, pending->guest_start,
             pending->mapping_size, pending->file_offset, TARGET_PAGE_SIZE,
+            verify_initial_exec_reservation, pending,
             &info, &added, error, sizeof(error));
+        if (result && elf_tracker && errno == EAGAIN && !lock_mappings) {
+            /* Invalidation takes mmap_lock before elf_tracker_lock. */
+            pthread_mutex_unlock(&elf_tracker_lock);
+            lock_mappings = true;
+            continue;
+        }
+        pending_mapping_head = pending->next;
+        if (!pending_mapping_head) {
+            pending_mapping_tail = &pending_mapping_head;
+        }
+        if (!result && cached_trace_jit_generated && pending->mapping_id) {
+            for (LatAotV2SourceMapping *source = source_mappings; source;
+                 source = source->next) {
+                if (source->mapping_id == pending->mapping_id) {
+                    record_elf_provenance(source, info);
+                    break;
+                }
+            }
+        }
         if (!result && added) {
             discovered_elfs++;
             LatAotV2RuntimeInstance *instance = NULL;
@@ -2376,6 +2490,10 @@ static void drain_mappings(void)
         close(pending->fd);
         free(pending);
         pthread_mutex_unlock(&elf_tracker_lock);
+        if (lock_mappings) {
+            mmap_unlock();
+            lock_mappings = false;
+        }
     }
 }
 
@@ -2600,6 +2718,12 @@ static void process_pe_manifest_lines(char *buffer, size_t complete,
             continue;
         }
         int image_fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (getenv("LATX_AOT_V2_TRACE_PE_CANDIDATES") &&
+            strstr(path, "chrome.dll")) {
+            fprintf(stderr,
+                    "latx: PE manifest row pid=%d base=0x%llx size=0x%llx open=%d path=%s\n",
+                    getpid(), base, size, image_fd, path);
+        }
         if (image_fd >= 0) {
             note_pe_image(image_fd, base, size, 0, true);
             close(image_fd);
@@ -2754,6 +2878,7 @@ void latc_aot_v2_note_mmap(int fd, uint64_t guest_start,
     }
     pthread_mutex_lock(&elf_tracker_lock);
     if (source) {
+        pending->mapping_id = source->mapping_id = ++next_source_mapping_id;
         source->next = source_mappings;
         source_mappings = source;
     }
@@ -2761,12 +2886,38 @@ void latc_aot_v2_note_mmap(int fd, uint64_t guest_start,
     pending_mapping_tail = &pending->next;
     atomic_store_explicit(&pending_key_discovery, true, memory_order_release);
     pthread_mutex_unlock(&elf_tracker_lock);
-    drain_mappings();
+}
+
+static void remove_elf_provenance(uint64_t begin, uint64_t end)
+{
+    if (!elf_provenance) {
+        return;
+    }
+    for (guint i = elf_provenance->len; i > 0; i--) {
+        LatAotV2ElfProvenance *source =
+            &g_array_index(elf_provenance, LatAotV2ElfProvenance, i - 1);
+        if (begin >= source->range.end || end <= source->range.begin) {
+            continue;
+        }
+        if (begin > source->range.begin && end < source->range.end) {
+            LatAotV2ElfProvenance tail = *source;
+            source->range.end = begin;
+            tail.range.begin = end;
+            g_array_append_val(elf_provenance, tail);
+        } else if (begin > source->range.begin) {
+            source->range.end = begin;
+        } else if (end < source->range.end) {
+            source->range.begin = end;
+        } else {
+            g_array_remove_index_fast(elf_provenance, i - 1);
+        }
+    }
 }
 
 static void remove_source_mappings_locked(uint64_t guest_start,
                                           uint64_t guest_end)
 {
+    remove_elf_provenance(guest_start, guest_end);
     LatAotV2SourceMapping **link = &source_mappings;
     while (*link) {
         LatAotV2SourceMapping *source = *link;
@@ -2778,6 +2929,22 @@ static void remove_source_mappings_locked(uint64_t guest_start,
         } else {
             link = &source->next;
         }
+    }
+    LatAotV2PendingMapping **pending_link = &pending_mapping_head;
+    while (*pending_link) {
+        LatAotV2PendingMapping *pending = *pending_link;
+        if (guest_start < pending->guest_start + pending->mapping_size &&
+            guest_end > pending->guest_start) {
+            *pending_link = pending->next;
+            close(pending->fd);
+            g_free(pending);
+        } else {
+            pending_link = &pending->next;
+        }
+    }
+    pending_mapping_tail = pending_link;
+    if (!pending_mapping_head) {
+        atomic_store_explicit(&pending_key_discovery, false, memory_order_release);
     }
 }
 
@@ -2828,6 +2995,16 @@ bool latc_aot_v2_invalidate_range(CPUState *cpu, uint64_t guest_start,
     if (reason != LATC_AOT_V2_INVALIDATE_CODE_WRITE &&
         reason != LATC_AOT_V2_INVALIDATE_PROTECTION) {
         remove_source_mappings_locked(guest_start, guest_end);
+        for (LatAotV2ModuleStats *stats = atomic_load_explicit(
+                 &module_stats, memory_order_acquire); stats; stats = stats->next) {
+            if (stats->reservation_origin &&
+                guest_start < atomic_load_explicit(&stats->guest_end,
+                                                    memory_order_relaxed) &&
+                guest_end > atomic_load_explicit(&stats->guest_begin,
+                                                  memory_order_relaxed)) {
+                atomic_store_explicit(&stats->guest_end, 0, memory_order_release);
+            }
+        }
         LatAotV2PeSourceMapping **link = &pe_source_mappings;
         while (*link) {
             LatAotV2PeSourceMapping *source = *link;
@@ -3685,14 +3862,22 @@ static int mapped_exec_bytes_match(int fd, const LatGuestElfInfoV2 *info)
         g_free(phdrs);
         return 0;
     }
-    unsigned char file_bytes[64 * 1024];
+    unsigned char file_bytes[TARGET_PAGE_SIZE];
+    unsigned char guest_bytes[TARGET_PAGE_SIZE];
     int matches = 1;
+    unsigned compared = 0;
     for (uint16_t i = 0; i < header.e_phnum && matches; i++) {
         const Elf64_Phdr *phdr = &phdrs[i];
         if (phdr->p_type != PT_LOAD || !(phdr->p_flags & PF_X) ||
-            !phdr->p_filesz || phdr->p_vaddr > UINT64_MAX - info->load_bias ||
-            phdr->p_filesz > UINT64_MAX - (info->load_bias + phdr->p_vaddr)) {
+            !phdr->p_filesz) {
             continue;
+        }
+        if (phdr->p_vaddr > UINT64_MAX - info->load_bias ||
+            phdr->p_filesz > UINT64_MAX - (info->load_bias + phdr->p_vaddr) ||
+            phdr->p_offset > INT64_MAX ||
+            phdr->p_filesz > INT64_MAX - phdr->p_offset) {
+            matches = 0;
+            break;
         }
         uint64_t guest = info->load_bias + phdr->p_vaddr;
         if (guest < info->guest_begin ||
@@ -3700,13 +3885,20 @@ static int mapped_exec_bytes_match(int fd, const LatGuestElfInfoV2 *info)
             matches = 0;
             break;
         }
+        compared++;
         uint64_t done = 0;
         while (done < phdr->p_filesz) {
-            size_t count = MIN((uint64_t)sizeof(file_bytes),
+            uint64_t addr = guest + done;
+            size_t count = MIN(TARGET_PAGE_SIZE - (addr & ~TARGET_PAGE_MASK),
                                phdr->p_filesz - done);
-            if (pread(fd, file_bytes, count, phdr->p_offset + done) !=
+            unsigned flags = page_get_flags(addr);
+            if ((flags & (PAGE_READ | PAGE_EXEC | PAGE_WRITE_ORG)) !=
+                    (PAGE_READ | PAGE_EXEC) ||
+                (info->initial_exec_reservation && (flags & PAGE_ANON)) ||
+                pread(fd, file_bytes, count, phdr->p_offset + done) !=
                     (ssize_t)count ||
-                memcmp(g2h_untagged(guest + done), file_bytes, count)) {
+                !read_mapped_guest_bytes(addr, guest_bytes, count) ||
+                memcmp(guest_bytes, file_bytes, count)) {
                 matches = 0;
                 break;
             }
@@ -3714,7 +3906,35 @@ static int mapped_exec_bytes_match(int fd, const LatGuestElfInfoV2 *info)
         }
     }
     g_free(phdrs);
-    return matches;
+    return matches && compared;
+}
+
+static int verify_initial_exec_reservation(int fd,
+                                           const LatGuestElfInfoV2 *info,
+                                           void *opaque)
+{
+    const LatAotV2PendingMapping *pending = opaque;
+
+    if (!have_mmap_lock()) {
+        errno = EAGAIN;
+        return -1;
+    }
+    for (LatAotV2SourceMapping *source = source_mappings; source;
+         source = source->next) {
+        if (source->mapping_id != pending->mapping_id ||
+            source->guest_start != info->exec_ranges[0].begin) {
+            continue;
+        }
+        if (!mapped_exec_bytes_match(fd, info)) {
+            break;
+        }
+        /* Keep the code source when the loader replaces the reservation tail. */
+        source->mapping_size = info->exec_ranges[0].end - source->guest_start;
+        source->reservation_origin = true;
+        return 0;
+    }
+    errno = ENOEXEC;
+    return -1;
 }
 
 static bool pe_file_unchanged(const LatAotV2PeSourceMapping *source)
@@ -4350,8 +4570,12 @@ bool latc_aot_v2_revalidate_range(uint64_t guest_start,
         if (lat_guest_elf_inspect_mapping_v2(
                 source->fd, source->guest_start, source->mapping_size,
                 source->file_offset, TARGET_PAGE_SIZE, &info,
-                error, sizeof(error)) ||
-            !mapped_exec_bytes_match(source->fd, &info)) {
+                error, sizeof(error))) {
+            atomic_fetch_add(&revalidation_failures, 1);
+            continue;
+        }
+        info.initial_exec_reservation |= source->reservation_origin;
+        if (!mapped_exec_bytes_match(source->fd, &info)) {
             atomic_fetch_add(&revalidation_failures, 1);
             continue;
         }
@@ -4363,6 +4587,7 @@ bool latc_aot_v2_revalidate_range(uint64_t guest_start,
         if (!overlaps_exec) {
             continue;
         }
+        record_elf_provenance(source, &info);
         LatAotV2RuntimeInstance *instance = NULL;
         int64_t registration_start = g_get_monotonic_time();
         int result = register_discovered_module(&info, &instance,
@@ -4433,6 +4658,7 @@ bool latc_aot_v2_note_mremap(CPUState *cpu, uint64_t old_start,
                 moved->guest_start = new_start;
                 moved->mapping_size = new_size;
                 moved->file_offset = source->file_offset;
+                moved->reservation_origin = source->reservation_origin;
             }
         }
         break;
