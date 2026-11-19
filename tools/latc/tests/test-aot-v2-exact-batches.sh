@@ -37,6 +37,23 @@ LATC_TBSET_SELECTION=bounded LATC_NATIVE_OUTPUT="$work/planned.native" \
     --runtime-dir "$runtime" --tbset "$work/requested.tbset" --static-tbset
 "$latc" emit-module-tbset "$work/planned.so" -o "$work/planned.actual"
 "$latc" validate-module-replacement "$work/whole.so" "$work/planned.so"
+source_sha=$(sha256sum "$guest")
+LATC_TBSET_SELECTION=bounded LATC_NATIVE_OUTPUT="$work/sealed.native" \
+LATC_REUSE_STAGE1_BUNDLE=1 LATC_STAGE1_CFG_MODE=ranges \
+LATC_EXPERIMENT_SEALED_STAGE1=1 LATC_COMPILE_TIMING=1 \
+LATC_TRUSTED_SOURCE_SHA256="${source_sha%% *}" \
+    "$latc" compile-module "$guest" -o "$work/sealed.so" --runner "$runner" \
+    --runtime-dir "$runtime" --tbset "$work/requested.tbset" --static-tbset \
+    >"$work/sealed-compile.stdout" 2>"$work/sealed-compile.stderr"
+test "$(grep -c '^latc: sealed Stage1 verified_bytes=' "$work/sealed-compile.stderr")" -eq 1
+grep -q '^latc: sealed Stage1 shard_binding_ns=' "$work/sealed-compile.stderr"
+grep -q '^latc: sealed Stage1 cleanup_ns=' "$work/sealed-compile.stderr"
+if grep -q '^latc: Stage1 verified_bytes=' "$work/sealed-compile.stderr"; then
+    echo 'sealed Stage1 unexpectedly ran an independent verification' >&2
+    exit 1
+fi
+"$latc" emit-module-tbset "$work/sealed.so" -o "$work/sealed.actual"
+cmp "$work/planned.actual" "$work/sealed.actual"
 LATC_TBSET_SELECTION=bounded "$latc" plan-tbset "$guest" "$work/requested.tbset" \
     "$work/audit-plan" --static --batch-size 257 --work-budget 7
 "$latc" validate-tbplan-module "$guest" "$work/audit-plan" "$work/planned.so"
@@ -80,4 +97,9 @@ LATX_AOT=0 LATX_AOT_V2=1 LATX_AOT_V2_AUTOSTART=0 \
 LATX_AOT_V2_MODULE="$work/planned.so" LATX_AOT_V2_SOURCE="$guest" \
 LATC_STRICT_FILE_AOT=1 LATC_DISABLE_PRETRANSLATE=1 \
     "$runner" "$guest" >"$work/planned.stdout" 2>"$work/planned.stderr"
+LATX_AOT=0 LATX_AOT_V2=1 LATX_AOT_V2_AUTOSTART=0 \
+LATX_AOT_V2_MODULE="$work/sealed.so" LATX_AOT_V2_SOURCE="$guest" \
+LATC_STRICT_FILE_AOT=1 LATC_DISABLE_PRETRANSLATE=1 \
+    "$runner" "$guest" >"$work/sealed.stdout" 2>"$work/sealed.stderr"
+cmp "$work/planned.stdout" "$work/sealed.stdout"
 printf 'test-aot-v2-exact-batches: PASS\n'

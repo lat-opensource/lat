@@ -7,6 +7,12 @@
 /* Return 1 for a bundle, 0 for a normal runner invocation, or -1 on error. */
 int latc_bundle_inject_argv(int *argc, char ***argv);
 
+/* Handle private Stage1 commands; return -1 to continue as a runner. */
+int latc_bundle_sealed_dispatch(int *argc, char **argv);
+int latc_bundle_sealed_guest_fd(const char *label);
+const char *latc_bundle_sealed_guest_label(int fd);
+int latc_bundle_open_sealed_guest(void);
+
 /* Return the identity of the guest already verified by bundle injection. */
 int latc_bundle_verified_guest(uint8_t digest[32], uint64_t *guest_begin,
                                uint64_t *guest_end);

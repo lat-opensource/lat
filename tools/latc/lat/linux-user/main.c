@@ -1594,7 +1594,8 @@ static int parse_args(int argc, char **argv)
 
     if (optind < argc) {
         exec_path = argv[optind];
-        real_path = realpath(exec_path, (char *)malloc(MAX_PATH));
+        real_path = latc_bundle_sealed_guest_fd(exec_path) >= 0 ?
+                    strdup(exec_path) : realpath(exec_path, (char *)malloc(MAX_PATH));
     }
 
     return optind;
@@ -1618,6 +1619,11 @@ int main(int argc, char **argv, char **envp)
     unsigned long max_reserved_va;
     bool preserve_argv0;
     bool query_aot_v2 = false;
+
+    int sealed_status = latc_bundle_sealed_dispatch(&argc, argv);
+    if (sealed_status >= 0) {
+        return sealed_status;
+    }
 
     if (argc == 2 && !strcmp(argv[1], "--latc-build-id")) {
         puts(LATC_BUILD_ID);
@@ -1967,12 +1973,20 @@ int main(int argc, char **argv, char **envp)
     /*
      * Manage binfmt-misc open-binary flag
      */
-    execfd = qemu_getauxval(AT_EXECFD);
-    if (execfd == 0) {
-        execfd = open(exec_path, O_RDONLY);
+    if (latc_bundle_sealed_guest_fd(exec_path) >= 0) {
+        execfd = latc_bundle_open_sealed_guest();
         if (execfd < 0) {
-            printf("Error while loading %s: %s\n", exec_path, strerror(errno));
+            fprintf(stderr, "latc: cannot open bound sealed guest\n");
             _exit(EXIT_FAILURE);
+        }
+    } else {
+        execfd = qemu_getauxval(AT_EXECFD);
+        if (execfd == 0) {
+            execfd = open(exec_path, O_RDONLY);
+            if (execfd < 0) {
+                printf("Error while loading %s: %s\n", exec_path, strerror(errno));
+                _exit(EXIT_FAILURE);
+            }
         }
     }
 
@@ -2204,7 +2218,12 @@ int main(int argc, char **argv, char **envp)
     strcat(buf, aot_dir);
     buf += strlen(aot_dir);
     free(aot_dir);
-    temp = realpath(exec_path, real);
+    if (latc_bundle_sealed_guest_fd(exec_path) >= 0) {
+        g_strlcpy(real, exec_path, sizeof(real));
+        temp = real;
+    } else {
+        temp = realpath(exec_path, real);
+    }
     if (temp == NULL) {
         lsassertm(0, "%s error!", __func__);
     }

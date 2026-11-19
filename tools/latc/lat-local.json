@@ -153,6 +153,16 @@
       "reason": "provide AOT coverage diagnostics, parallel translation, bounded CFG bodies, and indexed successor completion without repeated full-TB scans"
     },
     {
+      "path": "lat/target/i386/latx/sbt/segment.c",
+      "generated": true,
+      "reason": "bind sealed Stage1 guest mappings to verified descriptor metadata"
+    },
+    {
+      "path": "lat/target/i386/latx/include/segment.h",
+      "generated": true,
+      "reason": "share segment invalidation declarations with the canonical segment implementation"
+    },
+    {
       "path": "lat/target/i386/latx/include/aot.h",
       "generated": true,
       "reason": "expose relocation table checkpoint and rollback for TU retries"

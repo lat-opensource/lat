@@ -313,7 +313,27 @@ static int copy_guest(const char *path, GByteArray **guest,
         snprintf(original_pe, sizeof(original_pe), "/proc/self/fd/%d", pe_fd);
         path = original_pe;
     }
-    if (!g_file_get_contents(path, &data, &size, &error)) {
+    if (pe_fd < 0 && latc_bundle_sealed_guest_fd(NULL) >= 0) {
+        int fd = latc_bundle_sealed_guest_fd(path);
+        struct stat st;
+        if (fd < 0 || !digest_verified || fstat(fd, &st) ||
+            st.st_size <= 0 || (uint64_t)st.st_size > G_MAXUINT) {
+            fprintf(stderr, "latc: invalid sealed native guest binding\n");
+            return -1;
+        }
+        size = st.st_size;
+        data = g_malloc(size);
+        for (size_t offset = 0; offset < size;) {
+            ssize_t got = TEMP_FAILURE_RETRY(pread(fd, data + offset,
+                                                  size - offset, offset));
+            if (got <= 0) {
+                g_free(data);
+                fprintf(stderr, "latc: cannot read sealed native guest\n");
+                return -1;
+            }
+            offset += got;
+        }
+    } else if (!g_file_get_contents(path, &data, &size, &error)) {
         fprintf(stderr, "latc: cannot read native guest %s: %s\n", path,
                 error ? error->message : "unknown error");
         g_clear_error(&error);

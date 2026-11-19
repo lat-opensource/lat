@@ -12,6 +12,7 @@
 #include "segment.h"
 #include "ts.h"
 #include "latx-options.h"
+#include "latc-bundle-loader.h"
 
 #ifdef CONFIG_LATX_AOT
 static GTree *segment_tree;
@@ -135,10 +136,15 @@ uint64_t deal_seg(wine_sec_info *wine_sec, bool is_pread, uint64_t aot_offset,
        return aot_offset;
     }
 
-    sprintf(path, "/proc/self/fd/%d", fd);
-    pathname_len = readlink(path, buf, PATH_MAX);
-    assert(pathname_len >= 0 && pathname_len + 1 <= PATH_MAX);
-    buf[pathname_len] = '\0';
+    const char *sealed_label = latc_bundle_sealed_guest_label(fd);
+    if (sealed_label) {
+        pathname_len = g_strlcpy(buf, sealed_label, PATH_MAX);
+    } else {
+        sprintf(path, "/proc/self/fd/%d", fd);
+        pathname_len = readlink(path, buf, PATH_MAX);
+        assert(pathname_len >= 0 && pathname_len + 1 <= PATH_MAX);
+        buf[pathname_len] = '\0';
+    }
 
     if (is_pread && !is_pe_file(buf)) {
         return aot_offset;
@@ -175,7 +181,8 @@ void segment_tree_insert(char *name, target_ulong offset, target_ulong begin,
         target_ulong end)
 {
     struct stat statbuf;
-    if(stat(name, &statbuf)) {
+    int sealed_fd = latc_bundle_sealed_guest_fd(name);
+    if (sealed_fd >= 0 ? fstat(sealed_fd, &statbuf) : stat(name, &statbuf)) {
         qemu_log_mask(LAT_LOG_AOT, "segment_tree_insert stat %s failed\n", name);
         return;
     }
@@ -201,15 +208,11 @@ void segment_tree_insert(char *name, target_ulong offset, target_ulong begin,
     seg->buffer = NULL;
     seg->p_segment = NULL;
     seg->seg_flag = 0;
-    seg->aot_file_type = get_file_type(name);
-    if (is_elf_file(name)) {
+    seg->aot_file_type = sealed_fd >= 0 ? ELF_AOT_FILE : get_file_type(name);
+    if (sealed_fd >= 0 || is_elf_file(name)) {
        seg->seg_flag = IS_ELF_SEG;
     }
-    seg_info * old_seg_info = segment_tree_lookup2(begin, end);
-    while(old_seg_info) {
-       segment_tree_remove(old_seg_info);
-       old_seg_info = segment_tree_lookup2(begin, end);
-    }
+    segment_tree_remove_range(begin, end);
     /* Now insert this new segment into segment_tree */
     g_tree_replace(segment_tree, seg, seg);
 }
@@ -387,6 +390,20 @@ seg_info *segment_tree_lookup2(target_ulong begin, target_ulong end)
 void segment_tree_remove(seg_info* val)
 {
     g_tree_remove(segment_tree, val);
+}
+
+void segment_tree_remove_range(target_ulong begin, target_ulong end)
+{
+    seg_info *seg;
+
+    if (begin >= end) {
+        return;
+    }
+    /* A segment describes one mapping identity; partial replacement also
+     * invalidates that identity, as in segment_tree_insert(). */
+    while ((seg = segment_tree_lookup2(begin, end))) {
+        segment_tree_remove(seg);
+    }
 }
 
 static bool check_winepe_segment(seg_info * res) {

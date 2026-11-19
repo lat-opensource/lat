@@ -11,6 +11,7 @@
  */
 #include "tb-dump.h"
 #include "qemu-def.h"
+#include "latc-bundle-loader.h"
 #include "segment.h"
 #include "aot.h"
 #include "aot-version.h"
@@ -975,7 +976,8 @@ int do_generate_aot(int first_seg_in_lib, int end_seg_in_lib)
 
     if (p_header->aot_file_type & (ELF_AOT_FILE | PE_AOT_FILE)) {
         struct stat statbuf;
-        if (stat(curr_lib_name, &statbuf)) {
+        int sealed_fd = latc_bundle_sealed_guest_fd(curr_lib_name);
+        if (sealed_fd >= 0 ? fstat(sealed_fd, &statbuf) : stat(curr_lib_name, &statbuf)) {
             qemu_log_mask(LAT_LOG_AOT, "ERROR stat %s failed\n", curr_lib_name);
             free(p_header);
             return false;

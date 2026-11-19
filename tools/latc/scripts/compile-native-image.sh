@@ -52,7 +52,17 @@ case "$output" in
     *) output="$(pwd)/$output" ;;
 esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/latc-native.XXXXXX")
-trap 'rm -rf "$work"' EXIT HUP INT TERM
+sealed_pid=
+cleanup()
+{
+    if [ -n "$sealed_pid" ]; then
+        kill "$sealed_pid" 2>/dev/null || :
+        wait "$sealed_pid" || :
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 missing="$work/missing.tbset"
 rm -f "$output"
@@ -75,11 +85,17 @@ compile_part()
         unset LATC_BUNDLE_TBSET
     fi
     status=0
-    LATC_NATIVE_IMAGE_OUT="$image" LATC_NATIVE_MISSING_OUT="$missing" \
-        "$script_dir/compile-aot.sh" "$latc" "$runner" "$guest" \
-        "$directory/compile-bundle" "$part" >/dev/null || status=$?
+    if [ -n "$sealed_pid" ]; then
+        "$shared_stage1" --latc-sealed-stage1-request "$work" "$sealed_pid" \
+            "$directory/home" "$part" "$image" "$missing" "$LATC_TBSET_SELECTION" \
+            >/dev/null || status=$?
+    else
+        LATC_NATIVE_IMAGE_OUT="$image" LATC_NATIVE_MISSING_OUT="$missing" \
+            "$script_dir/compile-aot.sh" "$latc" "$runner" "$guest" \
+            "$directory/compile-bundle" "$part" >/dev/null || status=$?
+    fi
     if [ "$status" -eq 0 ]; then
-        test -s "$image"
+        test -s "$image" || exit 1
         exit 0
     fi
     rm -f "$image"
@@ -168,6 +184,14 @@ if [ "$planned" -eq 1 ]; then
                 "$@" >/dev/null
             report_timing stage1_bundle
             export LATC_SHARED_STAGE1_BUNDLE=$shared_stage1
+            if [ "${LATC_EXPERIMENT_SEALED_STAGE1:-0}" = 1 ] &&
+               [ "${LATC_STAGE1_CFG_MODE:-ranges}" = ranges ] &&
+               [ -z "${LATC_NATIVE_BASE:-}" ] &&
+               [ -n "${LATC_TRUSTED_SOURCE_SHA256:-}" ]; then
+                "$shared_stage1" --latc-sealed-stage1-supervise "$work" "$$" \
+                    </dev/null >/dev/null &
+                sealed_pid=$!
+            fi
             ;;
         *)
             echo 'latc: invalid LATC_REUSE_STAGE1_BUNDLE' >&2
@@ -212,6 +236,13 @@ if [ "$planned" -eq 1 ]; then
         mv "$image" "$work/level-$level.native"
         index=$((index + 1))
     done <"$work/parts"
+    if [ "$status" -eq 0 ] && [ -n "$sealed_pid" ]; then
+        "$shared_stage1" --latc-sealed-stage1-request "$work" "$sealed_pid" || status=$?
+        if [ "$status" -eq 0 ]; then
+            wait "$sealed_pid" || status=$?
+            sealed_pid=
+        fi
+    fi
     report_timing translation_shards
     if [ "$status" -eq 0 ]; then
         for image in "$work"/level-*.native; do

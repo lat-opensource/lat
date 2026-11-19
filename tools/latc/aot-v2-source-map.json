@@ -28,6 +28,8 @@
     {"source": "accel/tcg/tb-flush.c", "target": "tools/latc/lat/accel/tcg/tb-flush.c"},
     {"source": "target/i386/latx/sbt/aot_recover_tb.c", "target": "tools/latc/lat/target/i386/latx/sbt/aot_recover_tb.c"},
     {"source": "target/i386/latx/sbt/aot.c", "target": "tools/latc/lat/target/i386/latx/sbt/aot.c"},
+    {"source": "target/i386/latx/sbt/segment.c", "target": "tools/latc/lat/target/i386/latx/sbt/segment.c"},
+    {"source": "target/i386/latx/include/segment.h", "target": "tools/latc/lat/target/i386/latx/include/segment.h"},
     {"source": "target/i386/latx/include/aot.h", "target": "tools/latc/lat/target/i386/latx/include/aot.h"},
     {"source": "target/i386/latx/include/aot_recover_tu.h", "target": "tools/latc/lat/target/i386/latx/include/aot_recover_tu.h"},
     {"source": "target/i386/latx/include/ir1.h", "target": "tools/latc/lat/target/i386/latx/include/ir1.h"},

@@ -1461,7 +1461,8 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     const char *reuse_cfg = pe ? NULL : getenv("LATC_REUSE_PLAN_CFG");
     g_autofree char *reuse_cfg_environment = reuse_cfg ?
         g_strdup_printf("LATC_REUSE_PLAN_CFG=%s", reuse_cfg) : NULL;
-    const char *environment[25];
+    const char *sealed_stage1 = pe ? NULL : getenv("LATCD_EXPERIMENT_SEALED_STAGE1");
+    const char *environment[26];
     size_t environment_count = 0;
     environment[environment_count++] = "PATH=/usr/bin:/bin";
     environment[environment_count++] = "LANG=C";
@@ -1496,6 +1497,9 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     environment[environment_count++] = stage1_mode_environment;
     if (write_cfg_environment) environment[environment_count++] = write_cfg_environment;
     if (reuse_cfg_environment) environment[environment_count++] = reuse_cfg_environment;
+    if (sealed_stage1 && !strcmp(sealed_stage1, "1") && single_generation_enabled()) {
+        environment[environment_count++] = "LATC_EXPERIMENT_SEALED_STAGE1=1";
+    }
     environment[environment_count++] = "LATC_SKIP_FINAL_INSPECT=1";
     environment[environment_count] = NULL;
     int64_t compiler_started = g_get_monotonic_time();

@@ -20,17 +20,26 @@
 #include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <linux/memfd.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int bundle_self_fd = -1;
 static int bundle_pe_source_fd = -1;
 static LatcDiskFooter bundle_footer;
+static int sealed_guest_fd = -1;
+static struct stat sealed_guest_stat;
+static char sealed_guest_label[PATH_MAX];
 static bool pretranslation_complete;
 static uint64_t stat_cfg_tbs, stat_selected, stat_pretranslated, stat_failed;
 static uint64_t stat_continuation_tbs, stat_edge_target_tbs;
@@ -568,6 +577,308 @@ static uint64_t monotonic_ns(void)
         (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+#define SEALED_GUEST_LIMIT (256 * 1024 * 1024)
+#define SEALED_GUEST_SEALS (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)
+#define SEALED_REQUEST_MAX (5 * PATH_MAX)
+
+int latc_bundle_sealed_guest_fd(const char *label)
+{
+    return !label || !strcmp(label, sealed_guest_label) ? sealed_guest_fd : -1;
+}
+
+const char *latc_bundle_sealed_guest_label(int fd)
+{
+    struct stat st;
+    if (sealed_guest_fd < 0 || fstat(fd, &st) ||
+        st.st_dev != sealed_guest_stat.st_dev || st.st_ino != sealed_guest_stat.st_ino ||
+        st.st_size != sealed_guest_stat.st_size ||
+        fcntl(fd, F_GET_SEALS) != SEALED_GUEST_SEALS) {
+        return NULL;
+    }
+    return sealed_guest_label;
+}
+
+int latc_bundle_open_sealed_guest(void)
+{
+    char path[32];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", sealed_guest_fd);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 && !latc_bundle_sealed_guest_label(fd)) {
+        close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+    return fd;
+}
+
+static int prepare_sealed_guest(void)
+{
+    g_autofree char *digest = NULL;
+    const char *expected = getenv("LATC_TRUSTED_SOURCE_SHA256");
+    int self = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    int fd = -1, result = -1;
+    struct stat st;
+    LatcDiskFooter footer;
+    uint64_t start = monotonic_ns();
+
+    if (self < 0) {
+        return -1;
+    }
+    errno = EINVAL;
+    if (!expected || strlen(expected) != 64 || fstat(self, &st) ||
+        st.st_size < sizeof(footer) ||
+        pread(self, &footer, sizeof(footer), st.st_size - sizeof(footer)) !=
+            sizeof(footer) || memcmp(footer.magic, LATC_BUNDLE_MAGIC, 8) ||
+        footer.version != LATC_BUNDLE_RANGES_ONLY_VERSION ||
+        footer.footer_size != sizeof(footer) || footer.aot_size ||
+        footer.function_count || footer.tb_count || footer.edge_count ||
+        footer.selected_tb_count || !footer.guest_size ||
+        footer.guest_size > SEALED_GUEST_LIMIT ||
+        footer.guest_offset != footer.runner_size ||
+        footer.guest_offset > st.st_size - sizeof(footer) ||
+        footer.guest_size > st.st_size - sizeof(footer) - footer.guest_offset ||
+        footer.cfg_offset != footer.guest_offset + footer.guest_size ||
+        footer.cfg_size != st.st_size - sizeof(footer) - footer.cfg_offset ||
+        footer.aot_offset != footer.cfg_offset + footer.cfg_size) {
+        goto out;
+    }
+    digest = g_ascii_strdown(expected, 64);
+    if (memcmp(digest, footer.guest_sha256, 64)) {
+        goto out;
+    }
+
+    const struct timespec times[2] = { { .tv_nsec = UTIME_OMIT }, { .tv_sec = 1 } };
+    fd = syscall(SYS_memfd_create, "latc-stage1-guest", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0 || copy_range(self, footer.guest_offset, footer.guest_size, fd) ||
+        futimens(fd, times) || fcntl(fd, F_ADD_SEALS, SEALED_GUEST_SEALS) ||
+        fstat(fd, &sealed_guest_stat) || sealed_guest_stat.st_size != footer.guest_size ||
+        fcntl(fd, F_GET_SEALS) != SEALED_GUEST_SEALS) {
+        goto out;
+    }
+    uint64_t extracted = monotonic_ns();
+    if (verify_range(fd, 0, footer.guest_size, digest)) {
+        errno = EINVAL;
+        goto out;
+    }
+    bundle_footer = footer;
+    bundle_self_fd = self;
+    sealed_guest_fd = fd;
+    if (getenv("LATC_COMPILE_TIMING")) {
+        fprintf(stderr, "latc: sealed Stage1 verified_bytes=%" PRIu64
+                " prepare_ns=%" PRIu64 " verify_ns=%" PRIu64 "\n",
+                (uint64_t)footer.guest_size, extracted - start, monotonic_ns() - extracted);
+    }
+    return 0;
+out:
+    result = errno;
+    if (fd >= 0) {
+        close(fd);
+    }
+    close(self);
+    errno = result;
+    return -1;
+}
+
+static int sealed_control_socket(const char *directory, bool listen_socket)
+{
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    int dirfd = open(directory, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dirfd < 0) {
+        return -1;
+    }
+    /* The private job path can exceed sun_path, but this alias cannot. */
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "/proc/self/fd/%d/sealed.sock", dirfd);
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd >= 0 && (listen_socket ? bind(fd, (struct sockaddr *)&addr, sizeof(addr)) ||
+                                   listen(fd, 1) :
+                                   connect(fd, (struct sockaddr *)&addr, sizeof(addr)))) {
+        int saved = errno;
+        close(fd);
+        fd = -1;
+        errno = saved;
+    }
+    int saved = errno;
+    close(dirfd);
+    errno = saved;
+    return fd;
+}
+
+static int sealed_send(int fd, const void *data, size_t size)
+{
+    return TEMP_FAILURE_RETRY(send(fd, data, size, MSG_NOSIGNAL)) == size ? 0 : -1;
+}
+
+static int sealed_request(int argc, char **argv, pid_t supervisor)
+{
+    struct ucred peer;
+    socklen_t length = sizeof(peer);
+    int fd = -1, status = EXIT_FAILURE;
+    g_autoptr(GByteArray) request = g_byte_array_new();
+
+    for (int i = 4; i < argc; i++) {
+        size_t size = strlen(argv[i]) + 1;
+        if (size > PATH_MAX) {
+            return EXIT_FAILURE;
+        }
+        g_byte_array_append(request, (const guint8 *)argv[i], size);
+    }
+    if (!request->len) {
+        g_byte_array_append(request, (const guint8 *)"", 1);
+    }
+    for (int i = 0; i < 500; i++) {
+        fd = sealed_control_socket(argv[2], false);
+        if (fd >= 0 || (errno != ENOENT && errno != ECONNREFUSED) ||
+            kill(supervisor, 0)) {
+            break;
+        }
+        g_usleep(10000);
+    }
+    unsigned char reply;
+    if (fd >= 0 && !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &length) &&
+        peer.pid == supervisor && peer.uid == geteuid() &&
+        !sealed_send(fd, request->data, request->len) &&
+        TEMP_FAILURE_RETRY(recv(fd, &reply, sizeof(reply), MSG_TRUNC)) == sizeof(reply)) {
+        status = reply;
+    } else {
+        fprintf(stderr, "latc: sealed Stage1 supervisor connection failed\n");
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    return status;
+}
+
+static int sealed_wait_worker(int channel, pid_t child)
+{
+    struct pollfd p = { .fd = channel, .events = POLLIN };
+    int status;
+    pid_t reaped;
+
+    do {
+        reaped = TEMP_FAILURE_RETRY(waitpid(child, &status, WNOHANG));
+        if (reaped || TEMP_FAILURE_RETRY(poll(&p, 1, 10)) == 0) {
+            continue;
+        }
+        kill(child, SIGKILL);
+        TEMP_FAILURE_RETRY(waitpid(child, &status, 0));
+        return -1;
+    } while (!reaped);
+    if (reaped != child) {
+        return EXIT_FAILURE;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) :
+           WIFSIGNALED(status) ? 128 + WTERMSIG(status) : EXIT_FAILURE;
+}
+
+static bool sealed_worker_environment(char *const fields[5])
+{
+    bool is_static = !strcmp(fields[4], "exact-static");
+    g_autofree char *directory = g_path_get_dirname(fields[0]);
+    g_autofree char *label = g_build_filename(directory, "x86-guest", NULL);
+    return (is_static || !strcmp(fields[4], "exact")) &&
+        g_strlcpy(sealed_guest_label, label, sizeof(sealed_guest_label)) < sizeof(sealed_guest_label) &&
+        !setenv("HOME", fields[0], 1) &&
+        !unsetenv("LATC_NAMED_GUEST") &&
+        !setenv("LATC_BUNDLE_TBSET", fields[1], 1) &&
+        !setenv("LATC_NATIVE_IMAGE_OUT", fields[2], 1) &&
+        !setenv("LATC_NATIVE_MISSING_OUT", fields[3], 1) &&
+        !setenv("LATC_TBSET_SELECTION", fields[4], 1) &&
+        !(is_static ? setenv("LATC_NATIVE_STATIC_CHECK", "1", 1) :
+                      unsetenv("LATC_NATIVE_STATIC_CHECK")) &&
+        !setenv("LATX_AOT", "1", 1) && !setenv("LATX_AOT_V2", "0", 1) &&
+        !setenv("LATX_AOT_V2_AUTOSTART", "0", 1) && !setenv("LATC_EMIT_AOT", "1", 1);
+}
+
+static int sealed_supervise(int *argc, char **argv, pid_t owner)
+{
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != owner) {
+        return EXIT_FAILURE;
+    }
+    int listener = sealed_control_socket(argv[2], true);
+    if (listener < 0 || prepare_sealed_guest()) {
+        fprintf(stderr, "latc: sealed Stage1 preparation failed: %s\n", strerror(errno));
+        return EXIT_FAILURE;
+    }
+    pid_t supervisor = getpid();
+    for (;;) {
+        int channel = TEMP_FAILURE_RETRY(accept4(listener, NULL, NULL, SOCK_CLOEXEC));
+        if (channel < 0) {
+            return EXIT_FAILURE;
+        }
+        char request[SEALED_REQUEST_MAX];
+        ssize_t size = TEMP_FAILURE_RETRY(recv(channel, request, sizeof(request), MSG_TRUNC));
+        unsigned char status = EXIT_FAILURE;
+        if (size == 1 && request[0] == 0) {
+            uint64_t start = monotonic_ns();
+            close(sealed_guest_fd);
+            close(bundle_self_fd);
+            if (getenv("LATC_COMPILE_TIMING")) {
+                fprintf(stderr, "latc: sealed Stage1 cleanup_ns=%" PRIu64 "\n",
+                        monotonic_ns() - start);
+            }
+            status = EXIT_SUCCESS;
+            return sealed_send(channel, &status, sizeof(status)) ? EXIT_FAILURE : status;
+        }
+        if (size > 0 && size <= sizeof(request)) {
+            char *fields[5], *cursor = request, *end = request + size;
+            for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
+                fields[i] = cursor;
+                char *next = memchr(cursor, 0, end - cursor);
+                if (!next || next == cursor || next - cursor >= PATH_MAX) {
+                    cursor = NULL;
+                    break;
+                }
+                cursor = next + 1;
+            }
+            if (cursor == end) {
+                pid_t child = fork();
+                if (!child) {
+                    close(channel);
+                    close(listener);
+                    if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != supervisor ||
+                        !sealed_worker_environment(fields)) {
+                        _exit(EXIT_FAILURE);
+                    }
+                    *argc = 1;
+                    argv[1] = NULL;
+                    return -1;
+                }
+                if (child > 0) {
+                    int result = sealed_wait_worker(channel, child);
+                    if (result < 0) {
+                        return EXIT_FAILURE;
+                    }
+                    status = result;
+                }
+            }
+        }
+        if (sealed_send(channel, &status, sizeof(status))) {
+            return EXIT_FAILURE;
+        }
+        close(channel);
+    }
+}
+
+int latc_bundle_sealed_dispatch(int *argc, char **argv)
+{
+    if (*argc < 2) {
+        return -1;
+    }
+    bool supervise = !strcmp(argv[1], "--latc-sealed-stage1-supervise");
+    if (!supervise && strcmp(argv[1], "--latc-sealed-stage1-request")) {
+        return -1;
+    }
+    if (*argc != 4 && (supervise || *argc != 9)) {
+        return EXIT_FAILURE;
+    }
+    char *end;
+    long pid = strtol(argv[3], &end, 10);
+    if (*end || pid <= 1 || pid > INT_MAX) {
+        return EXIT_FAILURE;
+    }
+    return supervise ? sealed_supervise(argc, argv, pid) : sealed_request(*argc, argv, pid);
+}
+
 static bool cached_aot_matches(const char *path, const char *marker_path,
                                const LatcDiskFooter *footer)
 {
@@ -643,6 +954,28 @@ out:
     return rc;
 }
 
+static int inject_guest_arg(int *argc, char ***argv, char *guest_path)
+{
+    char **old = *argv;
+    char **next = calloc((size_t)*argc + 3, sizeof(*next));
+    if (!next) {
+        free(guest_path);
+        return -1;
+    }
+    next[0] = old[0];
+    next[1] = strdup("--");
+    next[2] = guest_path;
+    for (int i = 1; i < *argc; i++) next[i + 2] = old[i];
+    if (!next[1]) {
+        free(next);
+        free(guest_path);
+        return -1;
+    }
+    *argc += 2;
+    *argv = next;
+    return 1;
+}
+
 int latc_bundle_inject_argv(int *argc, char ***argv)
 {
     strict_aot = getenv("LATC_STRICT_AOT") != NULL;
@@ -651,6 +984,21 @@ int latc_bundle_inject_argv(int *argc, char ***argv)
     const char *stats = getenv("LATC_STATS_OUT");
     stats_output_pattern = stats && *stats ? g_strdup(stats) : NULL;
     unsetenv("LATC_STATS_OUT");
+
+    if (sealed_guest_fd >= 0) {
+        uint64_t started = monotonic_ns();
+        if (!latc_bundle_sealed_guest_label(sealed_guest_fd)) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (getenv("LATC_COMPILE_TIMING")) {
+            fprintf(stderr, "latc: sealed Stage1 shard_binding_ns=%" PRIu64 "\n",
+                    monotonic_ns() - started);
+        }
+        prepare_ranges_only_bundle();
+        char *path = strdup(sealed_guest_label);
+        return path ? inject_guest_arg(argc, argv, path) : -1;
+    }
 
     int self = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
     if (self < 0) return 0;
@@ -723,6 +1071,11 @@ int latc_bundle_inject_argv(int *argc, char ***argv)
         }
     }
     stat_guest_extract_ns = monotonic_ns() - started;
+    if (footer.version == LATC_BUNDLE_RANGES_ONLY_VERSION && getenv("LATC_COMPILE_TIMING")) {
+        fprintf(stderr, "latc: Stage1 verified_bytes=%" PRIu64
+                " prepare_ns=%" PRIu64 " verify_ns=%" PRIu64 "\n",
+                (uint64_t)footer.guest_size, stat_guest_extract_ns, stat_bundle_verify_ns);
+    }
     bundle_footer = footer;
     bundle_self_fd = self;
     self = -1;
@@ -764,19 +1117,10 @@ int latc_bundle_inject_argv(int *argc, char ***argv)
     if (!guest_path && asprintf(&guest_path, "/proc/self/fd/%d", guest) < 0) {
         close(guest); rc = -1; goto out;
     }
-    char **old = *argv;
-    char **next = calloc((size_t)*argc + 3, sizeof(*next));
-    if (!next) { free(guest_path); close(guest); rc = -1; goto out; }
-    next[0] = old[0];
-    next[1] = strdup("--");
-    next[2] = guest_path;
-    for (int i = 1; i < *argc; i++) next[i + 2] = old[i];
-    if (!next[1]) {
-        free(next); free(guest_path); close(guest); rc = -1; goto out;
+    rc = inject_guest_arg(argc, argv, guest_path);
+    if (rc < 0) {
+        close(guest);
     }
-    *argc += 2;
-    *argv = next;
-    rc = 1;
 out:
     if (self >= 0) close(self);
     return rc;
@@ -824,6 +1168,16 @@ int latc_bundle_verified_guest_digest(uint8_t digest[32])
     return 1;
 }
 
+static ssize_t pread_bundle_guest(void *buffer, size_t size, uint64_t offset)
+{
+    if (offset > bundle_footer.guest_size || size > bundle_footer.guest_size - offset) {
+        errno = EINVAL;
+        return -1;
+    }
+    return sealed_guest_fd >= 0 ? pread(sealed_guest_fd, buffer, size, offset) :
+        pread(bundle_self_fd, buffer, size, bundle_footer.guest_offset + offset);
+}
+
 int latc_bundle_verified_guest(uint8_t digest[32], uint64_t *guest_begin,
                                uint64_t *guest_end)
 {
@@ -836,8 +1190,7 @@ int latc_bundle_verified_guest(uint8_t digest[32], uint64_t *guest_begin,
     }
     Elf64_Ehdr header;
     if (bundle_footer.guest_size < sizeof(header) ||
-        pread(bundle_self_fd, &header, sizeof(header),
-              (off_t)bundle_footer.guest_offset) != sizeof(header) ||
+        pread_bundle_guest(&header, sizeof(header), 0) != sizeof(header) ||
         memcmp(header.e_ident, ELFMAG, SELFMAG) ||
         header.e_ident[EI_CLASS] != ELFCLASS64 ||
         header.e_machine != EM_X86_64 || header.e_type != ET_EXEC ||
@@ -850,8 +1203,7 @@ int latc_bundle_verified_guest(uint8_t digest[32], uint64_t *guest_begin,
     }
     size_t phdr_size = header.e_phnum * sizeof(Elf64_Phdr);
     Elf64_Phdr *phdrs = g_malloc(phdr_size);
-    if (pread(bundle_self_fd, phdrs, phdr_size,
-              (off_t)(bundle_footer.guest_offset + header.e_phoff)) !=
+    if (pread_bundle_guest(phdrs, phdr_size, header.e_phoff) !=
         (ssize_t)phdr_size) {
         g_free(phdrs);
         errno = ENOEXEC;
@@ -902,9 +1254,8 @@ static int embedded_guest_base(const Elf64_Ehdr *elf, uint64_t *guest_base)
     uint64_t base = UINT64_MAX;
     for (uint16_t i = 0; i < elf->e_phnum; i++) {
         Elf64_Phdr program;
-        uint64_t offset = bundle_footer.guest_offset + elf->e_phoff +
-                          i * sizeof(program);
-        if (pread(bundle_self_fd, &program, sizeof(program), (off_t)offset) !=
+        uint64_t offset = elf->e_phoff + i * sizeof(program);
+        if (pread_bundle_guest(&program, sizeof(program), offset) !=
             (ssize_t)sizeof(program)) {
             return -1;
         }
@@ -960,7 +1311,7 @@ static void prepare_ranges_only_bundle(void)
         }
     }
     if (bundle_footer.guest_size < sizeof(elf) ||
-        pread(bundle_self_fd, &elf, sizeof(elf), bundle_footer.guest_offset) !=
+        pread_bundle_guest(&elf, sizeof(elf), 0) !=
             sizeof(elf) || memcmp(elf.e_ident, ELFMAG, SELFMAG) ||
         elf.e_ident[EI_CLASS] != ELFCLASS64 || elf.e_machine != EM_X86_64 ||
         (elf.e_type != ET_EXEC && elf.e_type != ET_DYN) ||
@@ -1047,8 +1398,7 @@ void latc_bundle_pretranslate(struct CPUState *cpu, uint64_t guest_entry)
 #endif
     {
         if (bundle_footer.guest_size < sizeof(elf) ||
-            pread(bundle_self_fd, &elf, sizeof(elf),
-                  (off_t)bundle_footer.guest_offset) != sizeof(elf) ||
+            pread_bundle_guest(&elf, sizeof(elf), 0) != sizeof(elf) ||
             (elf.e_type != ET_EXEC && elf.e_type != ET_DYN) ||
             (elf.e_type == ET_DYN && guest_entry < elf.e_entry)) {
             fprintf(stderr, "latc: invalid embedded ELF load bias\n");

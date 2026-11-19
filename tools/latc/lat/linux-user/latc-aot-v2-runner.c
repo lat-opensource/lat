@@ -5154,6 +5154,10 @@ static int inspect_source(const char *path, LatAotExpectedV2 *expected,
     }
     gchar *file = NULL;
     gsize size = 0;
+    if (latc_bundle_sealed_guest_fd(NULL) >= 0) {
+        snprintf(error, error_size, "runtime source inspection is unavailable in sealed Stage1");
+        return -1;
+    }
     if (!g_file_get_contents(path, &file, &size, NULL) ||
         size < sizeof(Elf64_Ehdr)) {
         if (bundled) {
