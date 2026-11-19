@@ -4913,17 +4913,30 @@ static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
             source, range_reason ? range_reason : "live-ranges");
     }
     const LatAotModuleV2 *descriptor = module->loaded.descriptor;
-    for (const LatAotTbV2 *tb = descriptor->tb_begin;
-         tb < descriptor->tb_end; tb++) {
+    bool compact_tb = descriptor->module_flags & LAT_AOT_MODULE_COMPACT_TB_TABLE;
+    const LatAotTbCompactV1 *compact_tbs = (const void *)descriptor->tb_begin;
+    size_t tb_count = ((uintptr_t)descriptor->tb_end -
+                       (uintptr_t)descriptor->tb_begin) /
+        (compact_tb ? sizeof(*compact_tbs) : sizeof(*descriptor->tb_begin));
+    for (size_t i = 0; i < tb_count; i++) {
+        uint64_t rva = compact_tb ? compact_tbs[i].guest_rva :
+                                   descriptor->tb_begin[i].guest_rva;
         if (!pe_ranges_contain_rva(ranges, range_count, info->guest_base,
-                                   tb->guest_rva)) {
+                                   rva)) {
             return reject_pe_registration(source, "tb-outside-source");
         }
     }
-    for (const LatAotPcMapV2 *map = descriptor->pc_map_begin;
-         map < descriptor->pc_map_end; map++) {
+    bool compact_pc = descriptor->module_flags & LAT_AOT_MODULE_COMPACT_PC_MAP;
+    const LatAotPcMapCompactV1 *compact_maps =
+        (const void *)descriptor->pc_map_begin;
+    size_t pc_count = ((uintptr_t)descriptor->pc_map_end -
+                       (uintptr_t)descriptor->pc_map_begin) /
+        (compact_pc ? sizeof(*compact_maps) : sizeof(*descriptor->pc_map_begin));
+    for (size_t i = 0; i < pc_count; i++) {
+        uint64_t rva = compact_pc ? compact_maps[i].guest_rva :
+                                   descriptor->pc_map_begin[i].guest_rva;
         if (!pe_ranges_contain_rva(ranges, range_count, info->guest_base,
-                                   map->guest_rva)) {
+                                   rva)) {
             return reject_pe_registration(source, "pc-map-outside-source");
         }
     }
