@@ -642,7 +642,7 @@ $(BUILD)/tests/test-latcd-session: aot-v2/tests/test-latcd-session.c \
 	  aot-v2/tests/test-latcd-session.c aot-v2/runtime/latcd-client.c \
 	  $(filter %.o,$^) $(LDLIBS) -pthread -ldl
 
-$(BUILD)/tests/test-latcd-session: latcd/main.c
+$(BUILD)/tests/test-latcd-session: latcd/main.c $(BUILD)/aot-v2/runtime/pe-image.o
 
 test: $(BUILD)/tests/test-tbset-selection
 test: $(BUILD)/tests/test-tb-closure
