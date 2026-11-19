@@ -1676,13 +1676,7 @@ static bool pic_dispatch(const IjmpContext *ctx, const uint8_t *buf,
             return false;
         }
     }
-    /* Target-only callers cannot establish which edge is the guarded one. */
-    for (size_t i = 0; i < ctx->direct_target_count; i++) {
-        if (ctx->direct_targets[i] >= protected_start &&
-            ctx->direct_targets[i] <= protected_end && !ctx->inbound_complete) {
-            return false;
-        }
-    }
+    /* The caller requires complete inbound edges, including their sources. */
     /* A separate direct edge into this path could bypass the range check. */
     for (size_t i = 0; i < ctx->insn_count; i++) {
         size_t off = ctx->insn_addrs[i] - ctx->func_addr;

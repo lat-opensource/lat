@@ -12,10 +12,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct { Insn *v; size_t n; size_t cap; } InsnVec;
@@ -788,6 +790,22 @@ int cfg_load_exec_ranges(const char *path, CfgProgram *program,
     return rc;
 }
 
+static uint64_t cfg_phase_time(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+    return (uint64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
+}
+
+static uint64_t cfg_phase_elapsed(uint64_t *start)
+{
+    if (!*start) return 0;
+    uint64_t now = cfg_phase_time();
+    uint64_t elapsed = now ? now - *start : 0;
+    *start = now;
+    return elapsed;
+}
+
 int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
                     CfgProgram *program, char *error, size_t error_size)
 {
@@ -811,6 +829,11 @@ int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
     IjmpSection *sections = NULL;
     const char *source = NULL;
     size_t function_cap = 0, tb_cap = 0, edge_cap = 0;
+    const char *phase_timing = getenv("LATC_CFG_PHASE_TIMING");
+    uint64_t phase = phase_timing && !strcmp(phase_timing, "1") ?
+        cfg_phase_time() : 0;
+    uint64_t load_us = 0, decode_us = 0, inbound_us = 0, ranges_us = 0;
+    uint64_t functions_us = 0, roots_us = 0;
     int rc = -1;
 
     /* The imported ELF reader reports malformed input fatally. Validated callers
@@ -819,16 +842,20 @@ int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
     elf_load(path, &elf);
     funcs_load_all(&elf, &funcs, &source);
     (void)source;
+    load_us = cfg_phase_elapsed(&phase);
     decoded = calloc(funcs.n, sizeof(*decoded));
     if (!decoded && funcs.n) goto out;
     if (collect_program_insns_and_direct_targets(
             &elf, &funcs, decoded, &program_insns, &direct_targets)) goto out;
+    decode_us = cfg_phase_elapsed(&phase);
     if (collect_inbound(&elf, &funcs, decoded, program)) {
         goto out;
     }
+    inbound_us = cfg_phase_elapsed(&phase);
     size_t section_count = 0;
     sections = elf_build_ijmp_sections(&elf, &section_count);
     if (load_exec_ranges(&elf, program)) goto out;
+    ranges_us = cfg_phase_elapsed(&phase);
 
     for (size_t i = 0; i < funcs.n; i++) {
         CfgProgramFunction fn = {
@@ -848,11 +875,13 @@ int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
         if (fn.status == CFG_FUNCTION_ERROR) program->error_function_count++;
         if (!push_function(program, &function_cap, fn)) { free(fn.name); goto out; }
     }
+    functions_us = cfg_phase_elapsed(&phase);
     if ((!options || options->resolve_jump_tables) &&
         discover_bounded_pic_roots(&elf, sections, section_count,
                                    program, &tb_cap)) {
         goto out;
     }
+    roots_us = cfg_phase_elapsed(&phase);
     rc = 0;
 out:
     if (decoded) {
@@ -868,6 +897,15 @@ out:
     free(sections);
     funcs_free(&funcs);
     elf_free(&elf);
+    if (!rc && phase) {
+        uint64_t cleanup_us = cfg_phase_elapsed(&phase);
+        fprintf(stderr, "latc: cfg_phases pid=%ld load_us=%" PRIu64
+                " decode_us=%" PRIu64 " inbound_us=%" PRIu64
+                " ranges_us=%" PRIu64 " functions_us=%" PRIu64
+                " roots_us=%" PRIu64 " cleanup_us=%" PRIu64 "\n",
+                (long)getpid(), load_us, decode_us, inbound_us, ranges_us,
+                functions_us, roots_us, cleanup_us);
+    }
     if (rc && error && error_size) {
         snprintf(error, error_size, "CFG analysis failed: %s", strerror(errno));
         cfg_program_destroy(program);
