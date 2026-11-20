@@ -227,6 +227,17 @@ static void test_two_file_recovery(void)
             g_assert_cmpuint(state->accepted_sequence, ==, 71);
             g_assert_cmpuint(state->runtime_accepted_sequence, ==, 71);
             g_assert_cmpuint(state->published_sequence, ==, 71);
+            g_autofree char *saved_mode = g_strdup(g_getenv("LATCD_SINGLE_GENERATION"));
+            g_setenv("LATCD_SINGLE_GENERATION", "1", TRUE);
+            LatcdConfig pressure = config;
+            pressure.max_cache_bytes = size + strlen(text);
+            g_assert_cmpint(cache_make_room(&pressure, 0, "", true, NULL, 0), ==, 0);
+            pressure.max_cache_bytes--;
+            g_assert_cmpint(cache_make_room(&pressure, 0, "", true, NULL, 0), ==, -1);
+            g_assert_true(g_file_test(module, G_FILE_TEST_IS_REGULAR));
+            g_assert_true(g_file_test(manifest, G_FILE_TEST_IS_REGULAR));
+            if (saved_mode) g_setenv("LATCD_SINGLE_GENERATION", saved_mode, TRUE);
+            else g_unsetenv("LATCD_SINGLE_GENERATION");
             const int configs[] = {mismatch, unsealed, incomplete};
             for (size_t j = 0; j < G_N_ELEMENTS(configs); j++) {
                 response_init(&reply, 5);

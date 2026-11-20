@@ -628,14 +628,15 @@ static void analyze_dependency(gpointer data, gpointer user_data)
 
 static int send_request(const char *socket_path, uint32_t operation,
                         const char *source_path, const char *tbset_path,
-                        uint32_t priority, LatcdResponseV2 *response,
+                        int config_fd, uint32_t priority, LatcdResponseV2 *response,
                         char *error, size_t error_size)
 {
     int source = source_path ? open(source_path, O_RDONLY | O_CLOEXEC) : -1;
     int tbset = tbset_path ? open(tbset_path, O_RDONLY | O_CLOEXEC) : -1;
     int client = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     int needed = operation == LATCD_OP_SUBMIT_KEYS ||
-                 operation == LATCD_OP_SUBMIT_STATIC_KEYS ? 2 : 1;
+                 operation == LATCD_OP_SUBMIT_STATIC_KEYS ||
+                 operation == LATCD_OP_SUBMIT_SINGLE_KEYS ? 2 : 1;
     if ((needed >= 1 && source < 0) || (needed == 2 && tbset < 0) ||
         client < 0) {
         fail(error, error_size, "cannot open precompile request: %s",
@@ -665,8 +666,8 @@ static int send_request(const char *socket_path, uint32_t operation,
         .priority = priority,
         .request_id = ((uint64_t)getpid() << 32) ^ g_get_monotonic_time(),
     };
-    int result = latcd_send_request(client, source, tbset, &request,
-                                    error, error_size) ||
+    int result = latcd_send_request_with_config(client, source, tbset, config_fd,
+                                                -1, &request, error, error_size) ||
                  latcd_receive_response(client, response, error, error_size);
     close(source);
     if (tbset >= 0) close(tbset);
@@ -690,33 +691,45 @@ static void remove_temporary(const char *directory, GPtrArray *dependencies)
 }
 
 static int flush_dependency(const char *socket_path,
-                            const LatcdPrecompileDependency *dependency)
+                            const LatcdPrecompileDependency *dependency,
+                            uint64_t *published_sequence)
 {
     LatcdResponseV2 response = {0};
     char error[512] = {0};
     if (send_request(socket_path, LATCD_OP_FLUSH_SOURCE,
-                     dependency->host_path, NULL,
+                     dependency->host_path, NULL, -1,
                      LATCD_PRIORITY_LIBRARY, &response,
                      error, sizeof(error)) ||
-        response.status != LATCD_STATUS_OK) {
+        response.status != LATCD_STATUS_OK ||
+        response.published_sequence < dependency->accepted_sequence) {
         fprintf(stderr, "latcd: flush failed for %s: %s\n",
                 dependency->guest_path,
                 error[0] ? error : response.message);
         return 1;
     }
+    if (published_sequence) *published_sequence = response.published_sequence;
     return 0;
 }
 
-int latcd_run_precompile(const char *socket_path, const char *rootfs,
-                         const char *compiler, const char *guest_path,
-                         uint32_t jobs)
+static int run_precompile(const char *socket_path, const char *rootfs,
+    const char *compiler, const char *guest_path, uint32_t jobs, int config_fd,
+    const char *expected_source, uint64_t *published_sequence)
 {
+    bool configured = config_fd >= 0;
+    if (published_sequence) *published_sequence = 0;
     int64_t started = g_get_monotonic_time();
     char error[512] = {0};
     GPtrArray *dependencies = NULL;
     if (latcd_precompile_collect(rootfs, guest_path, &dependencies,
                                  error, sizeof(error))) {
         fprintf(stderr, "latcd: %s\n", error);
+        return 1;
+    }
+    if (configured && (!dependencies->len ||
+        strcmp(((LatcdPrecompileDependency *)g_ptr_array_index(dependencies, 0))->source_sha256,
+               expected_source))) {
+        fprintf(stderr, "latcd: precompile source changed after request\n");
+        g_ptr_array_free(dependencies, TRUE);
         return 1;
     }
     if (access(compiler, X_OK)) {
@@ -790,9 +803,9 @@ int latcd_run_precompile(const char *socket_path, const char *rootfs,
             memset(&response, 0, sizeof(response));
             error[0] = '\0';
             request_failed = send_request(socket_path,
-                         LATCD_OP_SUBMIT_STATIC_KEYS,
+                         configured ? LATCD_OP_SUBMIT_SINGLE_KEYS : LATCD_OP_SUBMIT_STATIC_KEYS,
                          dependency->host_path, dependency->tbset_path,
-                         priority, &response, error, sizeof(error));
+                         config_fd, priority, &response, error, sizeof(error));
             if (request_failed ||
                 response.status != LATCD_STATUS_QUEUE_FULL || !pending) {
                 break;
@@ -802,22 +815,29 @@ int latcd_run_precompile(const char *socket_path, const char *rootfs,
                 oldest++;
             }
             int failed = flush_dependency(socket_path,
-                g_ptr_array_index(dependencies, oldest));
+                g_ptr_array_index(dependencies, oldest), oldest == 0 ? published_sequence : NULL);
             failed_count += failed;
             compiled += !failed && !g_array_index(hit, bool, oldest);
             g_array_index(submitted, bool, oldest++) = false;
             pending--;
         }
-        if (request_failed || response.status != LATCD_STATUS_OK) {
+        if (request_failed || response.status != LATCD_STATUS_OK ||
+            (configured && !response.accepted_sequence)) {
             fprintf(stderr, "latcd: submit failed for %s: %s\n",
                     dependency->guest_path,
                     error[0] ? error : response.message);
             failed_count++;
             continue;
         }
-        g_array_index(submitted, bool, i) = true;
-        pending++;
-        bool cache_hit = g_str_has_prefix(response.message, "cache hit:");
+        bool cache_hit = configured ? response.published_sequence >= response.accepted_sequence :
+                                      g_str_has_prefix(response.message, "cache hit:");
+        if (configured && cache_hit) {
+            if (i == 0 && published_sequence) *published_sequence = response.published_sequence;
+        } else {
+            if (configured) dependency->accepted_sequence = response.accepted_sequence;
+            g_array_index(submitted, bool, i) = true;
+            pending++;
+        }
         g_array_index(hit, bool, i) = cache_hit;
         cache_hits += cache_hit;
         printf("dependency=%s source_sha256=%s static_tb_keys=%" PRIu64
@@ -829,7 +849,7 @@ int latcd_run_precompile(const char *socket_path, const char *rootfs,
                 oldest++;
             }
             int failed = flush_dependency(socket_path,
-                g_ptr_array_index(dependencies, oldest));
+                g_ptr_array_index(dependencies, oldest), oldest == 0 ? published_sequence : NULL);
             failed_count += failed;
             compiled += !failed && !g_array_index(hit, bool, oldest);
             g_array_index(submitted, bool, oldest++) = false;
@@ -840,7 +860,7 @@ int latcd_run_precompile(const char *socket_path, const char *rootfs,
         if (!g_array_index(submitted, bool, i)) continue;
         LatcdPrecompileDependency *dependency =
             g_ptr_array_index(dependencies, i);
-        int failed = flush_dependency(socket_path, dependency);
+        int failed = flush_dependency(socket_path, dependency, i == 0 ? published_sequence : NULL);
         failed_count += failed;
         compiled += !failed && !g_array_index(hit, bool, i);
     }
@@ -855,4 +875,19 @@ int latcd_run_precompile(const char *socket_path, const char *rootfs,
     g_free(temporary);
     g_ptr_array_free(dependencies, TRUE);
     return failed_count ? 1 : 0;
+}
+
+int latcd_run_precompile(const char *socket_path, const char *rootfs,
+                         const char *compiler, const char *guest_path,
+                         uint32_t jobs)
+{
+    return run_precompile(socket_path, rootfs, compiler, guest_path, jobs, -1, NULL, NULL);
+}
+
+int latcd_run_precompile_configured(const char *socket_path, const char *rootfs,
+    const char *compiler, const char *guest_path, uint32_t jobs, int config_fd,
+    const char *expected_source, uint64_t *published_sequence)
+{
+    return run_precompile(socket_path, rootfs, compiler, guest_path, jobs, config_fd,
+                          expected_source, published_sequence);
 }

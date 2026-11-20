@@ -422,6 +422,7 @@ static void timing_publish_phase(const char *source, uint64_t sequence,
 }
 
 static int sync_directory(const char *path, char *error, size_t error_size);
+static int hex_digest(const char text[64], uint8_t digest[32]);
 
 static void digest_hex(const uint8_t digest[32], char hex[65])
 {
@@ -2631,6 +2632,20 @@ static bool cache_fits(uint64_t total, uint64_t incoming, uint64_t limit)
     return total <= limit && incoming <= limit - total;
 }
 
+static bool cache_single_index_name(int directory_fd, const char *name)
+{
+    if (directory_fd < 0 || strlen(name) != 72 || strcmp(name + 64, ".current")) {
+        return false;
+    }
+    char source_name[65];
+    memcpy(source_name, name, 64);
+    source_name[64] = '\0';
+    uint8_t source[32];
+    LatSingleCurrent current;
+    return !hex_digest(source_name, source) &&
+           !lat_single_current_read(directory_fd, source, &current);
+}
+
 static int cache_make_room(const LatcdConfig *config, uint64_t incoming,
                            const char *incoming_name, bool evict,
                            char *error, size_t error_size)
@@ -2651,12 +2666,15 @@ static int cache_make_room(const LatcdConfig *config, uint64_t incoming,
         return result;
     }
     uint64_t total = superseded_generations_size(config, 0);
+    int single_dir = single_generation_enabled() ?
+        open(config->cache_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW) : -1;
     GPtrArray *entries = g_ptr_array_new_with_free_func(cache_entry_free);
     const char *name;
     while ((name = g_dir_read_name(directory))) {
         char digest_text[65];
         bool is_module = cache_module_name(name, digest_text);
-        if (!is_module && !cache_generated_name(name)) {
+        /* Recognize and count v4 without making it a legacy eviction candidate. */
+        if (!is_module && !cache_generated_name(name) && !cache_single_index_name(single_dir, name)) {
             continue;
         }
         char *module_path = g_build_filename(config->cache_dir, name, NULL);
@@ -2732,6 +2750,7 @@ static int cache_make_room(const LatcdConfig *config, uint64_t incoming,
             g_free(module_path);
         }
     }
+    if (single_dir >= 0) close(single_dir);
     g_dir_close(directory);
     g_ptr_array_sort(entries, cache_entry_compare);
     uint64_t evictable = 0;
@@ -5607,19 +5626,21 @@ static int configured_request_identity(LatcdService *service, int config_fd,
                                       sizeof(response->message));
 }
 
-static void configured_current_request(LatcdService *service, int source_fd,
+static bool configured_current_request(LatcdService *service, int source_fd,
                                        int tbset_fd, int config_fd,
                                        LatcdResponseV2 *response)
 {
     LatcdEffectiveConfig effective = {0};
-    if (configured_request_identity(service, config_fd, &effective, response)) return;
+    if (configured_request_identity(service, config_fd, &effective, response)) return true;
+    bool answered = true;
     if (hash_source(source_fd, service->config->max_input, response->source_sha256,
                     response->message, sizeof(response->message))) {
         response->status = LATCD_STATUS_BAD_SOURCE;
     } else {
-        configured_current_reply(service, tbset_fd, &effective, response);
+        answered = configured_current_reply(service, tbset_fd, &effective, response);
     }
     g_bytes_unref(effective.bytes);
+    return answered;
 }
 
 static char *reuse_known_source(LatcdService *service, int source_fd,
@@ -6785,28 +6806,20 @@ static void precompile_request_worker(gpointer data, gpointer user_data)
     LatcdPrecompileRequest *work = data;
     LatcdResponseV2 response;
     response_init(&response, work->request_id);
-    if (work->config_fd >= 0) {
-        configured_current_request(work->service, work->source_fd, -1,
-                                   work->config_fd, &response);
-        close(work->config_fd);
-        latcd_send_response(work->client_fd, &response, NULL, 0);
-        close(work->source_fd);
-        close(work->client_fd);
-        g_free(work);
-        atomic_fetch_sub(&active_precompiles, 1);
-        return;
-    }
+    bool configured = work->config_fd >= 0;
+    char *guest = NULL;
+    if (configured && configured_current_request(work->service, work->source_fd, -1,
+                                                 work->config_fd, &response)) goto done;
     char error[sizeof(response.message)] = {0};
-    char *guest = precompile_guest_path(work->config, work->source_fd,
-                                        error, sizeof(error));
-    if (guest && hash_source(work->source_fd, work->config->max_input,
+    guest = precompile_guest_path(work->config, work->source_fd, error, sizeof(error));
+    if (guest && !configured && hash_source(work->source_fd, work->config->max_input,
                              response.source_sha256,
                              error, sizeof(error))) {
         g_free(guest);
         guest = NULL;
     }
     bool needs_config = false;
-    if (guest && work->service->single_generation) {
+    if (guest && !configured && work->service->single_generation) {
         char source[65];
         digest_hex(response.source_sha256, source);
         pthread_mutex_lock(&work->service->lock);
@@ -6817,6 +6830,24 @@ static void precompile_request_worker(gpointer data, gpointer user_data)
         response.status = LATCD_STATUS_INVALID_MODULE;
         g_strlcpy(response.message, "single-generation cache requires effective configuration",
                   sizeof(response.message));
+    } else if (guest && configured) {
+        char source[65];
+        digest_hex(response.source_sha256, source);
+        uint32_t jobs = MIN(work->config->workers, LATCD_AUTO_WORKERS_MAX);
+        uint64_t published;
+        if (!latcd_run_precompile_configured(work->config->socket_path,
+                work->config->x86_rootfs, work->config->compiler, guest, jobs,
+                work->config_fd, source, &published) && published) {
+            response.status = LATCD_STATUS_OK;
+            response.accepted_sequence = published;
+            response.published_sequence = published;
+            g_strlcpy(response.message, "configured precompile published",
+                      sizeof(response.message));
+        } else {
+            response.status = LATCD_STATUS_COMPILE_FAILED;
+            g_strlcpy(response.message, "configured precompile did not publish all requested keys",
+                      sizeof(response.message));
+        }
     } else if (guest) {
         char *executable = g_file_read_link("/proc/self/exe", NULL);
         char jobs[16];
@@ -6855,6 +6886,8 @@ static void precompile_request_worker(gpointer data, gpointer user_data)
         g_strlcpy(response.message, error[0] ? error : "bad source",
                   sizeof(response.message));
     }
+done:
+    if (configured) close(work->config_fd);
     latcd_send_response(work->client_fd, &response, NULL, 0);
     close(work->source_fd);
     close(work->client_fd);

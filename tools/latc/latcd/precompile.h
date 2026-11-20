@@ -11,6 +11,7 @@ typedef struct LatcdPrecompileDependency {
     char source_sha256[65];
     char *tbset_path;
     uint64_t static_tb_keys;
+    uint64_t accepted_sequence;
     int analysis_status;
     char *analysis_error;
 } LatcdPrecompileDependency;
@@ -23,5 +24,8 @@ void latcd_precompile_dependency_free(gpointer pointer);
 int latcd_run_precompile(const char *socket_path, const char *rootfs,
                          const char *compiler, const char *guest_path,
                          uint32_t jobs);
+int latcd_run_precompile_configured(const char *socket_path, const char *rootfs,
+    const char *compiler, const char *guest_path, uint32_t jobs, int config_fd,
+    const char *expected_source, uint64_t *published_sequence);
 
 #endif
