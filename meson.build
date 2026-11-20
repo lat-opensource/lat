@@ -678,6 +678,7 @@ if 'CONFIG_LATX' in config_host
       'tools/latc/latcd/precompile.c',
       'tools/latc/latcd/journal-store.c',
       'tools/latc/aot-v2/runtime/pe-image.c',
+      'tools/latc/aot-v2/common/single-current.c',
       'tools/latc/aot-v2/common/tb-key-set.c',
       'tools/latc/aot-v2/common/key-journal.c',
       'tools/latc/aot-v2/common/translation-config.c',

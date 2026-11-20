@@ -63,7 +63,7 @@ static int module_inspect_memory(const unsigned char *file, size_t size,
     const Elf64_Ehdr *header = (const void *)file;
     if (header->e_shentsize != sizeof(Elf64_Shdr) || !header->e_shnum ||
         header->e_shstrndx >= header->e_shnum ||
-        header->e_shoff > size ||
+        header->e_shoff > size || header->e_shoff % _Alignof(Elf64_Shdr) ||
         header->e_shnum > (size - header->e_shoff) / sizeof(Elf64_Shdr)) {
         return fail(error, error_size, "AOT section table is invalid");
     }
@@ -107,6 +107,27 @@ static int module_inspect_memory(const unsigned char *file, size_t size,
     return 0;
 }
 
+static GMappedFile *module_map_fd(int fd, char *error, size_t error_size)
+{
+    struct stat status;
+    if (fstat(fd, &status) || status.st_size < (off_t)sizeof(Elf64_Ehdr)) {
+        fail(error, error_size, "cannot stat AOT ELF");
+        return NULL;
+    }
+    if (!S_ISREG(status.st_mode) || (status.st_mode & (S_IWGRP | S_IWOTH))) {
+        fail(error, error_size, "AOT ELF permissions are unsafe");
+        return NULL;
+    }
+    GError *mapping_error = NULL;
+    GMappedFile *mapping = g_mapped_file_new_from_fd(fd, FALSE, &mapping_error);
+    if (!mapping) {
+        fail(error, error_size, "cannot map AOT module: %s",
+             mapping_error ? mapping_error->message : "unknown error");
+        g_clear_error(&mapping_error);
+    }
+    return mapping;
+}
+
 static GMappedFile *module_map(const char *path, char *error, size_t error_size)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -114,25 +135,8 @@ static GMappedFile *module_map(const char *path, char *error, size_t error_size)
         fail(error, error_size, "cannot open AOT module: %s", strerror(errno));
         return NULL;
     }
-    struct stat status;
-    if (fstat(fd, &status) || status.st_size < (off_t)sizeof(Elf64_Ehdr)) {
-        close(fd);
-        fail(error, error_size, "cannot stat AOT ELF");
-        return NULL;
-    }
-    if (!S_ISREG(status.st_mode) || (status.st_mode & (S_IWGRP | S_IWOTH))) {
-        close(fd);
-        fail(error, error_size, "AOT ELF permissions are unsafe");
-        return NULL;
-    }
-    GError *mapping_error = NULL;
-    GMappedFile *mapping = g_mapped_file_new_from_fd(fd, FALSE, &mapping_error);
+    GMappedFile *mapping = module_map_fd(fd, error, error_size);
     close(fd);
-    if (!mapping) {
-        fail(error, error_size, "cannot map AOT module: %s",
-             mapping_error ? mapping_error->message : "unknown error");
-        g_clear_error(&mapping_error);
-    }
     return mapping;
 }
 
@@ -199,12 +203,10 @@ static int module_tb_key_compare(const LatAotTbV2 *a, const LatAotTbV2 *b)
 
 /* Aggregate module coverage is not a bounded compiler request. Keep the
  * validated sorted table mapped instead of exporting every key to a TB set. */
-static int module_tb_view_open(const char *path, LatAotModuleInfoV2 *info,
-                               ModuleTbView *view,
-                               char *error, size_t error_size)
+static int module_tb_view_init(GMappedFile *mapping, LatAotModuleInfoV2 *info,
+                               ModuleTbView *view, char *error, size_t error_size)
 {
     memset(view, 0, sizeof(*view));
-    GMappedFile *mapping = module_map(path, error, error_size);
     if (!mapping) {
         return -1;
     }
@@ -244,6 +246,140 @@ failed:
     g_mapped_file_unref(mapping);
     memset(view, 0, sizeof(*view));
     return -1;
+}
+
+static int module_tb_view_open(const char *path, LatAotModuleInfoV2 *info,
+                               ModuleTbView *view, char *error, size_t error_size)
+{
+    return module_tb_view_init(module_map(path, error, error_size),
+                               info, view, error, error_size);
+}
+
+static const Elf64_Shdr *metadata_section(const unsigned char *file, size_t size,
+                                         const char *name)
+{
+    const Elf64_Ehdr *header = (const void *)file;
+    const Elf64_Shdr *sections = (const void *)(file + header->e_shoff);
+    const Elf64_Shdr *names = &sections[header->e_shstrndx];
+    const char *strings = (const void *)(file + names->sh_offset);
+    const Elf64_Shdr *found = NULL;
+    for (size_t i = 0; i < header->e_shnum; i++) {
+        const Elf64_Shdr *section = &sections[i];
+        if (section->sh_name >= names->sh_size ||
+            !memchr(strings + section->sh_name, 0,
+                    names->sh_size - section->sh_name)) {
+            return NULL;
+        }
+        if (strcmp(strings + section->sh_name, name)) continue;
+        if (found || section->sh_type != SHT_PROGBITS || section->sh_flags ||
+            section->sh_offset > size || section->sh_size > size - section->sh_offset) {
+            return NULL;
+        }
+        found = section;
+    }
+    return found;
+}
+
+int lat_aot_v2_module_inspect_single_fd(
+    int fd, const LatAotExpectedV2 *expected, const uint8_t module_sha256[32],
+    const uint8_t config_sha256[32], uint64_t sequence,
+    LatAotModuleInfoV2 *info, LatTbKeySet *published,
+    char *error, size_t error_size)
+{
+    if (!expected || !module_sha256 || !config_sha256 || !sequence || !info || !published) {
+        return fail(error, error_size, "invalid single-generation module arguments");
+    }
+    *published = (LatTbKeySet){0};
+    ModuleTbView actual;
+    if (module_tb_view_init(module_map_fd(fd, error, error_size), info, &actual,
+                            error, error_size)) {
+        return -1;
+    }
+    int result = -1;
+    const unsigned char *file = (const void *)g_mapped_file_get_contents(actual.mapping);
+    size_t size = g_mapped_file_get_length(actual.mapping);
+    if (memcmp(info->note.source_sha256, expected->source_sha256, 32) ||
+        memcmp(info->note.codegen_id, expected->codegen_id, 32) ||
+        (info->note.required_features & ~expected->available_features)) {
+        fail(error, error_size, "single-generation module identity mismatch");
+        goto out;
+    }
+    uint8_t digest[32];
+    gsize length = sizeof(digest);
+    GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+    for (size_t offset = 0; offset < size;) {
+        size_t chunk = MIN(size - offset, 1024 * 1024);
+        g_checksum_update(sum, file + offset, chunk);
+        offset += chunk;
+    }
+    g_checksum_get_digest(sum, digest, &length);
+    g_checksum_free(sum);
+    if (memcmp(digest, module_sha256, sizeof(digest))) {
+        fail(error, error_size, "single-generation module digest mismatch");
+        goto out;
+    }
+
+    const Elf64_Shdr *config = metadata_section(file, size, LAT_SINGLE_CONFIG_SECTION);
+    if (!config || config->sh_size != 32 ||
+        memcmp(file + config->sh_offset, config_sha256, 32)) {
+        fail(error, error_size, "single-generation module configuration mismatch");
+        goto out;
+    }
+    const Elf64_Shdr *request = metadata_section(file, size, LAT_SINGLE_REQUEST_SECTION);
+    LatTbKeyFileHeader keys;
+    if (!request || request->sh_size < sizeof(keys)) {
+        fail(error, error_size, "single-generation request section is invalid");
+        goto out;
+    }
+    memcpy(&keys, file + request->sh_offset, sizeof(keys));
+    if (memcmp(keys.magic, LAT_TB_KEY_SET_MAGIC, sizeof(keys.magic)) ||
+        keys.version != LAT_TB_KEY_SET_VERSION || keys.header_size != sizeof(keys) ||
+        memcmp(keys.source_sha256, expected->source_sha256, 32) ||
+        keys.sequence != sequence || keys.record_count > LAT_AOT_V2_TBSET_RECORD_LIMIT ||
+        request->sh_size != sizeof(keys) + keys.record_count * sizeof(LatTbKey)) {
+        fail(error, error_size, "single-generation request header is invalid");
+        goto out;
+    }
+    const unsigned char *records = file + request->sh_offset + sizeof(keys);
+    size_t j = 0;
+    uint64_t previous = 0;
+    for (size_t i = 0; i < keys.record_count; i++) {
+        LatTbKey key;
+        memcpy(&key, records + i * sizeof(key), sizeof(key));
+        if (key.reserved || key.flags != (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL) ||
+            (i && key.guest_rva <= previous)) {
+            fail(error, error_size, "single-generation request keys are invalid or unordered");
+            goto out;
+        }
+        LatAotTbV2 tb = {0};
+        while (j < actual.count) {
+            module_tb_at(&actual, j, &tb);
+            if (tb.guest_rva >= key.guest_rva) break;
+            j++;
+        }
+        if (j == actual.count || tb.guest_rva != key.guest_rva ||
+            !tb.host_size || tb.host_offset >= info->text_size ||
+            tb.host_size > info->text_size - tb.host_offset) {
+            fail(error, error_size, "single-generation requested TB is absent from module");
+            goto out;
+        }
+        previous = key.guest_rva;
+    }
+    published->keys = keys.record_count ? g_try_new(LatTbKey, keys.record_count) : NULL;
+    if (keys.record_count && !published->keys) {
+        fail(error, error_size, "cannot allocate published request keys");
+        goto out;
+    }
+    published->count = keys.record_count;
+    published->sequence = sequence;
+    memcpy(published->source_sha256, keys.source_sha256, 32);
+    if (published->count) {
+        memcpy(published->keys, records, published->count * sizeof(*published->keys));
+    }
+    result = 0;
+out:
+    g_mapped_file_unref(actual.mapping);
+    return result;
 }
 
 int lat_aot_v2_module_read_tbset_file(

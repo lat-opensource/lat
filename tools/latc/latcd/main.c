@@ -6,6 +6,7 @@
 #include "lat-aot-v2.h"
 #include "lat-translation-config.h"
 #include "lat-tb-key-set.h"
+#include "lat-single-current.h"
 #include "latc-build-id.h"
 #include "module-inspect.h"
 #include "pe-image.h"
@@ -14,6 +15,7 @@
 #include "config-host.h"
 
 #include <dlfcn.h>
+#include <dirent.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -231,6 +233,7 @@ typedef struct LatcdSourceState {
     uint64_t single_generation_sequence;
     bool single_generation_frozen;
     bool single_generation_complete;
+    bool single_generation_needs_configured_request;
 } LatcdSourceState;
 
 typedef struct LatcdSessionParticipant {
@@ -328,6 +331,7 @@ typedef struct LatcdFlushRequest {
 
 typedef struct LatcdPrecompileRequest {
     const LatcdConfig *config;
+    LatcdService *service;
     int client_fd;
     int source_fd;
     uint64_t request_id;
@@ -4075,6 +4079,23 @@ static int process_request(const LatcdConfig *config, int source_fd,
         response->status = LATCD_STATUS_BAD_SOURCE;
         goto out;
     }
+    if (single_generation_enabled()) {
+        int dir = open(config->cache_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (dir < 0) {
+            response->status = LATCD_STATUS_IO_ERROR;
+            fail(error, sizeof(error), "cannot inspect single-generation cache: %s",
+                 strerror(errno));
+            goto out;
+        }
+        LatSingleCurrent current;
+        int found = !lat_single_current_read(dir, response->source_sha256, &current);
+        close(dir);
+        if (found) {
+            response->status = LATCD_STATUS_INVALID_MODULE;
+            fail(error, sizeof(error), "single-generation cache requires effective configuration");
+            goto out;
+        }
+    }
     publish_source_identity(config, &identity, response->source_sha256);
     if (tbset_fd >= 0 && snapshot_tbset(
             tbset_fd, snapshot, temporary_dir, response->source_sha256,
@@ -5340,6 +5361,66 @@ static void load_persisted_source_states(LatcdService *service)
     g_free(directory);
 }
 
+static void load_single_generation_currents(LatcdService *service)
+{
+    if (!service->single_generation) return;
+    uint8_t build[32];
+    if (strlen(LATC_BUILD_ID) != 64 || hex_digest(LATC_BUILD_ID, build)) return;
+    int directory = open(service->config->cache_dir,
+                         O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (directory < 0) return;
+    DIR *entries = fdopendir(directory);
+    if (!entries) {
+        close(directory);
+        return;
+    }
+    LatAotExpectedV2 expected = {
+        .available_features = LAT_AOT_FEATURE_LBT | LAT_AOT_FEATURE_LSX |
+                              LAT_AOT_FEATURE_LASX,
+    };
+    expected_codegen_id(expected.codegen_id);
+    const struct dirent *entry;
+    while ((entry = readdir(entries))) {
+        const char *name = entry->d_name;
+        if (strlen(name) != 72 || strcmp(name + 64, ".current")) continue;
+        if (hex_digest(name, expected.source_sha256)) continue;
+        char source[65];
+        digest_hex(expected.source_sha256, source);
+        if (memcmp(source, name, 64)) continue;
+        LatSingleCurrent current;
+        if (lat_single_current_read(directory, expected.source_sha256, &current)) continue;
+        LatcdSourceState *state = source_state_locked(service, source);
+        /* Requests without an effective configuration cannot claim or replace v4. */
+        state->single_generation_needs_configured_request = true;
+        if (memcmp(build, current.build_id, sizeof(build))) continue;
+        int fd = lat_single_current_open_module(directory, expected.source_sha256, &current);
+        if (fd < 0) continue;
+        LatAotModuleInfoV2 info;
+        LatTbKeySet requests = {0};
+        int valid = !lat_aot_v2_module_inspect_single_fd(fd, &expected,
+            current.module_sha256, current.config_sha256, current.sequence,
+            &info, &requests, NULL, 0);
+        close(fd);
+        lat_tb_key_set_destroy(&requests);
+        if (!valid) continue;
+        state->single_generation_complete = true;
+        state->single_generation_sequence = current.sequence;
+        state->published_sequence = current.sequence;
+        state->accepted_sequence = current.sequence;
+        state->runtime_accepted_sequence = current.sequence;
+        state->failed_sequence = 0;
+        service->next_sequence = MAX(service->next_sequence, current.sequence);
+    }
+    closedir(entries);
+}
+
+static bool source_requires_configured_request_locked(
+    const LatcdService *service, const char source[65])
+{
+    const LatcdSourceState *state = g_hash_table_lookup(service->source_states, source);
+    return state && state->single_generation_needs_configured_request;
+}
+
 static char *reuse_known_source(LatcdService *service, int source_fd,
                                 const char *temporary_dir,
                                 uint8_t digest[32], struct stat *identity)
@@ -5507,6 +5588,23 @@ static int service_queue_request(LatcdService *service, int source_fd,
         g_free(temporary_dir);
         return -1;
     }
+    char source_key[65];
+    digest_hex(response->source_sha256, source_key);
+    if (service->single_generation) {
+        pthread_mutex_lock(&service->lock);
+        bool needs_config = source_requires_configured_request_locked(service, source_key);
+        pthread_mutex_unlock(&service->lock);
+        if (needs_config) {
+            response->status = LATCD_STATUS_INVALID_MODULE;
+            g_strlcpy(response->message,
+                      "single-generation cache requires effective configuration",
+                      sizeof(response->message));
+            unlink(snapshot);
+            g_free(snapshot);
+            g_free(temporary_dir);
+            return -1;
+        }
+    }
     if (!source_reused) {
         publish_source_identity(service->config, &identity,
                                 response->source_sha256);
@@ -5523,8 +5621,6 @@ static int service_queue_request(LatcdService *service, int source_fd,
         g_free(temporary_dir);
         return -1;
     }
-    char source_key[65];
-    digest_hex(response->source_sha256, source_key);
     bool request_counted = false;
     if (service->single_generation) {
         pthread_mutex_lock(&service->lock);
@@ -6408,7 +6504,19 @@ static void precompile_request_worker(gpointer data, gpointer user_data)
         g_free(guest);
         guest = NULL;
     }
-    if (guest) {
+    bool needs_config = false;
+    if (guest && work->service->single_generation) {
+        char source[65];
+        digest_hex(response.source_sha256, source);
+        pthread_mutex_lock(&work->service->lock);
+        needs_config = source_requires_configured_request_locked(work->service, source);
+        pthread_mutex_unlock(&work->service->lock);
+    }
+    if (needs_config) {
+        response.status = LATCD_STATUS_INVALID_MODULE;
+        g_strlcpy(response.message, "single-generation cache requires effective configuration",
+                  sizeof(response.message));
+    } else if (guest) {
         char *executable = g_file_read_link("/proc/self/exe", NULL);
         char jobs[16];
         snprintf(jobs, sizeof(jobs), "%u",
@@ -6670,6 +6778,7 @@ static int run_service(const LatcdConfig *config)
         .exclusive_worker = UINT32_MAX,
     };
     load_persisted_source_states(&service);
+    load_single_generation_currents(&service);
     LatcdWorker *worker_args = g_new0(LatcdWorker, config->workers);
     uint32_t started_workers = 0;
     for (; started_workers < config->workers; started_workers++) {
@@ -6915,6 +7024,7 @@ static int run_service(const LatcdConfig *config)
             if (work) {
                 *work = (LatcdPrecompileRequest) {
                     .config = config,
+                    .service = &service,
                     .client_fd = client,
                     .source_fd = source,
                     .request_id = request.request_id,

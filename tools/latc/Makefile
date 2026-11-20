@@ -112,6 +112,7 @@ $(BUILD)/latc: $(BUILD)/compiler/latc.o $(BUILD)/compiler/tbset.o $(BUILD)/compi
 $(BUILD)/latcd/latcd: $(BUILD)/latcd/main.o $(BUILD)/latcd/protocol.o \
 		$(BUILD)/latcd/precompile.o \
 		$(BUILD)/aot-v2/runtime/pe-image.o \
+		$(BUILD)/aot-v2/common/single-current.o \
 		$(BUILD)/latcd/journal-store.o $(BUILD)/aot-v2/common/key-journal.o \
 		$(BUILD)/aot-v2/common/translation-config.o \
 		$(BUILD)/aot-v2/common/tb-key-set.o \
@@ -482,6 +483,7 @@ $(BUILD)/tests/test-native-migration-v12 \
 	TMPDIR="$${TMPDIR:-$$HOME/tmp}" $(BUILD)/tests/test-auto-config
 	$(BUILD)/tests/test-precompile
 	$(BUILD)/tests/test-translation-config
+	$(BUILD)/tests/test-single-current
 	$(BUILD)/tests/test-aot-v2-guest-elf-map \
 	  $(BUILD)/tests/x86-pie-exit42 $(BUILD)/tests/x86-pie-exit42 \
 	  $(BUILD)/tests/x86-exit42
@@ -729,6 +731,10 @@ $(BUILD)/tests/test-latcd-coverage: aot-v2/tests/test-latcd-coverage.c \
 
 $(BUILD)/tests/test-latcd-coverage: latcd/main.c aot-v2/tests/test-module-coverage.c \
 		aot-v2/tests/pe-fixture.h
+
+$(BUILD)/tests/test-journal-store $(BUILD)/tests/test-latcd-channel \
+$(BUILD)/tests/test-latcd-session $(BUILD)/tests/test-latcd-coverage: \
+		$(BUILD)/aot-v2/common/single-current.o
 
 $(BUILD)/tests/test-module-coverage: aot-v2/tests/test-module-coverage.c \
 		aot-v2/tests/elf-fixture.c $(BUILD)/aot-v2/compiler/module-inspect.o \
@@ -1380,6 +1386,13 @@ $(BUILD)/tests/test-auto-config: aot-v2/tests/test-auto-config.c \
 
 $(BUILD)/tests/test-translation-config: aot-v2/tests/test-translation-config.c \
 		aot-v2/common/translation-config.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+test: $(BUILD)/tests/test-single-current
+
+$(BUILD)/tests/test-single-current: aot-v2/tests/test-single-current.c \
+		aot-v2/common/single-current.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 

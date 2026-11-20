@@ -125,6 +125,114 @@ int coverage_dlclose(void *handle) { (void)handle; return 0; }
 #include "test-module-coverage.c"
 #undef main
 
+static void test_two_file_recovery(void)
+{
+    g_autofree char *cache = g_dir_make_tmp("latcd-two-file-XXXXXX", NULL);
+    g_assert_nonnull(cache);
+    g_autofree char *guest = g_build_filename(cache, "source", NULL);
+    g_autofree char *temporary = g_build_filename(cache, ".tmp", NULL);
+    unsigned char x86[LAT_AOT_TEST_FILE_SIZE] = {0};
+    lat_aot_test_build_elf(x86);
+    ((Elf64_Ehdr *)(void *)x86)->e_machine = EM_X86_64;
+    g_assert_true(g_file_set_contents(guest, (const char *)x86, sizeof(x86), NULL));
+    g_assert_cmpint(g_mkdir(temporary, 0700), ==, 0);
+    int source_fd = open(guest, O_RDONLY | O_CLOEXEC);
+    g_assert_cmpint(source_fd, >=, 0);
+    uint8_t digest[32];
+    g_assert_cmpint(hash_source(source_fd, sizeof(x86), digest, NULL, 0), ==, 0);
+    char source[65];
+    digest_hex(digest, source);
+    LatSingleCurrent current = {.sequence = 71};
+    g_assert_cmpint(hex_digest(LATC_BUILD_ID, current.build_id), ==, 0);
+    memset(current.config_sha256, 0x53, 32);
+    snprintf(current.module, sizeof(current.module), "%s-%s.so", source, source);
+    g_autofree char *module = g_build_filename(cache, current.module, NULL);
+    g_autofree char *manifest = g_strdup_printf("%s/%s.current", cache, source);
+    LatAotTbV2 tb = {.guest_rva = 0x400, .host_size = 4, .flags = 3};
+    gsize size;
+    g_autofree char *data = single_module_data(module, &size, &tb, 1);
+    LatAotNoteV2 *note = (void *)(data + LAT_AOT_TEST_NOTE_OFFSET + 16);
+    memcpy(note->source_sha256, digest, 32);
+    expected_codegen_id(note->codegen_id);
+    LatTbKeyFileHeader *keys = (void *)(data + 0xd00);
+    *keys = (LatTbKeyFileHeader){.magic = LAT_TB_KEY_SET_MAGIC,
+        .version = LAT_TB_KEY_SET_VERSION, .header_size = sizeof(*keys),
+        .record_count = 1, .sequence = current.sequence};
+    memcpy(keys->source_sha256, digest, 32);
+    *(LatTbKey *)(keys + 1) = (LatTbKey){.guest_rva = tb.guest_rva, .flags = tb.flags};
+    memcpy(data + 0xe00, current.config_sha256, sizeof(current.config_sha256));
+    g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
+    g_checksum_update(sum, (const unsigned char *)data, size);
+    gsize hash_size = 32;
+    g_checksum_get_digest(sum, current.module_sha256, &hash_size);
+    g_assert_true(g_file_set_contents(module, data, size, NULL));
+    g_assert_cmpint(g_chmod(module, 0444), ==, 0);
+    LatcdConfig config = {.cache_dir = cache, .x86_rootfs = cache,
+                          .max_input = sizeof(x86)};
+    for (unsigned i = 0; i < 3; i++) {
+        if (i == 2) current.module_sha256[0] ^= 1;
+        g_autofree char *text = lat_single_current_encode(digest, &current);
+        g_assert_nonnull(text);
+        g_assert_true(g_file_set_contents(manifest, text, -1, NULL));
+        g_assert_cmpint(g_chmod(manifest, 0444), ==, 0);
+        LatcdService service = {.config = &config, .single_generation = i != 0,
+            .lock = PTHREAD_MUTEX_INITIALIZER,
+            .source_states = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free)};
+        load_persisted_source_states(&service);
+        load_single_generation_currents(&service);
+        LatcdSourceState *state = g_hash_table_lookup(service.source_states, source);
+        if (!i) {
+            g_assert_null(state);
+        } else {
+            g_assert_nonnull(state);
+            g_assert_true(state->single_generation_needs_configured_request);
+            g_assert_cmpuint(state->single_generation_complete, ==, i == 1);
+        }
+        g_assert_cmpuint(service.next_sequence, ==, i == 1 ? current.sequence : 0);
+        if (i == 1) {
+            g_assert_cmpuint(state->accepted_sequence, ==, 71);
+            g_assert_cmpuint(state->runtime_accepted_sequence, ==, 71);
+            g_assert_cmpuint(state->published_sequence, ==, 71);
+        }
+        if (i) {
+            LatcdRequestV2 request = {.operation = LATCD_OP_SUBMIT_KEYS, .request_id = 1};
+            LatcdResponseV2 response;
+            g_assert_cmpint(service_queue_request(&service, source_fd, -1,
+                                                  &request, &response), ==, -1);
+            g_assert_cmpuint(response.status, ==, LATCD_STATUS_INVALID_MODULE);
+            g_assert_cmpuint(response.published_sequence, ==, 0);
+            if (single_generation_enabled()) {
+                response_init(&response, 3);
+                g_assert_cmpint(process_request(&config, source_fd, -1, false,
+                                                &response), ==, -1);
+                g_assert_cmpuint(response.status, ==, LATCD_STATUS_INVALID_MODULE);
+                g_assert_cmpuint(response.published_sequence, ==, 0);
+            }
+            int sockets[2];
+            g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), ==, 0);
+            int worker_fd = dup(source_fd);
+            g_assert_cmpint(worker_fd, >=, 0);
+            LatcdPrecompileRequest *work = g_new(LatcdPrecompileRequest, 1);
+            *work = (LatcdPrecompileRequest){.config = &config, .service = &service,
+                .source_fd = worker_fd, .client_fd = sockets[0], .request_id = 2};
+            atomic_fetch_add(&active_precompiles, 1);
+            precompile_request_worker(work, NULL);
+            g_assert_cmpint(latcd_receive_response(sockets[1], &response, NULL, 0), ==, 0);
+            g_assert_cmpuint(response.status, ==, LATCD_STATUS_INVALID_MODULE);
+            g_assert_cmpuint(response.published_sequence, ==, 0);
+            close(sockets[1]);
+        }
+        pthread_mutex_destroy(&service.lock);
+        g_hash_table_destroy(service.source_states);
+        g_assert_cmpint(g_unlink(manifest), ==, 0);
+    }
+    close(source_fd);
+    g_assert_cmpint(g_unlink(guest), ==, 0);
+    g_assert_cmpint(g_rmdir(temporary), ==, 0);
+    g_assert_cmpint(g_unlink(module), ==, 0);
+    g_assert_cmpint(g_rmdir(cache), ==, 0);
+}
+
 static void daemon_fixture(const char *path, const LatAotTbV2 *keys, size_t count)
 {
     write_module(path, keys, count, 0);
@@ -902,6 +1010,7 @@ int main(int argc, char **argv)
     }
     test_pe_snapshots();
     test_compressed_native_storage();
+    test_two_file_recovery();
     test_publish_snapshot_compression(argv[0]);
     test_publication_cleanup();
     char error[256] = {0}, hex[65];

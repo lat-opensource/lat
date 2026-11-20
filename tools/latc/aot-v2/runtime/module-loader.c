@@ -226,22 +226,17 @@ static int descriptor_matches_note(const LatAotModuleV2 *descriptor,
     return 0;
 }
 
-int lat_aot_v2_module_open(const char *path,
-                           const LatAotExpectedV2 *expected,
-                           LatAotLoadedModuleV2 *module,
-                           char *error, size_t error_size)
+int lat_aot_v2_module_open_fd(int fd, const LatAotExpectedV2 *expected,
+                             LatAotLoadedModuleV2 *module,
+                             char *error, size_t error_size)
 {
-    if (!path || !expected || !module) {
+    if (fd < 0 || !expected || !module) {
+        if (fd >= 0) close(fd);
         errno = EINVAL;
         return fail(error, error_size, "invalid AOT module arguments");
     }
     memset(module, 0, sizeof(*module));
     module->backing_fd = -1;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        return fail(error, error_size, "cannot open AOT module: %s",
-                    strerror(errno));
-    }
     LatAotNoteV2 note;
     if (lat_aot_v2_elf_validate_fd(fd, expected, &note,
                                    error, error_size)) {
@@ -323,4 +318,23 @@ const LatAotPeConfigV2 *lat_aot_v2_module_pe_config(
         }
     }
     return NULL;
+}
+
+int lat_aot_v2_module_open(const char *path,
+                           const LatAotExpectedV2 *expected,
+                           LatAotLoadedModuleV2 *module,
+                           char *error, size_t error_size)
+{
+    if (!path || !expected || !module) {
+        errno = EINVAL;
+        return fail(error, error_size, "invalid AOT module arguments");
+    }
+    memset(module, 0, sizeof(*module));
+    module->backing_fd = -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        return fail(error, error_size, "cannot open AOT module: %s",
+                    strerror(errno));
+    }
+    return lat_aot_v2_module_open_fd(fd, expected, module, error, error_size);
 }
