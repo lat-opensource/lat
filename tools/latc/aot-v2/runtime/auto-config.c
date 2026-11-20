@@ -26,10 +26,10 @@
 #define LAT_AOT_SYSTEM_SOCKET "/run/lat-aot-v2/latcd.sock"
 #endif
 
-static char *mode, *cache, *socket_path, *module, *autostart;
+static char *mode, *cache, *socket_path, *module, *autostart, *read_only_mode;
 static char *state, *daemon_path, *compiler_path, *runner_path, *runtime_path;
 static char *managed_socket_path;
-static bool enabled, managed, can_start;
+static bool enabled, managed, can_start, read_only;
 static int64_t retry_after;
 
 static bool cache_identity(uint8_t digest[32]);
@@ -43,6 +43,7 @@ bool lat_aot_config_option(const char *key, const char *value)
     else if (!strcmp(key, "LATX_AOT_V2_LATCD_SOCKET")) slot = &socket_path;
     else if (!strcmp(key, "LATX_AOT_V2_MODULE")) slot = &module;
     else if (!strcmp(key, "LATX_AOT_V2_AUTOSTART")) slot = &autostart;
+    else if (!strcmp(key, "LATX_AOT_V2_SINGLE_GEN_READ_ONLY")) slot = &read_only_mode;
     if (!slot) return false;
     g_free(*slot);
     *slot = g_strdup(value);
@@ -99,7 +100,7 @@ void lat_aot_config_environment(void)
 {
     const char *keys[] = { "LATX_AOT_V2", "LATX_AOT_V2_CACHE_DIR",
         "LATX_AOT_V2_LATCD_SOCKET", "LATX_AOT_V2_MODULE",
-        "LATX_AOT_V2_AUTOSTART", NULL };
+        "LATX_AOT_V2_AUTOSTART", "LATX_AOT_V2_SINGLE_GEN_READ_ONLY", NULL };
     for (int i = 0; keys[i]; i++) {
         const char *value = getenv(keys[i]);
         if (value) lat_aot_config_option(keys[i], value);
@@ -114,7 +115,16 @@ int lat_aot_config_select(int *legacy, bool explicit_legacy, bool *selected,
         snprintf(error, error_size, "AOT v2 enable/autostart values must be 0 or 1");
         return -1;
     }
-    *selected = mode ? !strcmp(mode, "1") :
+    if (read_only_mode && strcmp(read_only_mode, "0") && strcmp(read_only_mode, "1")) {
+        snprintf(error, error_size, "LATX_AOT_V2_SINGLE_GEN_READ_ONLY must be 0 or 1");
+        return -1;
+    }
+    bool offline = read_only_mode && !strcmp(read_only_mode, "1");
+    if (offline && ((mode && !strcmp(mode, "0")) || (module && *module))) {
+        snprintf(error, error_size, "single-generation read-only mode requires AOT v2 cache loading");
+        return -1;
+    }
+    *selected = mode ? !strcmp(mode, "1") : offline ||
         ((cache && *cache) || (socket_path && *socket_path) || (module && *module));
     if (!*selected) return 0;
     if (explicit_legacy && *legacy) {
@@ -135,6 +145,36 @@ int lat_aot_config_init(int *legacy, bool explicit_legacy, const char *bindir,
     if (!enabled) return 0;
     if (getauxval(AT_SECURE) || getuid() != geteuid() || getgid() != getegid()) {
         enabled = false;
+        return 0;
+    }
+    read_only = read_only_mode && !strcmp(read_only_mode, "1");
+    if (read_only) {
+        if (getenv("LATX_AOT_V2_COLLECT_ONLY") || getenv("LATC_STRICT_AOT_COLLECT")) {
+            snprintf(error, error_size, "single-generation read-only mode cannot collect keys");
+            return -1;
+        }
+        if (!cache || !*cache) {
+            const char *home = getenv("HOME");
+            if (!home || home[0] != '/') {
+                struct passwd *pw = getpwuid(geteuid());
+                home = pw ? pw->pw_dir : NULL;
+            }
+            if (!home || home[0] != '/' || (socket_path && *socket_path)) {
+                snprintf(error, error_size, "single-generation read-only mode requires a cache directory");
+                return -1;
+            }
+            char *root = xdg_path("XDG_CACHE_HOME", home, ".cache");
+            g_free(cache);
+            cache = g_build_filename(root, "lat-aot-v2", LATC_BUILD_ID, "live", NULL);
+            g_free(root);
+        }
+        if (!g_path_is_absolute(cache)) {
+            char *cwd = g_get_current_dir();
+            char *absolute_cache = g_build_filename(cwd, cache, NULL);
+            g_free(cwd);
+            g_free(cache);
+            cache = absolute_cache;
+        }
         return 0;
     }
     managed = !(socket_path && *socket_path) && !(module && *module);
@@ -205,8 +245,9 @@ int lat_aot_config_init(int *legacy, bool explicit_legacy, const char *bindir,
 }
 
 const char *lat_aot_cache_path(void) { return enabled ? cache : NULL; }
-const char *lat_aot_socket_path(void) { return enabled ? socket_path : NULL; }
+const char *lat_aot_socket_path(void) { return enabled && !read_only ? socket_path : NULL; }
 const char *lat_aot_module_path(void) { return enabled ? module : NULL; }
+bool lat_aot_read_only(void) { return enabled && read_only; }
 
 static bool cache_identity(uint8_t digest[32])
 {
@@ -253,7 +294,7 @@ int lat_aot_open_channel(char *error, size_t error_size)
 
 bool lat_aot_ensure_daemon(void)
 {
-    if (!enabled || !socket_path) return false;
+    if (!lat_aot_socket_path()) return false;
     if (!managed) return hello();
     if (retry_after > g_get_monotonic_time()) return false;
     if (hello()) return true;

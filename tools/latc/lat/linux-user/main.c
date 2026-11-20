@@ -1691,9 +1691,6 @@ int main(int argc, char **argv, char **envp)
 #endif
     }
 
-#ifdef CONFIG_LATX
-    latc_aot_v2_consume_environment();
-#endif
     int latc_bundle = latc_bundle_inject_argv(&argc, &argv);
     if (latc_bundle < 0) {
         fprintf(stderr, "latc: invalid embedded guest: %s\n", strerror(errno));
@@ -1769,7 +1766,7 @@ int main(int argc, char **argv, char **envp)
         "LATX_AOT_V2_TRACE_MISSES", "LATX_AOT_V2_PRECOMPILE",
         "LATX_AOT_V2_SESSION_ID", "LATX_AOT_V2_PARTICIPANT_ID",
         "LATX_AOT_V2_SESSION_HEARTBEAT_MS", "LATX_AOT_V2_TRACE_SESSION",
-        "LATX_AOT_V2_DEFER_WORKERS", NULL,
+        "LATX_AOT_V2_DEFER_WORKERS", "LATX_AOT_V2_SINGLE_GEN_READ_ONLY", NULL,
     };
     for (i = 0; lat_internal_environment[i]; i++) {
         (void)envlist_unsetenv(envlist, lat_internal_environment[i]);
@@ -1915,6 +1912,9 @@ int main(int argc, char **argv, char **envp)
     }
 #endif
 
+#ifdef CONFIG_LATX
+    latc_aot_v2_consume_environment();
+#endif
     /* Scan interp_prefix dir for replacement files. */
     init_paths(interp_prefix);
 

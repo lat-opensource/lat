@@ -149,6 +149,7 @@
 
 #include "qemu.h"
 #include "latc-aot-v2-runner.h"
+#include "auto-config.h"
 #include "latc-x86-syscall-abi.h"
 #ifdef TARGET_X86_64
 _Static_assert(sizeof(struct target_stat) == sizeof(LatcX86Stat),
@@ -16100,7 +16101,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 
             exec_envp = envp;
 #endif
-            if (x86_file) {
+            if (x86_file || lat_aot_read_only()) {
                 char **base_envp = exec_envp;
                 exec_envp = latc_aot_v2_prepare_exec_env(base_envp);
                 if (exec_envp != base_envp && base_envp != envp) {
@@ -16208,6 +16209,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             ret = -TARGET_EFAULT;
 
         execveat_end:
+            latc_aot_v2_release_exec_env(envp, exec_envp);
             unlock_user(p, arg2, 0);
             for (gp = guest_argp, q = argp; *q;
                   gp += sizeof(abi_ulong), q++) {
@@ -16237,7 +16239,6 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             g_free(prctl_mdwe_env);
             g_free(prctl_tsc_env);
 #endif
-            latc_aot_v2_release_exec_env(envp, exec_envp);
             g_free(envp);
         }
         return ret;
@@ -16344,7 +16345,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 
             exec_envp = envp;
 #endif
-            if (x86_file) {
+            if (x86_file || lat_aot_read_only()) {
                 char **base_envp = exec_envp;
                 exec_envp = latc_aot_v2_prepare_exec_env(base_envp);
                 if (exec_envp != base_envp && base_envp != envp) {
@@ -16488,6 +16489,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             ret = -TARGET_EFAULT;
 
         execve_end:
+            latc_aot_v2_release_exec_env(envp, exec_envp);
             unlock_user(p, arg1, 0);
             for (gp = guest_argp, q = argp; *q;
                   gp += sizeof(abi_ulong), q++) {
@@ -16515,7 +16517,6 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             g_free(prctl_mdwe_env);
             g_free(prctl_tsc_env);
 #endif
-            latc_aot_v2_release_exec_env(envp, exec_envp);
             g_free(envp);
         }
         return ret;

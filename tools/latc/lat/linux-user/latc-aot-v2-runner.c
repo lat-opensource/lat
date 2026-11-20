@@ -467,7 +467,7 @@ static void session_start_heartbeat_thread(void)
 
 static void session_initialize(void)
 {
-    if (!latc_aot_v2_mapping_enabled()) return;
+    if (lat_aot_read_only() || !latc_aot_v2_mapping_enabled()) return;
     pthread_mutex_lock(&session_state_lock);
     if (atomic_load_explicit(&session_active, memory_order_acquire)) {
         pthread_mutex_unlock(&session_state_lock);
@@ -575,8 +575,29 @@ static bool session_env_reserved(const char *entry)
     return false;
 }
 
+static bool read_only_env_reserved(const char *entry)
+{
+    return g_str_has_prefix(entry, "LATX_AOT_V2=") ||
+           g_str_has_prefix(entry, "LATX_AOT_V2_CACHE_DIR=") ||
+           g_str_has_prefix(entry, "LATX_AOT_V2_SINGLE_GEN_READ_ONLY=");
+}
+
 char **latc_aot_v2_prepare_exec_env(char **envp)
 {
+    if (lat_aot_read_only()) {
+        size_t count = 0;
+        while (envp && envp[count]) count++;
+        char **prepared = g_new0(char *, count + 4);
+        size_t used = 0;
+        for (size_t i = 0; i < count; i++) {
+            if (!read_only_env_reserved(envp[i])) prepared[used++] = envp[i];
+        }
+        prepared[used++] = g_strdup("LATX_AOT_V2=1");
+        prepared[used++] = g_strdup_printf("LATX_AOT_V2_CACHE_DIR=%s",
+                                           lat_aot_cache_path());
+        prepared[used++] = g_strdup("LATX_AOT_V2_SINGLE_GEN_READ_ONLY=1");
+        return prepared;
+    }
     if (!atomic_load_explicit(&session_active, memory_order_acquire)) {
         return envp;
     }
@@ -616,7 +637,10 @@ void latc_aot_v2_release_exec_env(char **original, char **prepared)
 {
     if (!prepared || prepared == original) return;
     for (size_t i = 0; prepared[i]; i++) {
-        if (session_env_reserved(prepared[i])) g_free(prepared[i]);
+        if (lat_aot_read_only() ? read_only_env_reserved(prepared[i]) :
+                                 session_env_reserved(prepared[i])) {
+            g_free(prepared[i]);
+        }
     }
     g_free(prepared);
 }
@@ -776,7 +800,8 @@ void latc_aot_v2_consume_environment(void)
     aot_v2_reject_miss = getenv("LATC_STRICT_AOT") != NULL;
     const char *collect_only = getenv("LATX_AOT_V2_COLLECT_ONLY");
     aot_v2_collect_only = collect_only && *collect_only;
-    key_journal_enabled = getenv("LATX_AOT_V2_KEY_JOURNAL") != NULL;
+    key_journal_enabled = !lat_aot_read_only() &&
+                          getenv("LATX_AOT_V2_KEY_JOURNAL") != NULL;
     cached_trace_tb_pc = getenv("LATC_TRACE_TB_PC");
     cached_trace_tb_mask = getenv("LATC_TRACE_TB_MASK");
     cached_trace_key = getenv("LATC_TRACE_KEY");
@@ -809,7 +834,7 @@ static _Atomic int submission_channel = -1;
 
 void latc_aot_v2_prepare_submission_channel(void)
 {
-    if (!latc_aot_v2_mapping_enabled() ||
+    if (lat_aot_read_only() || !latc_aot_v2_mapping_enabled() ||
         aot_v2_strict || aot_v2_reject_miss ||
         (getenv("LATC_STRICT_FILE_AOT") && !getenv("LATC_STRICT_AOT_COLLECT")) ||
         (getenv("LATC_STRICT_AOT_COLLECT") &&
@@ -2699,6 +2724,7 @@ static void *runtime_tbset_submission_thread(void *opaque)
 
 static void schedule_runtime_tbset_submission(void)
 {
+    if (lat_aot_read_only()) return;
 #ifndef CONFIG_LOONGARCH_NEW_WORLD
     /* Guest fork uses raw clone on the old-world ABI. Keep libc-owning
      * submission work on the guest thread so fork children cannot inherit a
@@ -2743,7 +2769,7 @@ void latc_aot_v2_start_deferred_submission(void)
 static bool precompile_enabled(void)
 {
     const char *value = getenv("LATX_AOT_V2_PRECOMPILE");
-    return value && !strcmp(value, "1");
+    return !lat_aot_read_only() && value && !strcmp(value, "1");
 }
 
 static int precompile_source(int source_fd, char *error, size_t error_size)
@@ -2823,7 +2849,8 @@ static void drain_mappings(void)
             break;
         }
         if (!elf_tracker) {
-            lat_guest_elf_set_cache_directory_v2(lat_aot_cache_path());
+            lat_guest_elf_set_cache_directory_v2(
+                lat_aot_read_only() ? NULL : lat_aot_cache_path());
             elf_tracker = lat_guest_elf_tracker_new_v2();
         }
         const LatGuestElfInfoV2 *info = NULL;
@@ -4111,6 +4138,10 @@ static int load_cached_modules(const uint8_t source_sha256[32],
         return -1;
     }
     if (aot_v2_collect_only) {
+        return 0;
+    }
+    if (lat_aot_read_only()) {
+        /* The online reader does not establish single-generation identity. */
         return 0;
     }
     LatAotV2RuntimeModule *module = find_runtime_module(source_sha256);

@@ -3,6 +3,7 @@
 #endif
 #include "auto-config.h"
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,9 @@ static void run_case(int number)
     unsetenv("LATX_AOT_V2_LATCD_SOCKET");
     unsetenv("LATX_AOT_V2_MODULE");
     unsetenv("LATX_AOT_V2_AUTOSTART");
+    unsetenv("LATX_AOT_V2_SINGLE_GEN_READ_ONLY");
+    unsetenv("LATX_AOT_V2_COLLECT_ONLY");
+    unsetenv("LATC_STRICT_AOT_COLLECT");
     int legacy = 1;
     bool explicit = false;
     if (number != 0) setenv("LATX_AOT_V2", "1", 1);
@@ -83,6 +87,47 @@ static void run_case(int number)
     }
 }
 
+static void run_read_only_case(int number, const char *home)
+{
+    unsetenv("LATX_AOT_V2");
+    unsetenv("LATX_AOT_V2_CACHE_DIR");
+    unsetenv("LATX_AOT_V2_LATCD_SOCKET");
+    unsetenv("LATX_AOT_V2_MODULE");
+    unsetenv("LATX_AOT_V2_COLLECT_ONLY");
+    unsetenv("LATC_STRICT_AOT_COLLECT");
+    setenv("LATX_AOT_V2_AUTOSTART", "1", 1);
+    setenv("LATX_AOT_V2_SINGLE_GEN_READ_ONLY", number == 5 ? "bad" : "1", 1);
+    if (number == 1) setenv("LATX_AOT_V2_CACHE_DIR", "/unused/cache", 1);
+    if (number == 1 || number == 3) {
+        setenv("LATX_AOT_V2_LATCD_SOCKET", "/unused/socket", 1);
+    }
+    if (number == 2) setenv("LATX_AOT_V2", "0", 1);
+    if (number == 4) setenv("LATX_AOT_V2_MODULE", "/unused/module.so", 1);
+    if (number == 6) setenv("LATX_AOT_V2_COLLECT_ONLY", "1", 1);
+    lat_aot_config_environment();
+    int legacy = 1;
+    char error[256];
+    int rc = lat_aot_config_init(&legacy, false, "/usr/bin", "/usr/lib",
+                                 error, sizeof(error));
+    assert((rc == 0) == (number < 2));
+    if (rc) return;
+    assert(!legacy && lat_aot_read_only());
+    assert(!lat_aot_socket_path() && !lat_aot_ensure_daemon());
+    assert(lat_aot_open_channel(error, sizeof(error)) < 0);
+    const char *cache = lat_aot_cache_path();
+    if (number == 0) {
+        assert(!strncmp(cache, home, strlen(home)));
+        assert(strstr(cache + strlen(home), "/.cache/lat-aot-v2/"));
+        assert(access(cache, F_OK) == -1 && errno == ENOENT);
+        char *state;
+        assert(asprintf(&state, "%s/.local", home) > 0);
+        assert(access(state, F_OK) == -1 && errno == ENOENT);
+        free(state);
+    } else {
+        assert(!strcmp(cache, "/unused/cache"));
+    }
+}
+
 int main(void)
 {
     const char *temporary = getenv("TMPDIR");
@@ -95,10 +140,14 @@ int main(void)
     unsetenv("XDG_CACHE_HOME");
     unsetenv("XDG_STATE_HOME");
     unsetenv("XDG_RUNTIME_DIR");
-    for (int i = 0; i < 12; i++) {
+    for (int i = 0; i < 19; i++) {
         pid_t child = fork();
         assert(child >= 0);
-        if (!child) { run_case(i); _exit(0); }
+        if (!child) {
+            if (i < 7) run_read_only_case(i, home);
+            else run_case(i - 7);
+            _exit(0);
+        }
         int status;
         assert(waitpid(child, &status, 0) == child);
         assert(WIFEXITED(status) && !WEXITSTATUS(status));

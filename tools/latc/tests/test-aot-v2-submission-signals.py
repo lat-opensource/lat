@@ -26,10 +26,11 @@ def main():
 static pthread_mutex_t submission_control_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t submission_control_cond = PTHREAD_COND_INITIALIZER;
 static uint64_t submission_generation;
-static bool submission_thread_started, deferred, fail_create;
+static bool submission_thread_started, deferred, fail_create, read_only;
 static unsigned int creates;
 static pthread_t created_thread;
 static sigset_t worker_mask;
+static bool lat_aot_read_only(void) { return read_only; }
 static bool rcu_atfork_child_is_deferred(void) { return deferred; }
 static void *runtime_tbset_submission_thread(void *arg)
 {
@@ -64,6 +65,11 @@ int main(void)
     sigemptyset(&parent);
     sigaddset(&parent, SIGUSR2);
     assert(pthread_sigmask(SIG_SETMASK, &parent, &original) == 0);
+    read_only = true;
+    schedule_runtime_tbset_submission();
+    assert(creates == 0 && !submission_thread_started && !submission_generation);
+    check_parent_mask(&parent);
+    read_only = false;
     deferred = true;
     schedule_runtime_tbset_submission();
     assert(creates == 0 && !submission_thread_started);
@@ -95,6 +101,10 @@ int main(void)
     old_world_checks = r'''
 int main(void)
 {
+    read_only = true;
+    schedule_runtime_tbset_submission();
+    assert(creates == 0 && !submission_thread_started && !submission_generation);
+    read_only = false;
     deferred = true;
     schedule_runtime_tbset_submission();
     assert(creates == 0 && !submission_thread_started);
