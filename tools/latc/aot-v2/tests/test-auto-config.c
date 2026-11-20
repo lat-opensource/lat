@@ -18,6 +18,7 @@ static void run_case(int number)
     unsetenv("LATX_AOT_V2_MODULE");
     unsetenv("LATX_AOT_V2_AUTOSTART");
     unsetenv("LATX_AOT_V2_SINGLE_GEN_READ_ONLY");
+    unsetenv("LATX_AOT_V2_SINGLE_GEN_COLD");
     unsetenv("LATX_AOT_V2_COLLECT_ONLY");
     unsetenv("LATC_STRICT_AOT_COLLECT");
     int legacy = 1;
@@ -96,6 +97,7 @@ static void run_read_only_case(int number, const char *home)
     unsetenv("LATX_AOT_V2_COLLECT_ONLY");
     unsetenv("LATC_STRICT_AOT_COLLECT");
     setenv("LATX_AOT_V2_AUTOSTART", "1", 1);
+    unsetenv("LATX_AOT_V2_SINGLE_GEN_COLD");
     setenv("LATX_AOT_V2_SINGLE_GEN_READ_ONLY", number == 5 ? "bad" : "1", 1);
     if (number == 1) setenv("LATX_AOT_V2_CACHE_DIR", "/unused/cache", 1);
     if (number == 1 || number == 3) {
@@ -128,6 +130,30 @@ static void run_read_only_case(int number, const char *home)
     }
 }
 
+static void run_cold_case(int number)
+{
+    unsetenv("LATX_AOT_V2");
+    unsetenv("LATX_AOT_V2_SINGLE_GEN_READ_ONLY");
+    unsetenv("LATX_AOT_V2_MODULE");
+    setenv("LATX_AOT_V2_SINGLE_GEN_COLD", number == 5 ? "bad" : "1", 1);
+    setenv("LATX_AOT_V2_CACHE_DIR", number == 1 ? "relative" : "/unused/cache", 1);
+    setenv("LATX_AOT_V2_LATCD_SOCKET", number == 2 ? "" : "/unused/socket", 1);
+    if (number == 3) setenv("LATX_AOT_V2_SINGLE_GEN_READ_ONLY", "1", 1);
+    if (number == 4) setenv("LATX_AOT_V2_MODULE", "/unused/module.so", 1);
+    if (number == 6) setenv("LATX_AOT_V2", "0", 1);
+    lat_aot_config_environment();
+    int legacy = 1;
+    char error[256];
+    int rc = lat_aot_config_init(&legacy, false, "/usr/bin", "/usr/lib",
+                                 error, sizeof(error));
+    assert((rc == 0) == (number == 0));
+    if (!rc) {
+        assert(!legacy && !lat_aot_read_only() && lat_aot_single_generation_cold());
+        assert(!strcmp(lat_aot_cache_path(), "/unused/cache"));
+        assert(!strcmp(lat_aot_socket_path(), "/unused/socket"));
+    }
+}
+
 int main(void)
 {
     const char *temporary = getenv("TMPDIR");
@@ -140,12 +166,13 @@ int main(void)
     unsetenv("XDG_CACHE_HOME");
     unsetenv("XDG_STATE_HOME");
     unsetenv("XDG_RUNTIME_DIR");
-    for (int i = 0; i < 19; i++) {
+    for (int i = 0; i < 26; i++) {
         pid_t child = fork();
         assert(child >= 0);
         if (!child) {
             if (i < 7) run_read_only_case(i, home);
-            else run_case(i - 7);
+            else if (i < 14) run_cold_case(i - 7);
+            else run_case(i - 14);
             _exit(0);
         }
         int status;

@@ -14,6 +14,7 @@ const char *lat_aot_cache_path(void);
 const char *lat_aot_socket_path(void);
 const char *lat_aot_module_path(void);
 bool lat_aot_read_only(void);
+bool lat_aot_single_generation_cold(void);
 bool lat_aot_ensure_daemon(void);
 int lat_aot_open_channel(char *error, size_t error_size);
 

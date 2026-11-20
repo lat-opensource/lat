@@ -27,9 +27,10 @@
 #endif
 
 static char *mode, *cache, *socket_path, *module, *autostart, *read_only_mode;
+static char *single_cold_mode;
 static char *state, *daemon_path, *compiler_path, *runner_path, *runtime_path;
 static char *managed_socket_path;
-static bool enabled, managed, can_start, read_only;
+static bool enabled, managed, can_start, read_only, single_cold;
 static int64_t retry_after;
 
 static bool cache_identity(uint8_t digest[32]);
@@ -44,6 +45,7 @@ bool lat_aot_config_option(const char *key, const char *value)
     else if (!strcmp(key, "LATX_AOT_V2_MODULE")) slot = &module;
     else if (!strcmp(key, "LATX_AOT_V2_AUTOSTART")) slot = &autostart;
     else if (!strcmp(key, "LATX_AOT_V2_SINGLE_GEN_READ_ONLY")) slot = &read_only_mode;
+    else if (!strcmp(key, "LATX_AOT_V2_SINGLE_GEN_COLD")) slot = &single_cold_mode;
     if (!slot) return false;
     g_free(*slot);
     *slot = g_strdup(value);
@@ -100,7 +102,8 @@ void lat_aot_config_environment(void)
 {
     const char *keys[] = { "LATX_AOT_V2", "LATX_AOT_V2_CACHE_DIR",
         "LATX_AOT_V2_LATCD_SOCKET", "LATX_AOT_V2_MODULE",
-        "LATX_AOT_V2_AUTOSTART", "LATX_AOT_V2_SINGLE_GEN_READ_ONLY", NULL };
+        "LATX_AOT_V2_AUTOSTART", "LATX_AOT_V2_SINGLE_GEN_READ_ONLY",
+        "LATX_AOT_V2_SINGLE_GEN_COLD", NULL };
     for (int i = 0; keys[i]; i++) {
         const char *value = getenv(keys[i]);
         if (value) lat_aot_config_option(keys[i], value);
@@ -120,11 +123,22 @@ int lat_aot_config_select(int *legacy, bool explicit_legacy, bool *selected,
         return -1;
     }
     bool offline = read_only_mode && !strcmp(read_only_mode, "1");
+    if (single_cold_mode && strcmp(single_cold_mode, "0") && strcmp(single_cold_mode, "1")) {
+        snprintf(error, error_size, "LATX_AOT_V2_SINGLE_GEN_COLD must be 0 or 1");
+        return -1;
+    }
+    bool cold = single_cold_mode && !strcmp(single_cold_mode, "1");
+    if (cold && (offline || (mode && !strcmp(mode, "0")) || (module && *module) ||
+                 !socket_path || socket_path[0] != '/' || !cache || cache[0] != '/')) {
+        snprintf(error, error_size,
+                 "single-generation cold mode requires an explicit absolute cache and socket, and no warm or module override");
+        return -1;
+    }
     if (offline && ((mode && !strcmp(mode, "0")) || (module && *module))) {
         snprintf(error, error_size, "single-generation read-only mode requires AOT v2 cache loading");
         return -1;
     }
-    *selected = mode ? !strcmp(mode, "1") : offline ||
+    *selected = mode ? !strcmp(mode, "1") : offline || cold ||
         ((cache && *cache) || (socket_path && *socket_path) || (module && *module));
     if (!*selected) return 0;
     if (explicit_legacy && *legacy) {
@@ -148,6 +162,8 @@ int lat_aot_config_init(int *legacy, bool explicit_legacy, const char *bindir,
         return 0;
     }
     read_only = read_only_mode && !strcmp(read_only_mode, "1");
+    single_cold = single_cold_mode && !strcmp(single_cold_mode, "1");
+    if (single_cold) return 0; /* The caller supplies an already running daemon. */
     if (read_only) {
         if (getenv("LATX_AOT_V2_COLLECT_ONLY") || getenv("LATC_STRICT_AOT_COLLECT")) {
             snprintf(error, error_size, "single-generation read-only mode cannot collect keys");
@@ -248,6 +264,7 @@ const char *lat_aot_cache_path(void) { return enabled ? cache : NULL; }
 const char *lat_aot_socket_path(void) { return enabled && !read_only ? socket_path : NULL; }
 const char *lat_aot_module_path(void) { return enabled ? module : NULL; }
 bool lat_aot_read_only(void) { return enabled && read_only; }
+bool lat_aot_single_generation_cold(void) { return enabled && single_cold; }
 
 static bool cache_identity(uint8_t digest[32])
 {

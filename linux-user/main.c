@@ -1916,7 +1916,8 @@ int main(int argc, char **argv, char **envp)
         "LATX_AOT_V2_TRACE_MISSES", "LATX_AOT_V2_PRECOMPILE",
         "LATX_AOT_V2_SESSION_ID", "LATX_AOT_V2_PARTICIPANT_ID",
         "LATX_AOT_V2_SESSION_HEARTBEAT_MS", "LATX_AOT_V2_TRACE_SESSION",
-        "LATX_AOT_V2_DEFER_WORKERS", "LATX_AOT_V2_SINGLE_GEN_READ_ONLY", NULL,
+        "LATX_AOT_V2_DEFER_WORKERS", "LATX_AOT_V2_SINGLE_GEN_READ_ONLY",
+        "LATX_AOT_V2_SINGLE_GEN_COLD", NULL,
     };
     for (i = 0; lat_internal_environment[i]; i++) {
         (void)envlist_unsetenv(envlist, lat_internal_environment[i]);
@@ -2577,13 +2578,17 @@ int main(int argc, char **argv, char **envp)
     target_cpu_copy_regs(env, regs);
 
 #ifdef CONFIG_LATX
-    if (lat_aot_read_only()) {
+    if (lat_aot_read_only() || lat_aot_single_generation_cold()) {
         LatTranslationConfig config;
         uint8_t digest[32];
+        GBytes *encoded = NULL;
         if (single_generation_capture(env, cpu->tcg_cflags, false, &config) &&
-            !lat_translation_config_digest(&config, digest, NULL, 0)) {
-            latc_aot_v2_set_warm_config(digest);
+            !lat_translation_config_digest(&config, digest, NULL, 0) &&
+            (!lat_aot_single_generation_cold() ||
+             !lat_translation_config_encode(&config, &encoded, NULL, 0))) {
+            latc_aot_v2_set_single_config(digest, encoded);
         }
+        g_clear_pointer(&encoded, g_bytes_unref);
     }
     if (single_export) {
         uint8_t digest[32];

@@ -55,13 +55,44 @@ typedef struct LatAotV2RuntimeModule {
     struct LatAotV2RuntimeModule *next;
 } LatAotV2RuntimeModule;
 
-static uint8_t warm_config_digest[32];
-static bool warm_config_ready;
+static uint8_t single_config_digest[32];
+static bool single_config_ready;
+static GBytes *single_cold_config;
 
-void latc_aot_v2_set_warm_config(const uint8_t digest[32])
+void latc_aot_v2_set_single_config(const uint8_t digest[32], GBytes *encoded)
 {
-    memcpy(warm_config_digest, digest, sizeof(warm_config_digest));
-    warm_config_ready = true;
+    memcpy(single_config_digest, digest, sizeof(single_config_digest));
+    single_cold_config = encoded ? g_bytes_ref(encoded) : NULL;
+    single_config_ready = true;
+}
+
+static int sealed_config_fd(const char *name, GBytes *bytes,
+                            char *error, size_t error_size)
+{
+    if (!bytes) {
+        snprintf(error, error_size, "effective configuration unavailable");
+        errno = EINVAL;
+        return -1;
+    }
+    gsize count;
+    const char *data = g_bytes_get_data(bytes, &count);
+    int fd = memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    size_t done = 0;
+    if (fd >= 0) {
+        while (done < count) {
+            ssize_t n = write(fd, data + done, count - done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            done += n;
+        }
+        if (done == count && !fcntl(fd, F_ADD_SEALS,
+            F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)) return fd;
+        int saved = errno;
+        close(fd);
+        errno = saved;
+    }
+    snprintf(error, error_size, "cannot seal translation configuration: %s", strerror(errno));
+    return -1;
 }
 
 typedef enum LatAotV2ModuleState {
@@ -479,7 +510,8 @@ static void session_start_heartbeat_thread(void)
 
 static void session_initialize(void)
 {
-    if (lat_aot_read_only() || !latc_aot_v2_mapping_enabled()) return;
+    if (lat_aot_read_only() || !latc_aot_v2_mapping_enabled() ||
+        (lat_aot_single_generation_cold() && !single_cold_config)) return;
     pthread_mutex_lock(&session_state_lock);
     if (atomic_load_explicit(&session_active, memory_order_acquire)) {
         pthread_mutex_unlock(&session_state_lock);
@@ -587,39 +619,42 @@ static bool session_env_reserved(const char *entry)
     return false;
 }
 
-static bool read_only_env_reserved(const char *entry)
+static bool single_env_reserved(const char *entry)
 {
     return g_str_has_prefix(entry, "LATX_AOT_V2=") ||
            g_str_has_prefix(entry, "LATX_AOT_V2_CACHE_DIR=") ||
-           g_str_has_prefix(entry, "LATX_AOT_V2_SINGLE_GEN_READ_ONLY=");
+           g_str_has_prefix(entry, "LATX_AOT_V2_LATCD_SOCKET=") ||
+           g_str_has_prefix(entry, "LATX_AOT_V2_MODULE=") ||
+           g_str_has_prefix(entry, "LATX_AOT_V2_SINGLE_GEN_READ_ONLY=") ||
+           g_str_has_prefix(entry, "LATX_AOT_V2_SINGLE_GEN_COLD=");
 }
 
 char **latc_aot_v2_prepare_exec_env(char **envp)
 {
-    if (lat_aot_read_only()) {
-        size_t count = 0;
-        while (envp && envp[count]) count++;
-        char **prepared = g_new0(char *, count + 4);
-        size_t used = 0;
-        for (size_t i = 0; i < count; i++) {
-            if (!read_only_env_reserved(envp[i])) prepared[used++] = envp[i];
-        }
-        prepared[used++] = g_strdup("LATX_AOT_V2=1");
-        prepared[used++] = g_strdup_printf("LATX_AOT_V2_CACHE_DIR=%s",
-                                           lat_aot_cache_path());
-        prepared[used++] = g_strdup("LATX_AOT_V2_SINGLE_GEN_READ_ONLY=1");
-        return prepared;
-    }
-    if (!atomic_load_explicit(&session_active, memory_order_acquire)) {
+    bool warm = lat_aot_read_only(), cold = lat_aot_single_generation_cold();
+    bool session = !warm && atomic_load_explicit(&session_active, memory_order_acquire);
+    if (!warm && !cold && !session) {
         return envp;
     }
     size_t count = 0;
     while (envp && envp[count]) count++;
-    char **prepared = g_new0(char *, count + 5);
+    char **prepared = g_new0(char *, count + (warm || cold ? 9 : 5));
     size_t used = 0;
     for (size_t i = 0; i < count; i++) {
-        if (!session_env_reserved(envp[i])) prepared[used++] = envp[i];
+        if (((warm || cold) && single_env_reserved(envp[i])) ||
+            session_env_reserved(envp[i])) continue;
+        prepared[used++] = envp[i];
     }
+    if (warm || cold) {
+        prepared[used++] = g_strdup("LATX_AOT_V2=1");
+        prepared[used++] = g_strdup_printf("LATX_AOT_V2_CACHE_DIR=%s", lat_aot_cache_path());
+        prepared[used++] = g_strdup(warm ? "LATX_AOT_V2_SINGLE_GEN_READ_ONLY=1" :
+                                         "LATX_AOT_V2_SINGLE_GEN_COLD=1");
+        if (cold) {
+            prepared[used++] = g_strdup_printf("LATX_AOT_V2_LATCD_SOCKET=%s", lat_aot_socket_path());
+        }
+    }
+    if (!session) return prepared;
     uint64_t current_session, current_participant;
     pthread_mutex_lock(&session_state_lock);
     current_session = session_id;
@@ -649,8 +684,8 @@ void latc_aot_v2_release_exec_env(char **original, char **prepared)
 {
     if (!prepared || prepared == original) return;
     for (size_t i = 0; prepared[i]; i++) {
-        if (lat_aot_read_only() ? read_only_env_reserved(prepared[i]) :
-                                 session_env_reserved(prepared[i])) {
+        if (((lat_aot_read_only() || lat_aot_single_generation_cold()) &&
+             single_env_reserved(prepared[i])) || session_env_reserved(prepared[i])) {
             g_free(prepared[i]);
         }
     }
@@ -813,6 +848,7 @@ void latc_aot_v2_consume_environment(void)
     const char *collect_only = getenv("LATX_AOT_V2_COLLECT_ONLY");
     aot_v2_collect_only = collect_only && *collect_only;
     key_journal_enabled = !lat_aot_read_only() &&
+                          !lat_aot_single_generation_cold() &&
                           getenv("LATX_AOT_V2_KEY_JOURNAL") != NULL;
     cached_trace_tb_pc = getenv("LATC_TRACE_TB_PC");
     cached_trace_tb_mask = getenv("LATC_TRACE_TB_MASK");
@@ -847,6 +883,7 @@ static _Atomic int submission_channel = -1;
 void latc_aot_v2_prepare_submission_channel(void)
 {
     if (lat_aot_read_only() || !latc_aot_v2_mapping_enabled() ||
+        (lat_aot_single_generation_cold() && !single_cold_config) ||
         aot_v2_strict || aot_v2_reject_miss ||
         (getenv("LATC_STRICT_FILE_AOT") && !getenv("LATC_STRICT_AOT_COLLECT")) ||
         (getenv("LATC_STRICT_AOT_COLLECT") &&
@@ -2474,7 +2511,8 @@ static int tbset_entry_compare(gconstpointer left, gconstpointer right)
 static bool submit_runtime_tbsets(void)
 {
     const char *socket = lat_aot_socket_path();
-    if (!socket || !*socket) return true;
+    bool cold = lat_aot_single_generation_cold();
+    if (!socket || !*socket || (cold && !single_cold_config)) return true;
     pthread_mutex_lock(&submission_lock);
     bool pending = false;
     pthread_mutex_lock(&tbset_lock);
@@ -2506,6 +2544,18 @@ static bool submit_runtime_tbsets(void)
         atomic_fetch_add(&compiler_submission_failures, 1);
         pthread_mutex_unlock(&submission_lock);
         return false;
+    }
+    int config_fd = -1;
+    if (cold) {
+        char error[128];
+        config_fd = sealed_config_fd("latc-single-config", single_cold_config,
+                                     error, sizeof(error));
+        if (config_fd < 0) {
+            atomic_fetch_add(&compiler_submission_failures, 1);
+            if (getenv("LATX_AOT_V2_REPORT")) fprintf(stderr, "latx: %s\n", error);
+            pthread_mutex_unlock(&submission_lock);
+            return false;
+        }
     }
     bool submitted = true;
     for (LatAotV2ModuleStats *stats = atomic_load_explicit(
@@ -2604,7 +2654,11 @@ static bool submit_runtime_tbsets(void)
         }
         int submit_result = -1;
         if (tbset_fd >= 0) {
-            if (submission_channel >= 0) {
+            if (cold) {
+                submit_result = latcd_client_submit_single_keys(socket, submission_channel,
+                    stats->source_fd, tbset_fd, config_fd, LATCD_PRIORITY_LIBRARY,
+                    submission_session, request_id, request_id, error, sizeof(error));
+            } else if (submission_channel >= 0) {
                 submit_result = submission_session ?
                     latcd_client_channel_submit_session_keys_fd(
                         submission_channel, submission_session,
@@ -2614,12 +2668,6 @@ static bool submit_runtime_tbsets(void)
                         submission_channel, stats->source_fd, tbset_fd,
                         LATCD_PRIORITY_LIBRARY, request_id, request_id,
                         error, sizeof(error));
-                if (submit_result && (errno == EPIPE || errno == ECONNRESET)) {
-                    int saved = errno;
-                    close(submission_channel);
-                    submission_channel = -1;
-                    errno = saved;
-                }
             } else {
                 submit_result = submission_session ?
                     latcd_client_submit_session_keys_fd(
@@ -2630,6 +2678,13 @@ static bool submit_runtime_tbsets(void)
                         socket, stats->source_fd, tbset_fd,
                         LATCD_PRIORITY_LIBRARY, request_id, request_id,
                         error, sizeof(error));
+            }
+            if (submission_channel >= 0 && submit_result &&
+                (errno == EPIPE || errno == ECONNRESET)) {
+                int saved = errno;
+                close(submission_channel);
+                submission_channel = -1;
+                errno = saved;
             }
         }
         if (submit_result) {
@@ -2660,6 +2715,7 @@ static bool submit_runtime_tbsets(void)
         if (tbset_fd >= 0) close(tbset_fd);
         g_array_free(entries, TRUE);
     }
+    if (config_fd >= 0) close(config_fd);
     pthread_mutex_unlock(&submission_lock);
     return submitted;
 }
@@ -2781,7 +2837,8 @@ void latc_aot_v2_start_deferred_submission(void)
 static bool precompile_enabled(void)
 {
     const char *value = getenv("LATX_AOT_V2_PRECOMPILE");
-    return !lat_aot_read_only() && value && !strcmp(value, "1");
+    return !lat_aot_read_only() && value && !strcmp(value, "1") &&
+           (!lat_aot_single_generation_cold() || single_cold_config);
 }
 
 static int precompile_source(int source_fd, char *error, size_t error_size)
@@ -2805,8 +2862,18 @@ static int precompile_source(int source_fd, char *error, size_t error_size)
     uint64_t request_id = ((uint64_t)getpid() << 32) ^
                           UINT64_C(0x8000000000000000) ^ sequence;
     atomic_fetch_add(&precompile_requests, 1);
-    if (latcd_client_precompile_source(socket, source_fd, request_id,
-                                       error, error_size)) {
+    int result;
+    if (lat_aot_single_generation_cold()) {
+        int fd = sealed_config_fd("latc-single-config", single_cold_config,
+                                  error, error_size);
+        result = fd < 0 ? -1 : latcd_client_precompile_single_source(
+            socket, source_fd, fd, request_id, error, error_size);
+        if (fd >= 0) close(fd);
+    } else {
+        result = latcd_client_precompile_source(socket, source_fd, request_id,
+                                                error, error_size);
+    }
+    if (result) {
         atomic_fetch_add(&precompile_failures, 1);
         return -1;
     }
@@ -2842,7 +2909,8 @@ static void record_elf_provenance(LatAotV2SourceMapping *mapping,
 
 static void drain_mappings(void)
 {
-    if (have_mmap_lock() || (lat_aot_read_only() && !prepared)) {
+    if (have_mmap_lock() ||
+        ((lat_aot_read_only() || lat_aot_single_generation_cold()) && !prepared)) {
         return;
     }
     bool lock_mappings = false;
@@ -4135,11 +4203,11 @@ static int run_lifecycle_stress(LatAotV2RuntimeModule *module)
     return 0;
 }
 
-static int load_warm_module(const char *cache, const uint8_t source_sha256[32],
+static int load_single_module(const char *cache, const uint8_t source_sha256[32],
                             bool legacy_fast_cache, bool pe_image,
                             char *error, size_t error_size)
 {
-    if (!warm_config_ready) {
+    if (!single_config_ready) {
         snprintf(error, error_size, "effective single-generation configuration unavailable");
         return -1;
     }
@@ -4163,7 +4231,7 @@ static int load_warm_module(const char *cache, const uint8_t source_sha256[32],
         return -1;
     }
     if (memcmp(current.build_id, build.build_id, sizeof(build.build_id)) ||
-        memcmp(current.config_sha256, warm_config_digest, sizeof(warm_config_digest))) {
+        memcmp(current.config_sha256, single_config_digest, sizeof(single_config_digest))) {
         close(dir);
         snprintf(error, error_size, "single-generation build or configuration mismatch");
         return -1;
@@ -4236,8 +4304,8 @@ static int load_cached_modules(const uint8_t source_sha256[32],
         return 0;
     }
     LatAotV2RuntimeModule *module = find_runtime_module(source_sha256);
-    if (!module && lat_aot_read_only()) {
-        return load_warm_module(cache, source_sha256, legacy_fast_cache,
+    if (!module && (lat_aot_read_only() || lat_aot_single_generation_cold())) {
+        return load_single_module(cache, source_sha256, legacy_fast_cache,
                                 pe_image, error, error_size);
     }
     if (!module) {
@@ -5387,25 +5455,9 @@ static int prepare_key_journal_config(CPUArchState *env, char *error, size_t siz
         g_bytes_unref(bytes);
         return -1;
     }
-    gsize count;
-    const void *data = g_bytes_get_data(bytes, &count);
-    int fd = memfd_create("latc-journal-config", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-    bool ok = fd >= 0;
-    size_t done = 0;
-    while (ok && done < count) {
-        ssize_t n = write(fd, (const char *)data + done, count - done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) ok = false;
-        else done += n;
-    }
-    if (ok) ok = !fcntl(fd, F_ADD_SEALS,
-        F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL);
+    int fd = sealed_config_fd("latc-journal-config", bytes, error, size);
     g_bytes_unref(bytes);
-    if (!ok) {
-        if (fd >= 0) close(fd);
-        snprintf(error, size, "cannot seal journal configuration");
-        return -1;
-    }
+    if (fd < 0) return -1;
     key_journal_config_fd = fd;
     return 0;
 }
@@ -5569,7 +5621,7 @@ int latc_aot_v2_prepare(CPUArchState *env)
                 strerror(errno));
         return strict ? -1 : 0;
     }
-    if (lat_aot_read_only()) prepared = true;
+    if (lat_aot_read_only() || lat_aot_single_generation_cold()) prepared = true;
     session_initialize();
     drain_mappings();
     if (getenv("LATX_AOT_V2_PE_MANIFEST_SEED")) {
