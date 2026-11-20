@@ -1392,6 +1392,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
                         uint32_t compiler_threads, bool competing,
                         const char *source, const char *tbset,
                         bool static_tbset, const char *effective_path,
+                        const char *requests_path,
                         const char *base_native, const char *base_module,
                         const char *output_native,
                         const char *output, const uint8_t digest[32],
@@ -1449,8 +1450,8 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         g_strdup_printf("LATC_NATIVE_BASE=%s", base_native) : NULL;
     char *module_base = base_module ?
         g_strdup_printf("LATC_NATIVE_BASE_MODULE=%s", base_module) : NULL;
-    char *native_output = g_strdup_printf("LATC_NATIVE_OUTPUT=%s",
-                                           output_native);
+    char *native_output = output_native ?
+        g_strdup_printf("LATC_NATIVE_OUTPUT=%s", output_native) : NULL;
     char digest_text[65];
     digest_hex(digest, digest_text);
     uint64_t measured_tbset_keys = getenv("LATCD_COMPILE_TIMING") ?
@@ -1491,7 +1492,9 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     const char *sealed_stage1 = pe ? NULL : getenv("LATCD_EXPERIMENT_SEALED_STAGE1");
     g_autofree char *effective_environment = effective_path ?
         g_strdup_printf("LATC_SINGLE_GEN_CONFIG_VERIFY=%s", effective_path) : NULL;
-    const char *environment[27];
+    g_autofree char *requests_environment = requests_path ?
+        g_strdup_printf("LATC_SINGLE_GEN_PUBLISH_REQUESTS=%s", requests_path) : NULL;
+    const char *environment[28];
     size_t environment_count = 0;
     environment[environment_count++] = "PATH=/usr/bin:/bin";
     environment[environment_count++] = "LANG=C";
@@ -1503,7 +1506,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (guest_prefix) environment[environment_count++] = guest_prefix;
     if (native_base) environment[environment_count++] = native_base;
     if (module_base) environment[environment_count++] = module_base;
-    environment[environment_count++] = native_output;
+    if (native_output) environment[environment_count++] = native_output;
     if (compile_timing) environment[environment_count++] = compile_timing;
     if (expand_functions) environment[environment_count++] = expand_functions;
     if (allow_zero_eflags_stub) {
@@ -1530,6 +1533,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         environment[environment_count++] = "LATC_EXPERIMENT_SEALED_STAGE1=1";
     }
     if (effective_environment) environment[environment_count++] = effective_environment;
+    if (requests_environment) environment[environment_count++] = requests_environment;
     environment[environment_count++] = "LATC_SKIP_FINAL_INSPECT=1";
     environment[environment_count] = NULL;
     int64_t compiler_started = g_get_monotonic_time();
@@ -2468,6 +2472,19 @@ static uint64_t superseded_generations_size(const LatcdConfig *config,
     return total;
 }
 
+static char *single_pending_path(const LatcdConfig *config, const char *source)
+{
+    g_autofree char *name = g_strdup_printf("%s.pending-v4", source);
+    return g_build_filename(config->cache_dir, ".tmp", name, NULL);
+}
+
+static bool single_pending_present(const LatcdConfig *config, const char *source)
+{
+    g_autofree char *path = single_pending_path(config, source);
+    struct stat st;
+    return !lstat(path, &st) || errno != ENOENT;
+}
+
 static bool cache_current_generation_name(const LatcdConfig *config,
                                           const char *name)
 {
@@ -2477,6 +2494,7 @@ static bool cache_current_generation_name(const LatcdConfig *config,
     char source_hex[65];
     memcpy(source_hex, name, 64);
     source_hex[64] = '\0';
+    if (single_generation_enabled() && single_pending_present(config, source_hex)) return true;
     LatcdCurrentManifest manifest = {0};
     int manifest_result = current_manifest_read(config, source_hex, &manifest);
     if (manifest_result) {
@@ -3547,6 +3565,315 @@ static bool first_generation_has_no_current(const LatcdConfig *config, const cha
     return lstat(path, &st) && errno == ENOENT;
 }
 
+static char *write_single_temp(const char *dir, const char *name,
+                               const void *data, size_t size, bool durable,
+                               char *error, size_t error_size)
+{
+    char *path = g_build_filename(dir, name, NULL);
+    int fd = g_mkstemp_full(path, O_RDWR | O_CLOEXEC, 0600);
+    bool ok = fd >= 0 && !write_fd_all(fd, data, size, error, error_size) &&
+              !fchmod(fd, 0444) && (!durable || !fsync(fd));
+    if (fd >= 0 && close(fd)) ok = false;
+    if (!ok) {
+        if (!error[0]) fail(error, error_size, "cannot write %s: %s", name, strerror(errno));
+        if (fd >= 0) unlink(path);
+        g_free(path);
+        return NULL;
+    }
+    return path;
+}
+
+static bool single_publish_failpoint(const char *name)
+{
+    const char *marker = getenv(name);
+    return marker && *marker && !unlink(marker);
+}
+
+/* A configured job is a first generation only. There is no previous-format
+ * manifest to restore or native image to retain. */
+static int commit_single_module(const LatcdConfig *config, const char *temporary,
+    const char *candidate, const LatTbKeySet *requests, const LatcdEffectiveConfig *effective,
+    char *error, size_t error_size)
+{
+    const uint8_t *source = requests->source_sha256;
+    char source_hex[65], module_hash[65];
+    digest_hex(source, source_hex);
+    LatSingleCurrent current = {.sequence = requests->sequence};
+    memcpy(current.config_sha256, effective->digest, 32);
+    LatAotExpectedV2 expected = {
+        .available_features = LAT_AOT_FEATURE_LBT | LAT_AOT_FEATURE_LSX | LAT_AOT_FEATURE_LASX,
+    };
+    memcpy(expected.source_sha256, source, 32);
+    expected_codegen_id(expected.codegen_id);
+    if (hex_digest(LATC_BUILD_ID, current.build_id)) {
+        fail(error, error_size, "invalid single-generation build identity");
+        return LATCD_STATUS_INVALID_MODULE;
+    }
+    int fd = open(candidate, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    struct stat staged;
+    if (fd < 0 || fstat(fd, &staged) || !S_ISREG(staged.st_mode) ||
+        staged.st_uid != geteuid() || staged.st_nlink != 1 || staged.st_size <= 0 ||
+        fchmod(fd, 0444)) {
+        if (fd >= 0) close(fd);
+        fail(error, error_size, "cannot protect single-generation candidate");
+        return LATCD_STATUS_IO_ERROR;
+    }
+    LatTbKeySet embedded = {0};
+    LatAotModuleInfoV2 info;
+    bool exact = !lat_aot_v2_module_inspect_single_candidate_fd(fd, &expected,
+        current.config_sha256, current.sequence, &info, &embedded,
+        current.module_sha256, error, error_size) && embedded.count == requests->count &&
+        !memcmp(embedded.keys, requests->keys, embedded.count * sizeof(*embedded.keys));
+    lat_tb_key_set_destroy(&embedded);
+    if (!exact) {
+        close(fd);
+        if (!error[0]) fail(error, error_size, "embedded requests differ from accepted TBSET");
+        return LATCD_STATUS_INVALID_MODULE;
+    }
+    int64_t sync_started = g_get_monotonic_time();
+    int sync_error = fsync(fd);
+    if (close(fd) || sync_error) {
+        fail(error, error_size, "cannot sync single-generation module");
+        return LATCD_STATUS_IO_ERROR;
+    }
+    timing_sync_phase(source_hex, current.sequence, "module_fsync", sync_started);
+    digest_hex(current.module_sha256, module_hash);
+    snprintf(current.module, sizeof(current.module), "%s-%s.so", source_hex, module_hash);
+    g_autofree char *text = lat_single_current_encode(source, &current);
+    if (!text) {
+        fail(error, error_size, "cannot encode single-generation current");
+        return LATCD_STATUS_INVALID_MODULE;
+    }
+    g_autofree char *final = g_build_filename(config->cache_dir, current.module, NULL);
+    g_autofree char *index = g_strdup_printf("%s/%s.current", config->cache_dir, source_hex);
+    g_autofree char *pending = single_pending_path(config, source_hex);
+    g_autofree char *record_temp = NULL;
+    g_autofree char *index_temp = NULL;
+    bool recorded = false, linked = false, renamed = false;
+    int status = LATCD_STATUS_IO_ERROR;
+    pthread_mutex_lock(&cache_lock);
+    if (!first_generation_has_no_current(config, source_hex) ||
+        single_pending_present(config, source_hex)) {
+        status = LATCD_STATUS_INVALID_MODULE;
+        fail(error, error_size, "existing single-generation state prevents publication");
+        goto done;
+    }
+    if (cache_make_room(config, (uint64_t)staged.st_size + strlen(text),
+                        current.module, true, error, error_size)) goto done;
+    record_temp = write_single_temp(temporary, "single-txn-XXXXXX", text,
+                                    strlen(text), true, error, error_size);
+    if (!record_temp || link(record_temp, pending)) goto done;
+    recorded = true;
+    if (unlink(record_temp) || sync_directory(temporary, error, error_size)) goto done;
+    if (link(candidate, final)) goto done;
+    linked = true;
+    struct stat installed;
+    if (unlink(candidate) || lstat(final, &installed) || installed.st_dev != staged.st_dev ||
+        installed.st_ino != staged.st_ino || installed.st_nlink != 1 ||
+        sync_directory(temporary, error, error_size) ||
+        sync_directory(config->cache_dir, error, error_size)) goto done;
+    index_temp = write_single_temp(temporary, "single-current-XXXXXX", text,
+                                   strlen(text), true, error, error_size);
+    if (!index_temp) goto done;
+    if (single_publish_failpoint("LATCD_TEST_FAIL_BEFORE_MANIFEST")) {
+        fail(error, error_size, "injected failure before single-generation current rename");
+        goto done;
+    }
+    /* link is not a substitute for the current rename: the current is the
+     * commit point, and readers require a single immutable link. */
+    if (!first_generation_has_no_current(config, source_hex) || rename(index_temp, index)) goto done;
+    renamed = true;
+    if (single_publish_failpoint("LATCD_TEST_FAIL_AFTER_SINGLE_CURRENT_RENAME")) {
+        fail(error, error_size, "injected failure syncing renamed single-generation current");
+        goto done;
+    }
+    if (sync_directory(config->cache_dir, error, error_size) ||
+        sync_directory(temporary, error, error_size)) goto done;
+    if (compile_timing_enabled()) {
+        fprintf(stderr, "latcd: timing current event=durable source=%s sequence=%" PRIu64
+                " monotonic_us=%" PRIi64 "\n", source_hex, current.sequence,
+                g_get_monotonic_time());
+    }
+    if (single_publish_failpoint("LATCD_TEST_CRASH_AFTER_SINGLE_DURABLE")) _exit(87);
+    status = LATCD_STATUS_OK;
+    snprintf(error, error_size, "published: %s", current.module);
+done:
+    if (status && !error[0]) fail(error, error_size, "cannot publish single generation: %s", strerror(errno));
+    if (status && !renamed && recorded) {
+        char cleanup_error[128];
+        if ((!linked || (!unlink(final) &&
+              !sync_directory(config->cache_dir, cleanup_error, sizeof(cleanup_error)))) &&
+            !unlink(pending)) {
+            sync_directory(temporary, cleanup_error, sizeof(cleanup_error));
+        }
+    }
+    if (index_temp && !renamed) unlink(index_temp);
+    if (record_temp) unlink(record_temp);
+    pthread_mutex_unlock(&cache_lock);
+    return status;
+}
+
+static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_index,
+    const char *snapshot, const char *tbset, const uint8_t source[32], uint64_t sequence,
+    LatcdResponseV2 *response, LatcdJob *job)
+{
+    char error[sizeof(response->message)] = {0};
+    g_autofree char *temporary = g_build_filename(config->cache_dir, ".tmp", NULL);
+    g_autofree char *module = NULL;
+    g_autofree char *effective_path = NULL;
+    g_autofree char *request_path = NULL;
+    LatTbKeySet requests = {0};
+    int status = LATCD_STATUS_BAD_REQUEST;
+    memcpy(response->source_sha256, source, 32);
+    if (lat_tb_key_set_read_file(tbset, source, &requests, error, sizeof(error)) ||
+        !requests.count) goto done;
+    requests.sequence = sequence;
+    status = LATCD_STATUS_IO_ERROR;
+    request_path = g_build_filename(temporary, "single-requests-XXXXXX", NULL);
+    int fd = g_mkstemp_full(request_path, O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) goto done;
+    int write_result = lat_tb_key_set_write_fd(fd, &requests, error, sizeof(error));
+    if (close(fd) || write_result) goto done;
+    gsize size;
+    const void *bytes = g_bytes_get_data(job->effective.bytes, &size);
+    effective_path = write_single_temp(temporary, "effective-XXXXXX", bytes, size,
+                                       false, error, sizeof(error));
+    if (!effective_path) goto done;
+    module = g_build_filename(temporary, "module-XXXXXX", NULL);
+    fd = g_mkstemp_full(module, O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0 || close(fd) || unlink(module)) goto done;
+    job->compiler_attempts++;
+    if (run_compiler(config, worker_index, job->compiler_threads, job->competing,
+            snapshot, tbset, false, effective_path, request_path, NULL, NULL,
+            NULL, module, source, error, sizeof(error))) {
+        status = LATCD_STATUS_COMPILE_FAILED;
+        goto done;
+    }
+    /* Keep the canonical input until commit, but retire compiler-only files. */
+    if (unlink(request_path) || unlink(effective_path) || unlink(snapshot) ||
+        (strcmp(tbset, job->tbset) && unlink(tbset))) {
+        fail(error, sizeof(error), "cannot retire single-generation compiler scratch: %s", strerror(errno));
+        goto done;
+    }
+    status = commit_single_module(config, temporary, module, &requests, &job->effective,
+                                  error, sizeof(error));
+    if (!status) {
+        char hex[65], cleanup_error[128] = {0};
+        digest_hex(source, hex);
+        g_autofree char *pending = single_pending_path(config, hex);
+        g_autofree char *keys_dir = g_path_get_dirname(job->tbset);
+        if ((unlink(job->tbset) && errno != ENOENT) ||
+            sync_directory(keys_dir, cleanup_error, sizeof(cleanup_error)) ||
+            unlink(pending) || sync_directory(temporary, cleanup_error, sizeof(cleanup_error))) {
+            fprintf(stderr, "latcd: single-generation cleanup pending for %s: %s\n",
+                    hex, cleanup_error[0] ? cleanup_error : strerror(errno));
+        }
+    }
+done:
+    if (module) unlink(module);
+    if (request_path) unlink(request_path);
+    if (effective_path) unlink(effective_path);
+    lat_tb_key_set_destroy(&requests);
+    response->status = status;
+    g_strlcpy(response->message, error[0] ? error : "single-generation staging failed",
+              sizeof(response->message));
+    return status ? -1 : 0;
+}
+
+static int read_single_pending(int directory_fd, const char *name,
+                               const uint8_t source[32], LatSingleCurrent *current)
+{
+    int fd = openat(directory_fd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    char text[1024];
+    ssize_t size = -1;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+        st.st_nlink == 1 && !(st.st_mode & 0222) && st.st_size > 0 &&
+        st.st_size < (off_t)sizeof(text)) size = pread(fd, text, st.st_size, 0);
+    close(fd);
+    return size > 0 && size == st.st_size ?
+        lat_single_current_decode(text, size, source, current) : -1;
+}
+
+static bool same_single_current(const LatSingleCurrent *a, const LatSingleCurrent *b)
+{
+    return a->sequence == b->sequence && !strcmp(a->module, b->module) &&
+           !memcmp(a->build_id, b->build_id, 32) &&
+           !memcmp(a->config_sha256, b->config_sha256, 32) &&
+           !memcmp(a->module_sha256, b->module_sha256, 32);
+}
+
+/* The cache owner is exclusive, and no RPC handlers run until recovery ends. */
+static void recover_single_publications(const LatcdConfig *config, const char *temporary)
+{
+    if (!single_generation_enabled()) return;
+    int cache = open(config->cache_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (cache < 0) return;
+    int tmp = open(temporary, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    DIR *entries = tmp >= 0 ? fdopendir(tmp) : NULL;
+    if (!entries) {
+        if (tmp >= 0) close(tmp);
+        close(cache);
+        return;
+    }
+    uint8_t build[32];
+    if (strlen(LATC_BUILD_ID) != 64 || hex_digest(LATC_BUILD_ID, build)) {
+        closedir(entries);
+        close(cache);
+        return;
+    }
+    LatAotExpectedV2 expected = {
+        .available_features = LAT_AOT_FEATURE_LBT | LAT_AOT_FEATURE_LSX | LAT_AOT_FEATURE_LASX,
+    };
+    expected_codegen_id(expected.codegen_id);
+    const struct dirent *entry;
+    while ((entry = readdir(entries))) {
+        const char *name = entry->d_name;
+        const char suffix[] = ".pending-v4";
+        if (strlen(name) != 64 + sizeof(suffix) - 1 || strcmp(name + 64, suffix) ||
+            hex_digest(name, expected.source_sha256)) continue;
+        char source[65], error[128] = {0};
+        digest_hex(expected.source_sha256, source);
+        if (memcmp(source, name, 64)) continue;
+        LatSingleCurrent candidate, active;
+        if (read_single_pending(tmp, name, expected.source_sha256, &candidate) ||
+            memcmp(candidate.build_id, build, 32)) continue;
+        int found = lat_single_current_read(cache, expected.source_sha256, &active);
+        if (found < 0 || (!found && !same_single_current(&active, &candidate))) continue;
+        int fd = lat_single_current_open_module(cache, expected.source_sha256, &candidate);
+        if (fd < 0 && (!found || errno != ENOENT)) continue;
+        if (fd >= 0) {
+            LatAotModuleInfoV2 info;
+            LatTbKeySet requests = {0};
+            bool validated = !lat_aot_v2_module_inspect_single_fd(fd, &expected,
+                candidate.module_sha256, candidate.config_sha256, candidate.sequence,
+                &info, &requests, error, sizeof(error));
+            lat_tb_key_set_destroy(&requests);
+            if (!found && validated && fsync(fd)) validated = false;
+            close(fd);
+            if (!validated) continue;
+            if (found && unlinkat(cache, candidate.module, 0)) continue;
+        }
+        if (fsync(cache)) continue;
+        if (!found) {
+            char config_hex[65];
+            digest_hex(candidate.config_sha256, config_hex);
+            g_autofree char *keys_dir = g_build_filename(config->cache_dir, ".tbsets", NULL);
+            g_autofree char *keys_name = g_strdup_printf("%s-%s.tbset", source, config_hex);
+            g_autofree char *keys = g_build_filename(keys_dir, keys_name, NULL);
+            if ((unlink(keys) && errno != ENOENT) ||
+                sync_directory(keys_dir, error, sizeof(error))) continue;
+        }
+        if (!unlinkat(tmp, name, 0) && !fsync(tmp)) {
+            fprintf(stderr, "latcd: %s single-generation publication source=%s sequence=%" PRIu64 "\n",
+                    found ? "rolled back" : "recovered durable", source, candidate.sequence);
+        }
+    }
+    closedir(entries);
+    close(cache);
+}
+
 static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
                             const char *snapshot, const char *compile_tbset,
                             const char *complete_tbset,
@@ -3556,6 +3883,10 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
                             LatcdResponseV2 *response,
                             LatcdJob *timing_job)
 {
+    if (timing_job && timing_job->effective.bytes) {
+        return publish_single_snapshot(config, worker_index, snapshot, complete_tbset,
+                                        digest, published_sequence, response, timing_job);
+    }
     char error[sizeof(response->message)] = {0};
     char *temporary_dir = g_build_filename(config->cache_dir, ".tmp", NULL);
     char *module = NULL;
@@ -3567,9 +3898,6 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     char *final_tbset = NULL;
     char *base_native = NULL;
     char *base_module = NULL;
-    g_autofree char *effective_path = NULL;
-    const LatcdEffectiveConfig *effective = timing_job && timing_job->effective.bytes ?
-                                           &timing_job->effective : NULL;
     char *retained_tbset = NULL;
     char *module_name = NULL;
     char *native_name = NULL;
@@ -3620,12 +3948,6 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
 
     LatAotModuleInfoV2 info;
     pthread_mutex_lock(&cache_lock);
-    if (effective && !first_generation_has_no_current(config, hex)) {
-        status = LATCD_STATUS_INVALID_MODULE;
-        fail(error, sizeof(error), "existing current cannot seed configured generation");
-        pthread_mutex_unlock(&cache_lock);
-        goto out;
-    }
     LatcdCurrentManifest current = {0};
     if (!static_tbset && !current_manifest_read(config, hex, &current)) {
         char *current_module = g_build_filename(config->cache_dir,
@@ -3659,7 +3981,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         }
     }
     current_manifest_clear(&current);
-    bool cache_hit = !effective && !static_tbset &&
+    bool cache_hit = !static_tbset &&
         cached_module_inspect(final_module, digest, &info) &&
         !access(final_native, R_OK) &&
         (!complete_tbset || !access(final_tbset, R_OK));
@@ -3699,7 +4021,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         status = LATCD_STATUS_OK;
         goto out;
     }
-    if (!effective && !static_tbset && complete_tbset && compile_tbset &&
+    if (!static_tbset && complete_tbset && compile_tbset &&
         strcmp(compile_tbset, complete_tbset)) {
         LatcdCurrentManifest previous = {0};
         if (!current_manifest_read(config, hex, &previous)) {
@@ -3740,7 +4062,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         current_manifest_clear(&previous);
     }
     pthread_mutex_unlock(&cache_lock);
-    if (!effective && !base_native && preserve_current_keys(config, hex, digest, complete_tbset,
+    if (!base_native && preserve_current_keys(config, hex, digest, complete_tbset,
                               temporary_dir, &retained_tbset,
                               error, sizeof(error))) {
         goto out;
@@ -3769,27 +4091,12 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     }
     close(placeholder);
     unlink(native);
-    if (effective) {
-        effective_path = g_build_filename(temporary_dir, "effective-XXXXXX", NULL);
-        gsize size;
-        const char *bytes = g_bytes_get_data(effective->bytes, &size);
-        int fd = g_mkstemp_full(effective_path, O_RDWR | O_CLOEXEC, 0600);
-        if (fd < 0) {
-            fail(error, sizeof(error), "cannot reserve compiler configuration file");
-            goto out;
-        }
-        bool saved = write(fd, bytes, size) == (ssize_t)size && !fchmod(fd, 0400);
-        if (close(fd) || !saved) {
-            fail(error, sizeof(error), "cannot write compiler configuration file");
-            goto out;
-        }
-    }
     if (timing_job) timing_job->compiler_attempts++;
     uint32_t compiler_threads = timing_job ? timing_job->compiler_threads : 0;
     bool competing = timing_job && timing_job->competing;
     int compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
-                                       compile_tbset, static_tbset, effective_path,
+                                       compile_tbset, static_tbset, NULL, NULL,
                                        base_native, base_module, native,
                                        module, digest, error, sizeof(error));
     if (compiler_result) {
@@ -3822,7 +4129,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         }
         compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
-                                       full_compile_tbset, static_tbset, NULL,
+                                       full_compile_tbset, static_tbset, NULL, NULL,
                                        NULL, NULL, native, module, digest,
                                        error, sizeof(error));
         if (compiler_result) {
@@ -3837,9 +4144,8 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     uint8_t codegen_id[32];
     expected_codegen_id(codegen_id);
     int inspect_result = complete_tbset ?
-        lat_aot_v2_module_validate_configured_tbset_file(
-            module, complete_tbset, &info, effective ? effective->digest : NULL,
-            error, sizeof(error)) :
+        lat_aot_v2_module_inspect_and_validate_tbset_file(
+            module, complete_tbset, &info, error, sizeof(error)) :
         lat_aot_v2_module_inspect_file(module, &info,
                                        error, sizeof(error));
     bool retry_full = inspect_result && complete_tbset && base_native;
@@ -3866,7 +4172,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         }
         compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
-                                       full_compile_tbset, static_tbset, NULL,
+                                       full_compile_tbset, static_tbset, NULL, NULL,
                                        NULL, NULL, native, module, digest,
                                        error, sizeof(error));
         if (compiler_result) {
@@ -3994,13 +4300,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     g_free(generation);
 
     pthread_mutex_lock(&cache_lock);
-    if (effective && !first_generation_has_no_current(config, hex)) {
-        status = LATCD_STATUS_INVALID_MODULE;
-        fail(error, sizeof(error), "current appeared during configured compilation");
-        pthread_mutex_unlock(&cache_lock);
-        goto out;
-    }
-    if (!effective && validate_current_replacement(config, hex, module, &info,
+    if (validate_current_replacement(config, hex, module, &info,
                                       error, sizeof(error))) {
         status = LATCD_STATUS_INVALID_MODULE;
         pthread_mutex_unlock(&cache_lock);
@@ -4105,7 +4405,6 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     snprintf(error, sizeof(error), "published: %s", final_module);
     status = LATCD_STATUS_OK;
 out:
-    if (effective_path) unlink(effective_path);
     response->status = status;
     g_strlcpy(response->message, error[0] ? error : "unknown error",
               sizeof(response->message));
@@ -4174,7 +4473,9 @@ static int process_request(const LatcdConfig *config, int source_fd,
         LatSingleCurrent current;
         int found = !lat_single_current_read(dir, response->source_sha256, &current);
         close(dir);
-        if (found) {
+        char source[65];
+        digest_hex(response->source_sha256, source);
+        if (found || single_pending_present(config, source)) {
             response->status = LATCD_STATUS_INVALID_MODULE;
             fail(error, sizeof(error), "single-generation cache requires effective configuration");
             goto out;
@@ -5477,6 +5778,7 @@ static void load_single_generation_currents(LatcdService *service)
         LatcdSourceState *state = source_state_locked(service, source);
         /* Requests without an effective configuration cannot claim or replace v4. */
         state->single_generation_needs_configured_request = true;
+        if (single_pending_present(service->config, source)) continue;
         if (memcmp(build, current.build_id, sizeof(build))) continue;
         int fd = lat_single_current_open_module(directory, expected.source_sha256, &current);
         if (fd < 0) continue;
@@ -5559,6 +5861,13 @@ static bool configured_current_reply(LatcdService *service, int tbset_fd,
     int dir = open(service->config->cache_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     int result = dir < 0 ? -1 : lat_single_current_read(dir, source, &current);
     response->status = LATCD_STATUS_INVALID_MODULE;
+    char source_hex[65];
+    digest_hex(source, source_hex);
+    if (single_pending_present(service->config, source_hex)) {
+        if (dir >= 0) close(dir);
+        fail(error, error_size, "single-generation publication is unresolved");
+        return true;
+    }
     if (result || hex_digest(LATC_BUILD_ID, build)) {
         if (dir >= 0) close(dir);
         fail(error, error_size, result == 1 ? "single-generation current is absent" :
@@ -5828,7 +6137,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         pthread_mutex_lock(&service->lock);
         bool needs_config = source_requires_configured_request_locked(service, source_key);
         pthread_mutex_unlock(&service->lock);
-        if (needs_config) {
+        if (needs_config || single_pending_present(service->config, source_key)) {
             response->status = LATCD_STATUS_INVALID_MODULE;
             g_strlcpy(response->message,
                       "single-generation cache requires effective configuration",
@@ -5839,7 +6148,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
             return -1;
         }
     }
-    if (!source_reused) {
+    if (!source_reused && !effective) {
         publish_source_identity(service->config, &identity,
                                 response->source_sha256);
     }
@@ -6823,7 +7132,8 @@ static void precompile_request_worker(gpointer data, gpointer user_data)
         char source[65];
         digest_hex(response.source_sha256, source);
         pthread_mutex_lock(&work->service->lock);
-        needs_config = source_requires_configured_request_locked(work->service, source);
+        needs_config = source_requires_configured_request_locked(work->service, source) ||
+                       single_pending_present(work->config, source);
         pthread_mutex_unlock(&work->service->lock);
     }
     if (needs_config) {
@@ -7048,6 +7358,7 @@ static int run_service(const LatcdConfig *config)
         g_free(temporary_dir);
         return 1;
     }
+    recover_single_publications(config, temporary_dir);
     g_free(temporary_dir);
     uint8_t journal_build[32], journal_codegen[32];
     unsigned recovered_journals;

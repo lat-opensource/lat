@@ -56,6 +56,12 @@ elif [ -n "$guest" ]; then
 else
     "$latc" emit-aot-v2 "$native_image" "$work" >/dev/null
 fi
+if [ -n "${LATC_SINGLE_GEN_PUBLISH_REQUESTS:-}" ]; then
+    test -n "${LATC_SINGLE_GEN_CONFIG_VERIFY:-}"
+    cp -- "$LATC_SINGLE_GEN_PUBLISH_REQUESTS" "$work/published-requests.bin"
+    printf '\n.section .lat.aot.requests,"",@progbits\n.incbin "published-requests.bin"\n' \
+        >>"$work/module.S"
+fi
 report_timing emit_aot_v2
 link_phase_start=0
 if [ "$timing" -eq 1 ]; then

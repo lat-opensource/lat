@@ -280,13 +280,14 @@ static const Elf64_Shdr *metadata_section(const unsigned char *file, size_t size
     return found;
 }
 
-int lat_aot_v2_module_inspect_single_fd(
+static int inspect_single_fd(
     int fd, const LatAotExpectedV2 *expected, const uint8_t module_sha256[32],
     const uint8_t config_sha256[32], uint64_t sequence,
-    LatAotModuleInfoV2 *info, LatTbKeySet *published,
+    LatAotModuleInfoV2 *info, LatTbKeySet *published, uint8_t *actual_sha256,
     char *error, size_t error_size)
 {
-    if (!expected || !module_sha256 || !config_sha256 || !sequence || !info || !published) {
+    if (!expected || (!module_sha256 && !actual_sha256) || !config_sha256 ||
+        !sequence || !info || !published) {
         return fail(error, error_size, "invalid single-generation module arguments");
     }
     *published = (LatTbKeySet){0};
@@ -314,7 +315,7 @@ int lat_aot_v2_module_inspect_single_fd(
     }
     g_checksum_get_digest(sum, digest, &length);
     g_checksum_free(sum);
-    if (memcmp(digest, module_sha256, sizeof(digest))) {
+    if (module_sha256 && memcmp(digest, module_sha256, sizeof(digest))) {
         fail(error, error_size, "single-generation module digest mismatch");
         goto out;
     }
@@ -376,10 +377,29 @@ int lat_aot_v2_module_inspect_single_fd(
     if (published->count) {
         memcpy(published->keys, records, published->count * sizeof(*published->keys));
     }
+    if (actual_sha256) memcpy(actual_sha256, digest, sizeof(digest));
     result = 0;
 out:
     g_mapped_file_unref(actual.mapping);
     return result;
+}
+
+int lat_aot_v2_module_inspect_single_fd(
+    int fd, const LatAotExpectedV2 *expected, const uint8_t module_sha256[32],
+    const uint8_t config_sha256[32], uint64_t sequence,
+    LatAotModuleInfoV2 *info, LatTbKeySet *published, char *error, size_t error_size)
+{
+    return inspect_single_fd(fd, expected, module_sha256, config_sha256, sequence,
+                             info, published, NULL, error, error_size);
+}
+
+int lat_aot_v2_module_inspect_single_candidate_fd(
+    int fd, const LatAotExpectedV2 *expected, const uint8_t config_sha256[32],
+    uint64_t sequence, LatAotModuleInfoV2 *info, LatTbKeySet *published,
+    uint8_t module_sha256[32], char *error, size_t error_size)
+{
+    return inspect_single_fd(fd, expected, NULL, config_sha256, sequence,
+                             info, published, module_sha256, error, error_size);
 }
 
 int lat_aot_v2_module_read_tbset_file(
@@ -464,7 +484,7 @@ out:
 
 static int module_missing_tbset_file(
     const char *path, const char *tbset_path, LatAotModuleInfoV2 *info,
-    LatTbKeySet *missing, size_t *requested_count, const uint8_t *config_digest,
+    LatTbKeySet *missing, size_t *requested_count,
     char *error, size_t error_size)
 {
     memset(missing, 0, sizeof(*missing));
@@ -472,16 +492,6 @@ static int module_missing_tbset_file(
     ModuleTbView actual;
     if (module_tb_view_open(path, info, &actual, error, error_size)) {
         return -1;
-    }
-    if (config_digest) {
-        const unsigned char *data = (const void *)g_mapped_file_get_contents(actual.mapping);
-        const Elf64_Shdr *config = metadata_section(data,
-            g_mapped_file_get_length(actual.mapping), LAT_SINGLE_CONFIG_SECTION);
-        if (!config || config->sh_size != 32 ||
-            memcmp(data + config->sh_offset, config_digest, 32)) {
-            g_mapped_file_unref(actual.mapping);
-            return fail(error, error_size, "compiled module did not attest the effective configuration");
-        }
     }
     if (lat_tb_key_set_read_file(tbset_path, info->note.source_sha256,
                                  &tbset, error, error_size)) {
@@ -524,18 +534,18 @@ int lat_aot_v2_module_missing_tbset_file(
         return fail(error, error_size,
                     "invalid missing module TB set arguments");
     }
-    return module_missing_tbset_file(path, tbset_path, info, missing, NULL, NULL,
+    return module_missing_tbset_file(path, tbset_path, info, missing, NULL,
                                      error, error_size);
 }
 
-int lat_aot_v2_module_validate_configured_tbset_file(
+int lat_aot_v2_module_inspect_and_validate_tbset_file(
     const char *path, const char *tbset_path, LatAotModuleInfoV2 *info,
-    const uint8_t *config_digest, char *error, size_t error_size)
+    char *error, size_t error_size)
 {
     LatTbKeySet missing = {0};
     size_t requested = 0;
     if (module_missing_tbset_file(path, tbset_path, info, &missing,
-                                  &requested, config_digest, error, error_size)) {
+                                  &requested, error, error_size)) {
         return -1;
     }
     int result = 0;
@@ -548,12 +558,4 @@ int lat_aot_v2_module_validate_configured_tbset_file(
     }
     lat_tb_key_set_destroy(&missing);
     return result;
-}
-
-int lat_aot_v2_module_inspect_and_validate_tbset_file(
-    const char *path, const char *tbset_path, LatAotModuleInfoV2 *info,
-    char *error, size_t error_size)
-{
-    return lat_aot_v2_module_validate_configured_tbset_file(path, tbset_path, info,
-                                                            NULL, error, error_size);
 }
