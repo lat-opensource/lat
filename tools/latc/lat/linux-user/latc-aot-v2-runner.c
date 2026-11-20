@@ -968,10 +968,11 @@ static uint64_t discovered_elfs;
 
 void latc_aot_v2_fork_start(void)
 {
-    pthread_mutex_lock(&session_rpc_lock);
     pthread_mutex_lock(&elf_tracker_lock);
     pthread_mutex_lock(&submission_control_lock);
     pthread_mutex_lock(&submission_lock);
+    /* Runtime submission refreshes its session with submission_lock held. */
+    pthread_mutex_lock(&session_rpc_lock);
     pthread_mutex_lock(&key_journal_lock);
     pthread_mutex_lock(&tbset_lock);
 }
@@ -981,10 +982,10 @@ void latc_aot_v2_fork_end(CPUState *cpu, bool child)
     if (!child) {
         pthread_mutex_unlock(&tbset_lock);
         pthread_mutex_unlock(&key_journal_lock);
+        pthread_mutex_unlock(&session_rpc_lock);
         pthread_mutex_unlock(&submission_lock);
         pthread_mutex_unlock(&submission_control_lock);
         pthread_mutex_unlock(&elf_tracker_lock);
-        pthread_mutex_unlock(&session_rpc_lock);
         return;
     }
 
@@ -1035,10 +1036,10 @@ void latc_aot_v2_fork_end(CPUState *cpu, bool child)
 
     pthread_mutex_unlock(&tbset_lock);
     pthread_mutex_unlock(&key_journal_lock);
+    pthread_mutex_unlock(&session_rpc_lock);
     pthread_mutex_unlock(&submission_lock);
     pthread_mutex_unlock(&submission_control_lock);
     pthread_mutex_unlock(&elf_tracker_lock);
-    pthread_mutex_unlock(&session_rpc_lock);
     session_fork_child();
 }
 
