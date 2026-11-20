@@ -12,6 +12,7 @@
 #undef rename
 #undef pread
 #include <glib/gstdio.h>
+#include <sys/mman.h>
 #include "pe-fixture.h"
 
 extern ssize_t pread(int fd, void *buffer, size_t count, off_t offset);
@@ -204,7 +205,7 @@ static void test_pe_snapshots(void)
     int input_fd = open_test_tbset(input, &keys);
     char *key_snapshot = NULL;
     g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest,
-                                   &key_snapshot, error, sizeof(error)), ==, 0);
+                          NULL, NULL, &key_snapshot, error, sizeof(error)), ==, 0);
     LatTbKeySet captured;
     g_assert_cmpint(lat_tb_key_set_read_file(key_snapshot, digest, &captured,
                                             error, sizeof(error)), ==, 0);
@@ -215,9 +216,58 @@ static void test_pe_snapshots(void)
     lat_tb_key_set_destroy(&captured);
     g_assert_cmpint(g_unlink(key_snapshot), ==, 0);
     g_clear_pointer(&key_snapshot, g_free);
+
+    LatcdConfig service_config = { .cache_dir = directory };
+    LatTranslationConfig translation;
+    g_assert_cmpint(lat_translation_config_init(&translation, LATC_BUILD_ID,
+        LAT_CONFIG_ABI_X86_64, 1, error, sizeof(error)), ==, 0);
+    translation.values[LAT_CONFIG_PARALLEL] = 1;
+    g_autofree char *config_path = pe_config_path(&service_config, digest);
+    g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest,
+        &service_config, NULL, &key_snapshot, error, sizeof(error)), ==, -1);
+    g_assert_false(g_file_test(config_path, G_FILE_TEST_EXISTS));
+    for (int attempt = 0; attempt < 3; attempt++) {
+        g_autoptr(GBytes) encoded = NULL;
+        g_assert_cmpint(lat_translation_config_encode(&translation, &encoded,
+            error, sizeof(error)), ==, 0);
+        gsize config_size;
+        const void *bytes = g_bytes_get_data(encoded, &config_size);
+        int submitted = memfd_create("pe-submission", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        g_assert_cmpint(submitted, >=, 0);
+        g_assert_cmpint(lat_tb_key_set_write_fd(submitted, &keys, error,
+            sizeof(error)), ==, 0);
+        g_assert_cmpint(lat_tb_key_set_append_submission_config(submitted,
+            bytes, config_size, error, sizeof(error)), ==, 0);
+        g_assert_cmpint(lat_tb_key_set_read_fd(submitted, digest, &captured,
+            error, sizeof(error)), ==, -1);
+        if (attempt) {
+            g_assert_cmpint(fcntl(submitted, F_ADD_SEALS,
+                F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK), ==, 0);
+        }
+        g_assert_cmpint(snapshot_tbset(submitted, snapshot, directory, digest,
+            &service_config, NULL, &key_snapshot, error, sizeof(error)), ==,
+            attempt == 1 ? 0 : -1);
+        if (attempt == 1) {
+            uint8_t admitted[LAT_AOT_V2_PE_CONFIG_CAPACITY];
+            g_assert_cmpint(read_pe_config(config_path, admitted,
+                sizeof(admitted)), ==, (ssize_t)config_size);
+            g_assert_cmpmem(admitted, config_size, bytes, config_size);
+            g_assert_cmpint(lat_tb_key_set_read_file(key_snapshot, digest,
+                &captured, error, sizeof(error)), ==, 0);
+            lat_tb_key_set_destroy(&captured);
+            g_assert_cmpint(g_unlink(key_snapshot), ==, 0);
+            g_clear_pointer(&key_snapshot, g_free);
+            translation.values[LAT_CONFIG_SOFTFPU] = 1;
+        } else {
+            g_assert_null(key_snapshot);
+        }
+        if (attempt == 2) g_assert_nonnull(strstr(error, "configuration differs"));
+        g_assert_cmpint(close(submitted), ==, 0);
+    }
+
     digest[0] ^= 1;
     g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest,
-                                   &key_snapshot, error, sizeof(error)), ==, -1);
+                          NULL, NULL, &key_snapshot, error, sizeof(error)), ==, -1);
     g_assert_null(key_snapshot);
     digest[0] ^= 1;
     g_assert_cmpint(close(input_fd), ==, 0);
@@ -230,7 +280,7 @@ static void test_pe_snapshots(void)
         keys.count = 1;
         input_fd = open_test_tbset(input, &keys);
         g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest,
-            &key_snapshot, error, sizeof(error)), ==, -1);
+            NULL, NULL, &key_snapshot, error, sizeof(error)), ==, -1);
         g_assert_null(key_snapshot);
         g_assert_nonnull(strstr(error, "outside executable segments"));
         g_assert_cmpint(close(input_fd), ==, 0);

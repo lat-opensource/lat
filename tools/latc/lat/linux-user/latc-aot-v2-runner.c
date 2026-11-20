@@ -254,6 +254,7 @@ static bool aot_v2_reject_miss;
 static bool aot_v2_collect_only;
 static bool key_journal_enabled;
 static int key_journal_config_fd = -1;
+static GBytes *pe_submission_config;
 static uint8_t key_journal_config_digest[32];
 static pthread_mutex_t key_journal_lock = PTHREAD_MUTEX_INITIALIZER;
 #define LAT_AOT_V2_PROTECTED_OBJECT_LIMIT 1024
@@ -2531,9 +2532,18 @@ static bool submit_runtime_tbsets(void)
             key_set.keys[i].flags = entry->flags;
         }
         int failed = output_fd < 0 || !key_set.keys;
-        if (!failed && (lat_tb_key_set_write_fd(
-                            output_fd, &key_set, error, sizeof(error)) ||
-                        fsync(output_fd))) {
+        if (!failed && lat_tb_key_set_write_fd(
+                            output_fd, &key_set, error, sizeof(error))) {
+            failed = 1;
+        }
+        if (!failed && stats->pe_image) {
+            gsize size = 0;
+            const void *bytes = pe_submission_config ?
+                g_bytes_get_data(pe_submission_config, &size) : NULL;
+            failed = lat_tb_key_set_append_submission_config(output_fd,
+                         bytes, size, error, sizeof(error)) != 0;
+        }
+        if (!failed && fsync(output_fd)) {
             failed = 1;
         }
         if (!failed && fcntl(output_fd, F_ADD_SEALS,
@@ -5400,6 +5410,16 @@ bool latc_aot_v2_key_retry_service(CPUState *cpu)
 
 int latc_aot_v2_prepare(CPUArchState *env)
 {
+    if (latc_aot_v2_mapping_enabled() && lat_aot_socket_path() &&
+        !pe_submission_config) {
+        LatTranslationConfig config;
+        latx_translation_config_capture(env, env_cpu(env)->tcg_cflags, &config);
+        char error[256];
+        if (lat_translation_config_encode(&config, &pe_submission_config,
+                                           error, sizeof(error))) {
+            fprintf(stderr, "latx: cannot encode PE submission configuration: %s\n", error);
+        }
+    }
     if (key_journal_enabled && key_journal_config_fd < 0) {
         char error[256] = "missing daemon socket";
         if (!lat_aot_socket_path() || prepare_key_journal_config(env, error, sizeof(error))) {

@@ -933,6 +933,13 @@ assembler. They are not formatted as a large C source file for the host C
 compiler to parse. `latcd` accepts a cached module as a TB-set hit only when
 every requested `(RVA, flags)` pair exists in that module.
 
+Runtime PE submissions carry the runner's effective translation configuration,
+so the service does not need `LATC_PE_TARGET_CONFIG` in its environment.
+`latcd` binds that configuration to the source's cache entries and rejects
+incompatible submissions before merging keys. `LATC_PE_TARGET_CONFIG` remains
+an explicit input for older, configuration-less TB-set submissions, not an
+override for a runner's effective configuration.
+
 Module translation handles code-buffer exhaustion by bisecting the complete
 input TB set, translating both halves, and merging their native images before
 linking one module. Only the offline translator's dedicated buffer-exhaustion

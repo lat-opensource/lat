@@ -88,6 +88,7 @@ int lat_tb_key_set_sort_unique(LatTbKeySet *set,
 
 static int read_fd(int fd, const uint8_t expected_source[32],
                    const uint8_t expected_sha256[32], LatTbKeySet *set,
+                   void *config, size_t capacity, size_t *config_size,
                    char *error, size_t error_size)
 {
     if (fd < 0 || !set) {
@@ -108,13 +109,27 @@ static int read_fd(int fd, const uint8_t expected_source[32],
         header.header_size != sizeof(header) ||
         header.record_count > LAT_AOT_V2_TBSET_RECORD_LIMIT ||
         header.record_count > (SIZE_MAX / sizeof(LatTbKey)) ||
-        (uint64_t)status.st_size != sizeof(header) +
-            header.record_count * sizeof(LatTbKey) ||
         (expected_source && memcmp(header.source_sha256, expected_source, 32))) {
         errno = ENOEXEC;
         return fail(error, error_size, "TB key set header is invalid");
     }
     size_t bytes = (size_t)header.record_count * sizeof(LatTbKey);
+    uint64_t end = sizeof(header) + (uint64_t)bytes;
+    uint64_t size = status.st_size;
+    if (size < end || size - end > capacity) {
+        errno = ENOEXEC;
+        return fail(error, error_size, "TB key set header is invalid");
+    }
+    if (size != end) {
+        int seals = fcntl(fd, F_GET_SEALS);
+        int required = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK;
+        if (seals < 0 || (seals & required) != required ||
+            pread(fd, config, size - end, end) != (ssize_t)(size - end)) {
+            errno = ENOEXEC;
+            return fail(error, error_size, "PE submission requires a sealed configuration");
+        }
+    }
+    if (config_size) *config_size = size - end;
     LatTbKey *keys = bytes ? malloc(bytes) : NULL;
     if (bytes && !keys) {
         return fail(error, error_size, "out of memory reading TB key set");
@@ -151,7 +166,16 @@ static int read_fd(int fd, const uint8_t expected_source[32],
 int lat_tb_key_set_read_fd(int fd, const uint8_t expected_source[32],
                            LatTbKeySet *set, char *error, size_t error_size)
 {
-    return read_fd(fd, expected_source, NULL, set, error, error_size);
+    return read_fd(fd, expected_source, NULL, set, NULL, 0, NULL,
+                   error, error_size);
+}
+
+int lat_tb_key_set_read_submission_fd(int fd, const uint8_t expected_source[32],
+    LatTbKeySet *set, void *config, size_t capacity, size_t *config_size,
+    char *error, size_t error_size)
+{
+    return read_fd(fd, expected_source, NULL, set, config, capacity,
+                   config_size, error, error_size);
 }
 
 int lat_tb_key_set_read_file_verified(const char *path,
@@ -166,7 +190,7 @@ int lat_tb_key_set_read_file_verified(const char *path,
                     strerror(errno));
     }
     int result = read_fd(fd, expected_source, expected_sha256, set,
-                         error, error_size);
+                         NULL, 0, NULL, error, error_size);
     close(fd);
     return result;
 }
@@ -228,6 +252,18 @@ int lat_tb_key_set_write_fd(int fd, const LatTbKeySet *set,
         (bytes && write_all_at(fd, set->keys, bytes, sizeof(header)))) {
         return fail(error, error_size, "cannot write TB key set: %s",
                     strerror(errno));
+    }
+    return 0;
+}
+
+int lat_tb_key_set_append_submission_config(int fd, const void *config,
+    size_t size, char *error, size_t error_size)
+{
+    struct stat status;
+    if (!config || !size || size > LAT_AOT_V2_PE_CONFIG_CAPACITY ||
+        fstat(fd, &status) ||
+        write_all_at(fd, config, size, status.st_size)) {
+        return fail(error, error_size, "cannot write PE submission configuration");
     }
     return 0;
 }

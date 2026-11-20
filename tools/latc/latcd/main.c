@@ -4,6 +4,7 @@
 
 #include "latcd-protocol.h"
 #include "lat-aot-v2.h"
+#include "lat-translation-config.h"
 #include "lat-tb-key-set.h"
 #include "latc-build-id.h"
 #include "module-inspect.h"
@@ -878,9 +879,87 @@ static void publish_source_identity(const LatcdConfig *config,
     g_free(directory);
 }
 
+static int journal_build_id(uint8_t build[32]);
+
+static char *pe_config_path(const LatcdConfig *config, const uint8_t digest[32])
+{
+    char hex[65];
+    digest_hex(digest, hex);
+    g_autofree char *name = g_strdup_printf("%s.pe-config", hex);
+    return g_build_filename(config->cache_dir, ".tbsets", name, NULL);
+}
+
+static ssize_t read_pe_config(const char *path, void *bytes, size_t capacity)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    ssize_t count = -1;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 &&
+        (uint64_t)st.st_size <= capacity) {
+        count = pread(fd, bytes, st.st_size, 0);
+        if (count != st.st_size) count = -1;
+    }
+    close(fd);
+    if (count < 0) errno = EINVAL;
+    return count;
+}
+
+static int admit_pe_config(const LatcdConfig *config, const uint8_t digest[32],
+                           uint8_t *bytes, size_t size, char *error, size_t len)
+{
+    if (!size) {
+        const char *override = getenv("LATC_PE_TARGET_CONFIG");
+        ssize_t count = override && *override ?
+            read_pe_config(override, bytes, LAT_AOT_V2_PE_CONFIG_CAPACITY) : -1;
+        if (count < 0) return fail(error, len, "missing PE submission configuration");
+        size = count;
+    }
+    LatTranslationConfig decoded;
+    uint8_t build[32];
+    if (journal_build_id(build) ||
+        lat_translation_config_decode(bytes, size, build, &decoded, error, len) ||
+        decoded.guest_abi != LAT_CONFIG_ABI_X86_64 || decoded.native_replay_domain ||
+        decoded.values[LAT_CONFIG_LEGACY_AOT] || !decoded.values[LAT_CONFIG_PARALLEL]) {
+        return fail(error, len, "invalid PE submission configuration");
+    }
+    g_autofree char *path = pe_config_path(config, digest);
+    uint8_t existing[LAT_AOT_V2_PE_CONFIG_CAPACITY];
+    ssize_t count = read_pe_config(path, existing, sizeof(existing));
+    if (count >= 0 || errno != ENOENT) {
+        return count == (ssize_t)size && !memcmp(bytes, existing, size) ? 0 :
+            fail(error, len, "PE configuration differs from the cache; use a separate cache");
+    }
+
+    /* A source's canonical TB keys and current module share this identity. */
+    g_autofree char *directory = g_path_get_dirname(path);
+    char hex[65];
+    digest_hex(digest, hex);
+    g_autofree char *current_name = g_strdup_printf("%s.current", hex);
+    g_autofree char *known_name = g_strdup_printf("%s.tbset", hex);
+    g_autofree char *current = g_build_filename(config->cache_dir, current_name, NULL);
+    g_autofree char *known = g_build_filename(directory, known_name, NULL);
+    if (g_file_test(current, G_FILE_TEST_EXISTS) ||
+        g_file_test(known, G_FILE_TEST_EXISTS)) {
+        return fail(error, len, "existing PE cache has no configuration binding");
+    }
+    if (ensure_private_directory(directory, error, len)) return -1;
+    g_autofree char *tmp = g_build_filename(directory, "pe-config-XXXXXX", NULL);
+    int fd = g_mkstemp_full(tmp, O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return fail(error, len, "cannot create PE configuration snapshot");
+    bool ok = write(fd, bytes, size) == (ssize_t)size && !fchmod(fd, 0400) && !fsync(fd);
+    if (close(fd)) ok = false;
+    if (ok) ok = !link(tmp, path);
+    unlink(tmp);
+    if (!ok) return fail(error, len, "cannot publish PE configuration snapshot");
+    return sync_directory(directory, error, len);
+}
+
 static int snapshot_tbset(int tbset_fd, const char *source_path,
                           const char *temporary_dir,
                           const uint8_t source_digest[32],
+                          const LatcdConfig *admission_config,
+                          const char *journal_config_path,
                           char **snapshot_path,
                           char *error, size_t error_size)
 {
@@ -937,9 +1016,28 @@ static int snapshot_tbset(int tbset_fd, const char *source_path,
     }
 
     LatTbKeySet set;
-    if (lat_tb_key_set_read_fd(tbset_fd, source_digest, &set,
-                               error, error_size)) {
+    uint8_t pe_config[LAT_AOT_V2_PE_CONFIG_CAPACITY];
+    size_t pe_config_size = 0;
+    int read_result = pe && admission_config ?
+        lat_tb_key_set_read_submission_fd(tbset_fd, source_digest, &set,
+            pe_config, sizeof(pe_config), &pe_config_size, error, error_size) :
+        lat_tb_key_set_read_fd(tbset_fd, source_digest, &set, error, error_size);
+    if (read_result) {
         return -1;
+    }
+    if (pe && admission_config && journal_config_path) {
+        ssize_t size = read_pe_config(journal_config_path, pe_config,
+                                      sizeof(pe_config));
+        if (size < 0) {
+            lat_tb_key_set_destroy(&set);
+            return fail(error, error_size,
+                        "cannot read the PE journal configuration");
+        }
+        pe_config_size = size;
+    }
+    if (pe && admission_config && !set.count) {
+        lat_tb_key_set_destroy(&set);
+        return fail(error, error_size, "PE submission requires observed keys");
     }
     for (size_t record = 0; record < set.count; record++) {
         uint64_t rva = set.keys[record].guest_rva;
@@ -976,6 +1074,10 @@ static int snapshot_tbset(int tbset_fd, const char *source_path,
     if (close(output_fd)) result = -1;
     output_fd = -1;
     lat_tb_key_set_destroy(&set);
+    if (!result && pe && admission_config) {
+        result = admit_pe_config(admission_config, source_digest,
+                                 pe_config, pe_config_size, error, error_size);
+    }
     if (result) {
         if (output_fd >= 0) close(output_fd);
         unlink(path);
@@ -1278,10 +1380,10 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     bool pe = lat_pe_image_has_magic_fd_v2(fd);
     close(fd);
-    const char *pe_target_config = pe ? getenv("LATC_PE_TARGET_CONFIG") : NULL;
-    if (pe && (!tbset || static_tbset || !pe_target_config || !*pe_target_config)) {
+    g_autofree char *pe_target_config = pe ? pe_config_path(config, digest) : NULL;
+    if (pe && (!tbset || static_tbset || access(pe_target_config, R_OK))) {
         return fail(error, error_size,
-                    "PE compilation requires observed keys and LATC_PE_TARGET_CONFIG");
+                    "PE compilation requires observed keys and a validated target configuration");
     }
     const char *arguments[] = {
         config->compiler, "compile-module", source,
@@ -3972,7 +4074,8 @@ static int process_request(const LatcdConfig *config, int source_fd,
     publish_source_identity(config, &identity, response->source_sha256);
     if (tbset_fd >= 0 && snapshot_tbset(
             tbset_fd, snapshot, temporary_dir, response->source_sha256,
-            &tbset, error, sizeof(error))) {
+            static_tbset ? NULL : config, NULL, &tbset,
+            error, sizeof(error))) {
         response->status = LATCD_STATUS_BAD_REQUEST;
         goto out;
     }
@@ -4591,8 +4694,8 @@ static void *compiler_worker(void *opaque)
                               strerror(errno));
             } else {
                 result = snapshot_tbset(
-                    tbset_fd, job->snapshot, temporary_dir, job->digest,
-                    &stable_tbset, error, sizeof(error));
+                    tbset_fd, job->snapshot, temporary_dir, job->digest, NULL,
+                    NULL, &stable_tbset, error, sizeof(error));
             }
             if (tbset_fd >= 0) close(tbset_fd);
             g_free(temporary_dir);
@@ -5376,7 +5479,7 @@ static void service_defer_request_locked(
 }
 
 static int service_queue_request(LatcdService *service, int source_fd,
-                                 int tbset_fd,
+                                 int tbset_fd, const char *journal_config_path,
                                  const LatcdRequestV2 *request,
                                  LatcdResponseV2 *response)
 {
@@ -5406,7 +5509,9 @@ static int service_queue_request(LatcdService *service, int source_fd,
     }
     if (tbset_fd >= 0 && snapshot_tbset(
             tbset_fd, snapshot, temporary_dir, response->source_sha256,
-            &tbset, error, sizeof(error))) {
+            request->operation == LATCD_OP_SUBMIT_STATIC_KEYS ? NULL :
+                service->config,
+            journal_config_path, &tbset, error, sizeof(error))) {
         response->status = LATCD_STATUS_BAD_REQUEST;
         g_strlcpy(response->message, error, sizeof(response->message));
         unlink(snapshot);
@@ -5952,8 +6057,10 @@ static int journal_queue_receipts(const LatcdConfig *config,
                 .request_id = atomic_fetch_add(&request_sequence, 1) + 1,
             };
             LatcdResponseV2 item;
+            g_autofree char *journal_config_path = g_build_filename(
+                root_path, name, "config", NULL);
             int result = service_queue_request(service, source, receipt,
-                                               &request, &item);
+                                               journal_config_path, &request, &item);
             accepted = MAX(accepted, item.accepted_sequence);
             published = MAX(published, item.published_sequence);
             if (result) {
@@ -6709,7 +6816,7 @@ static int run_service(const LatcdConfig *config)
                           "channel only accepts runtime keys or journal operations",
                           sizeof(response.message));
             } else {
-                service_queue_request(&service, source, tbset,
+                service_queue_request(&service, source, tbset, NULL,
                                       &request, &response);
             }
             /* A client that abandons its reply must not block the service. */
@@ -6780,7 +6887,7 @@ static int run_service(const LatcdConfig *config)
         } else if (request.operation == LATCD_OP_SUBMIT_KEYS ||
                    request.operation == LATCD_OP_SUBMIT_SESSION_KEYS ||
                    request.operation == LATCD_OP_SUBMIT_STATIC_KEYS) {
-            service_queue_request(&service, source, tbset, &request,
+            service_queue_request(&service, source, tbset, NULL, &request,
                                   &response);
         } else if (request.operation == LATCD_OP_REGISTER_JOURNAL ||
                    request.operation == LATCD_OP_REGISTER_JOURNAL_CAPABILITY) {
