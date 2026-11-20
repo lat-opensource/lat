@@ -60,13 +60,22 @@ int latcd_socket_address(const char *path, struct sockaddr_un *address,
     return 0;
 }
 
-static int expected_descriptors(const LatcdRequestV2 *request)
+static bool has_config(const LatcdRequestV2 *request)
+{
+    return request->operation == LATCD_OP_SUBMIT_SINGLE_KEYS ||
+           request->operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS ||
+           request->operation == LATCD_OP_PRECOMPILE_SINGLE_SOURCE;
+}
+
+static int expected_data_descriptors(const LatcdRequestV2 *request)
 {
     if (request->operation == LATCD_OP_SUBMIT_KEYS) return 2;
+    if (request->operation == LATCD_OP_SUBMIT_SINGLE_KEYS) return 2;
     if (request->operation == LATCD_OP_SUBMIT_STATIC_KEYS) return 2;
     if (request->operation == LATCD_OP_FLUSH_SOURCE) return 1;
     if (request->operation == LATCD_OP_FLUSH_ALL) return 0;
     if (request->operation == LATCD_OP_PRECOMPILE_SOURCE) return 1;
+    if (request->operation == LATCD_OP_PRECOMPILE_SINGLE_SOURCE) return 1;
     if (request->operation == LATCD_OP_HELLO) return 0;
     if (request->operation == LATCD_OP_OPEN_CHANNEL) return 0;
     if (request->operation == LATCD_OP_REGISTER_JOURNAL) return 2;
@@ -77,6 +86,7 @@ static int expected_descriptors(const LatcdRequestV2 *request)
     if (request->operation == LATCD_OP_SESSION_HEARTBEAT) return 0;
     if (request->operation == LATCD_OP_SESSION_DETACH) return 0;
     if (request->operation == LATCD_OP_SUBMIT_SESSION_KEYS) return 2;
+    if (request->operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS) return 2;
     return -1;
 }
 
@@ -85,16 +95,18 @@ static int request_header_valid(const LatcdRequestV2 *request)
     return request->magic == LATCD_REQUEST_MAGIC &&
            request->version == LATCD_PROTOCOL_VERSION &&
            request->size == sizeof(*request) &&
-           expected_descriptors(request) >= 0;
+           expected_data_descriptors(request) >= 0;
 }
 
-static int send_request(int socket_fd, int source_fd, int keys_fd,
-                         int reply_fd, const LatcdRequestV2 *request,
-                         char *error, size_t error_size)
+int latcd_send_request_with_config(int socket_fd, int source_fd, int keys_fd,
+                                    int config_fd, int reply_fd,
+                                    const LatcdRequestV2 *request,
+                                    char *error, size_t error_size)
 {
-    int count = request ? expected_descriptors(request) : -1;
+    int count = request ? expected_data_descriptors(request) : -1;
     if (socket_fd < 0 || !request || !request_header_valid(request) ||
-        (count >= 1 && source_fd < 0) || (count == 2 && keys_fd < 0)) {
+        (count >= 1 && source_fd < 0) || (count == 2 && keys_fd < 0) ||
+        has_config(request) != (config_fd >= 0)) {
         errno = EINVAL;
         return fail(error, error_size, "invalid latcd request arguments");
     }
@@ -107,10 +119,11 @@ static int send_request(int socket_fd, int source_fd, int keys_fd,
     iov.iov_base = &packet;
     union {
         struct cmsghdr align;
-        unsigned char bytes[CMSG_SPACE(sizeof(int) * 3)];
+        unsigned char bytes[CMSG_SPACE(sizeof(int) * 4)];
     } control = {0};
     struct msghdr message = { .msg_iov = &iov, .msg_iovlen = 1 };
-    int descriptors[3] = { source_fd, keys_fd };
+    int descriptors[4] = { source_fd, keys_fd };
+    if (config_fd >= 0) descriptors[count++] = config_fd;
     if (reply_fd >= 0) {
         descriptors[count++] = reply_fd;
     }
@@ -138,8 +151,8 @@ int latcd_send_request(int socket_fd, int source_fd, int keys_fd,
                        const LatcdRequestV2 *request,
                        char *error, size_t error_size)
 {
-    return send_request(socket_fd, source_fd, keys_fd, -1, request,
-                         error, error_size);
+    return latcd_send_request_with_config(socket_fd, source_fd, keys_fd,
+                                          -1, -1, request, error, error_size);
 }
 
 int latcd_send_channel_request(int socket_fd, int source_fd, int keys_fd,
@@ -150,13 +163,14 @@ int latcd_send_channel_request(int socket_fd, int source_fd, int keys_fd,
         errno = EINVAL;
         return fail(error, error_size, "missing channel reply descriptor");
     }
-    return send_request(socket_fd, source_fd, keys_fd, reply_fd, request,
-                         error, error_size);
+    return latcd_send_request_with_config(socket_fd, source_fd, keys_fd,
+                                          -1, reply_fd, request, error, error_size);
 }
 
-static int receive_request(int socket_fd, LatcdRequestV2 *request,
-                            int *source_fd, int *keys_fd, int *reply_fd,
-                            char *error, size_t error_size)
+int latcd_receive_request_with_config(int socket_fd, LatcdRequestV2 *request,
+                                       int *source_fd, int *keys_fd,
+                                       int *config_fd, int *reply_fd,
+                                       char *error, size_t error_size)
 {
     if (socket_fd < 0 || !request || !source_fd || !keys_fd) {
         errno = EINVAL;
@@ -164,6 +178,7 @@ static int receive_request(int socket_fd, LatcdRequestV2 *request,
     }
     *source_fd = -1;
     *keys_fd = -1;
+    if (config_fd) *config_fd = -1;
     if (reply_fd) {
         *reply_fd = -1;
     }
@@ -183,6 +198,10 @@ static int receive_request(int socket_fd, LatcdRequestV2 *request,
     do {
         received = recvmsg(socket_fd, &message, MSG_CMSG_CLOEXEC);
     } while (received < 0 && errno == EINTR);
+    if (received < 0) {
+        return fail(error, error_size, "cannot receive latcd request: %s",
+                    strerror(errno));
+    }
     int descriptors[4];
     size_t descriptor_count = 0;
     for (struct cmsghdr *header = CMSG_FIRSTHDR(&message); header;
@@ -201,11 +220,14 @@ static int receive_request(int socket_fd, LatcdRequestV2 *request,
         LATCD_CHANNEL_REQUEST_MAGIC : LATCD_REQUEST_MAGIC);
     LatcdRequestV2 normalized = *request;
     normalized.magic = LATCD_REQUEST_MAGIC;
-    int expected = magic_valid && request_header_valid(&normalized) ?
-                   expected_descriptors(&normalized) : -1;
+    int data_count = magic_valid && request_header_valid(&normalized) ?
+                     expected_data_descriptors(&normalized) : -1;
+    bool configured = has_config(&normalized);
+    int expected = data_count + configured;
     if (received != sizeof(*request) ||
         (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
-        expected < 0 || descriptor_count != (size_t)expected + channel) {
+        data_count < 0 || (configured && !config_fd) ||
+        descriptor_count != (size_t)expected + channel) {
         for (size_t i = 0; i < descriptor_count; i++) close(descriptors[i]);
         errno = EPROTO;
         return fail(error, error_size,
@@ -230,8 +252,9 @@ static int receive_request(int socket_fd, LatcdRequestV2 *request,
         *reply_fd = reply;
     }
     *request = normalized;
-    if (expected >= 1) *source_fd = descriptors[0];
-    if (expected == 2) *keys_fd = descriptors[1];
+    if (data_count >= 1) *source_fd = descriptors[0];
+    if (data_count == 2) *keys_fd = descriptors[1];
+    if (configured) *config_fd = descriptors[data_count];
     return 0;
 }
 
@@ -239,8 +262,8 @@ int latcd_receive_request(int socket_fd, LatcdRequestV2 *request,
                           int *source_fd, int *keys_fd,
                           char *error, size_t error_size)
 {
-    return receive_request(socket_fd, request, source_fd, keys_fd, NULL,
-                            error, error_size);
+    return latcd_receive_request_with_config(socket_fd, request, source_fd,
+                                             keys_fd, NULL, NULL, error, error_size);
 }
 
 int latcd_receive_channel_request(int socket_fd, LatcdRequestV2 *request,
@@ -251,8 +274,8 @@ int latcd_receive_channel_request(int socket_fd, LatcdRequestV2 *request,
         errno = EINVAL;
         return fail(error, error_size, "missing channel reply output");
     }
-    return receive_request(socket_fd, request, source_fd, keys_fd, reply_fd,
-                            error, error_size);
+    return latcd_receive_request_with_config(socket_fd, request, source_fd,
+                                             keys_fd, NULL, reply_fd, error, error_size);
 }
 
 static int send_response(int socket_fd, const LatcdResponseV2 *response,

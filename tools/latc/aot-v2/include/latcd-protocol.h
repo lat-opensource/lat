@@ -48,6 +48,11 @@ enum LatcdOperation {
      * The daemon unions the canonical source key set but defers compilation
      * until session close or an explicit flush barrier. */
     LATCD_OP_SUBMIT_SESSION_KEYS = 15,
+    /* Cold single-generation requests append a sealed configuration fd to
+     * their legacy source/TBSET descriptors, before any channel reply fd. */
+    LATCD_OP_SUBMIT_SINGLE_KEYS = 16,
+    LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS = 17,
+    LATCD_OP_PRECOMPILE_SINGLE_SOURCE = 18,
 };
 
 enum LatcdStatus {
@@ -97,6 +102,16 @@ int latcd_send_channel_request(int socket_fd, int source_fd, int keys_fd,
 int latcd_receive_channel_request(int socket_fd, LatcdRequestV2 *request,
                                   int *source_fd, int *keys_fd, int *reply_fd,
                                   char *error, size_t error_size);
+/* reply_fd >= 0 (send) or a non-NULL reply output (receive) selects the
+ * channel framing. config_fd is required only by the configured operations. */
+int latcd_send_request_with_config(int socket_fd, int source_fd, int keys_fd,
+                                    int config_fd, int reply_fd,
+                                    const LatcdRequestV2 *request,
+                                    char *error, size_t error_size);
+int latcd_receive_request_with_config(int socket_fd, LatcdRequestV2 *request,
+                                       int *source_fd, int *keys_fd,
+                                       int *config_fd, int *reply_fd,
+                                       char *error, size_t error_size);
 int latcd_send_response(int socket_fd, const LatcdResponseV2 *response,
                         char *error, size_t error_size);
 int latcd_receive_response(int socket_fd, LatcdResponseV2 *response,

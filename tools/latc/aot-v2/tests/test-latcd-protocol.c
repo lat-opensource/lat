@@ -297,6 +297,53 @@ static int test_channel(int sender, int receiver, int source)
     return 0;
 }
 
+static int test_configured_requests(int sender, int receiver, int source)
+{
+    uint32_t ops[] = { LATCD_OP_SUBMIT_SINGLE_KEYS, LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS,
+                       LATCD_OP_PRECOMPILE_SINGLE_SOURCE };
+    char error[128] = {0};
+    int replies[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, replies)) {
+        return fail("configured reply socketpair failed");
+    }
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+        LatcdRequestV2 packet = {
+            .magic = LATCD_REQUEST_MAGIC, .version = LATCD_PROTOCOL_VERSION,
+            .size = sizeof(packet), .operation = ops[i], .request_id = 71, .sequence = 82,
+        };
+        int keys = ops[i] == LATCD_OP_PRECOMPILE_SINGLE_SOURCE ? -1 : source;
+        int reply = ops[i] == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS ? replies[1] : -1;
+        LatcdRequestV2 received;
+        int a, b, cfg, out_reply;
+        if (latcd_send_request_with_config(sender, source, keys, source, reply,
+                                           &packet, error, sizeof(error)) ||
+            latcd_receive_request_with_config(receiver, &received, &a, &b, &cfg,
+                        reply < 0 ? NULL : &out_reply, error, sizeof(error)) ||
+            memcmp(&packet, &received, sizeof(packet)) || a < 0 || cfg < 0 ||
+            (b < 0) != (keys < 0) || !(fcntl(cfg, F_GETFD) & FD_CLOEXEC)) {
+            return fail("configured request descriptor layout is invalid");
+        }
+        close(a);
+        if (b >= 0) close(b);
+        close(cfg);
+        if (reply >= 0) close(out_reply);
+        if (!latcd_send_request_with_config(sender, source, keys, -1, reply,
+                                            &packet, error, sizeof(error))) {
+            return fail("configured request sent without configuration fd");
+        }
+        unsigned before = open_descriptor_count();
+        if (latcd_send_request_with_config(sender, source, keys, source, -1,
+                                           &packet, error, sizeof(error)) ||
+            !latcd_receive_request(receiver, &received, &a, &b, error, sizeof(error)) ||
+            a >= 0 || b >= 0 || open_descriptor_count() != before) {
+            return fail("legacy receiver accepted or leaked configured descriptors");
+        }
+    }
+    close(replies[0]);
+    close(replies[1]);
+    return 0;
+}
+
 int main(void)
 {
     int sockets[2];
@@ -452,7 +499,8 @@ int main(void)
         return fail("request with invalid header was accepted");
     }
 
-    if (test_channel(sockets[0], sockets[1], source)) {
+    if (test_channel(sockets[0], sockets[1], source) ||
+        test_configured_requests(sockets[0], sockets[1], source)) {
         return 1;
     }
     close(source);

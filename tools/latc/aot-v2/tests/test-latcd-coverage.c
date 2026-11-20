@@ -125,6 +125,20 @@ int coverage_dlclose(void *handle) { (void)handle; return 0; }
 #include "test-module-coverage.c"
 #undef main
 
+static int effective_config_fd(const LatTranslationConfig *config, bool sealed)
+{
+    g_autoptr(GBytes) encoded = NULL;
+    g_assert_cmpint(lat_translation_config_encode(config, &encoded, NULL, 0), ==, 0);
+    gsize size;
+    const void *bytes = g_bytes_get_data(encoded, &size);
+    int fd = memfd_create("test-effective-config", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(write(fd, bytes, size), ==, size);
+    if (sealed) g_assert_cmpint(fcntl(fd, F_ADD_SEALS,
+        F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL), ==, 0);
+    return fd;
+}
+
 static void test_two_file_recovery(void)
 {
     g_autofree char *cache = g_dir_make_tmp("latcd-two-file-XXXXXX", NULL);
@@ -144,13 +158,27 @@ static void test_two_file_recovery(void)
     digest_hex(digest, source);
     LatSingleCurrent current = {.sequence = 71};
     g_assert_cmpint(hex_digest(LATC_BUILD_ID, current.build_id), ==, 0);
-    memset(current.config_sha256, 0x53, 32);
+    LatTranslationConfig effective;
+    g_assert_cmpint(lat_translation_config_init(&effective, LATC_BUILD_ID,
+        LAT_CONFIG_ABI_X86_64, 1, NULL, 0), ==, 0);
+    effective.compatibility_complete = true;
+    effective.values[LAT_CONFIG_PARALLEL] = 1;
+    g_assert_cmpint(lat_translation_config_digest(&effective, current.config_sha256,
+                                                 NULL, 0), ==, 0);
+    int match = effective_config_fd(&effective, true);
+    int unsealed = effective_config_fd(&effective, false);
+    effective.values[LAT_CONFIG_CVT_OPT] = 1;
+    int mismatch = effective_config_fd(&effective, true);
+    effective.compatibility_complete = false;
+    int incomplete = effective_config_fd(&effective, true);
     snprintf(current.module, sizeof(current.module), "%s-%s.so", source, source);
     g_autofree char *module = g_build_filename(cache, current.module, NULL);
     g_autofree char *manifest = g_strdup_printf("%s/%s.current", cache, source);
     LatAotTbV2 tb = {.guest_rva = 0x400, .host_size = 4, .flags = 3};
     gsize size;
-    g_autofree char *data = single_module_data(module, &size, &tb, 1);
+    LatAotTbV2 actual[] = {tb, {.guest_rva = 0x410, .host_offset = 4,
+                                .host_size = 4, .flags = 3}};
+    g_autofree char *data = single_module_data(module, &size, actual, G_N_ELEMENTS(actual));
     LatAotNoteV2 *note = (void *)(data + LAT_AOT_TEST_NOTE_OFFSET + 16);
     memcpy(note->source_sha256, digest, 32);
     expected_codegen_id(note->codegen_id);
@@ -189,10 +217,39 @@ static void test_two_file_recovery(void)
             g_assert_cmpuint(state->single_generation_complete, ==, i == 1);
         }
         g_assert_cmpuint(service.next_sequence, ==, i == 1 ? current.sequence : 0);
+        LatcdResponseV2 reply;
+        response_init(&reply, 4);
+        configured_current_request(&service, source_fd, -1, match, &reply);
+        g_assert_cmpint(reply.status, ==, !i ? LATCD_STATUS_BAD_REQUEST :
+                                       i == 1 ? LATCD_STATUS_OK : LATCD_STATUS_INVALID_MODULE);
+        g_assert_cmpuint(reply.published_sequence, ==, i == 1 ? 71 : 0);
         if (i == 1) {
             g_assert_cmpuint(state->accepted_sequence, ==, 71);
             g_assert_cmpuint(state->runtime_accepted_sequence, ==, 71);
             g_assert_cmpuint(state->published_sequence, ==, 71);
+            const int configs[] = {mismatch, unsealed, incomplete};
+            for (size_t j = 0; j < G_N_ELEMENTS(configs); j++) {
+                response_init(&reply, 5);
+                configured_current_request(&service, source_fd, -1, configs[j], &reply);
+                g_assert_cmpint(reply.status, ==, j ? LATCD_STATUS_BAD_REQUEST :
+                                                     LATCD_STATUS_INVALID_MODULE);
+                g_assert_cmpuint(reply.published_sequence, ==, 0);
+            }
+            LatTbKey requested = {.guest_rva = tb.guest_rva, .flags = tb.flags};
+            LatTbKeySet set = {.count = 1, .keys = &requested};
+            memcpy(set.source_sha256, digest, 32);
+            for (unsigned j = 0; j < 2; j++) {
+                int fd = memfd_create("test-request", MFD_CLOEXEC);
+                g_assert_cmpint(fd, >=, 0);
+                if (j) requested.guest_rva = actual[1].guest_rva;
+                g_assert_cmpint(lat_tb_key_set_write_fd(fd, &set, NULL, 0), ==, 0);
+                response_init(&reply, 6);
+                configured_current_request(&service, source_fd, fd, match, &reply);
+                g_assert_cmpint(reply.status, ==, LATCD_STATUS_OK);
+                g_assert_cmpuint(reply.published_sequence, ==, j ? 0 : 71);
+                close(fd);
+            }
+            g_assert_cmpuint(service.cache_hits, ==, 2);
         }
         if (i) {
             LatcdRequestV2 request = {.operation = LATCD_OP_SUBMIT_KEYS, .request_id = 1};
@@ -214,7 +271,8 @@ static void test_two_file_recovery(void)
             g_assert_cmpint(worker_fd, >=, 0);
             LatcdPrecompileRequest *work = g_new(LatcdPrecompileRequest, 1);
             *work = (LatcdPrecompileRequest){.config = &config, .service = &service,
-                .source_fd = worker_fd, .client_fd = sockets[0], .request_id = 2};
+                .source_fd = worker_fd, .config_fd = -1,
+                .client_fd = sockets[0], .request_id = 2};
             atomic_fetch_add(&active_precompiles, 1);
             precompile_request_worker(work, NULL);
             g_assert_cmpint(latcd_receive_response(sockets[1], &response, NULL, 0), ==, 0);
@@ -227,6 +285,10 @@ static void test_two_file_recovery(void)
         g_assert_cmpint(g_unlink(manifest), ==, 0);
     }
     close(source_fd);
+    close(match);
+    close(unsealed);
+    close(mismatch);
+    close(incomplete);
     g_assert_cmpint(g_unlink(guest), ==, 0);
     g_assert_cmpint(g_rmdir(temporary), ==, 0);
     g_assert_cmpint(g_unlink(module), ==, 0);

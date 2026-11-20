@@ -33,6 +33,8 @@ static int latcd_client_operation_timeout(uint32_t operation)
     const char *name;
     int fallback;
     if (operation == LATCD_OP_SUBMIT_KEYS ||
+        operation == LATCD_OP_SUBMIT_SINGLE_KEYS ||
+        operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS ||
         operation == LATCD_OP_SUBMIT_STATIC_KEYS) {
         name = "LATX_AOT_V2_SUBMIT_TIMEOUT_MS";
         fallback = 5000;
@@ -151,7 +153,8 @@ static int receive_response(int socket_fd, uint32_t operation,
     return 0;
 }
 
-static int exchange(const char *socket_path, int source_fd, int keys_fd,
+static int exchange_config(const char *socket_path, int source_fd, int keys_fd,
+                    int config_fd,
                     uint32_t operation, uint32_t priority,
                     uint64_t request_id, uint64_t sequence,
                     const char *build_id, const uint8_t cache_identity[32],
@@ -170,8 +173,8 @@ static int exchange(const char *socket_path, int source_fd, int keys_fd,
         .request_id = request_id,
         .sequence = sequence,
     };
-    if (latcd_send_request(socket_fd, source_fd, keys_fd, &request,
-                           error, error_size)) {
+    if (latcd_send_request_with_config(socket_fd, source_fd, keys_fd,
+                                       config_fd, -1, &request, error, error_size)) {
         close(socket_fd);
         return -1;
     }
@@ -181,6 +184,17 @@ static int exchange(const char *socket_path, int source_fd, int keys_fd,
     close(socket_fd);
     errno = saved;
     return result;
+}
+
+static int exchange(const char *socket_path, int source_fd, int keys_fd,
+                    uint32_t operation, uint32_t priority,
+                    uint64_t request_id, uint64_t sequence,
+                    const char *build_id, const uint8_t cache_identity[32],
+                    char *error, size_t error_size)
+{
+    return exchange_config(socket_path, source_fd, keys_fd, -1, operation,
+                           priority, request_id, sequence, build_id,
+                           cache_identity, error, error_size);
 }
 
 int latcd_client_open_channel(const char *socket_path, const char *build_id,
@@ -212,7 +226,7 @@ int latcd_client_open_channel(const char *socket_path, const char *build_id,
 }
 
 static int channel_submit_keys_fd(int channel_fd, uint32_t operation,
-                                  int source_fd, int keys_fd,
+                                  int source_fd, int keys_fd, int config_fd,
                                   uint32_t priority, uint64_t request_id,
                                   uint64_t sequence, char *error,
                                   size_t error_size)
@@ -232,8 +246,8 @@ static int channel_submit_keys_fd(int channel_fd, uint32_t operation,
         .size = sizeof(request), .operation = operation,
         .priority = priority, .request_id = request_id, .sequence = sequence,
     };
-    int result = latcd_send_channel_request(channel_fd, source_fd, keys_fd,
-        replies[1], &request, error, error_size);
+    int result = latcd_send_request_with_config(channel_fd, source_fd, keys_fd,
+        config_fd, replies[1], &request, error, error_size);
     close(replies[1]);
     if (!result) {
         result = receive_response(replies[0], request.operation, request_id,
@@ -251,7 +265,7 @@ int latcd_client_channel_submit_keys_fd(int channel_fd, int source_fd,
                                         char *error, size_t error_size)
 {
     return channel_submit_keys_fd(channel_fd, LATCD_OP_SUBMIT_KEYS,
-                                  source_fd, keys_fd, priority, request_id,
+                                  source_fd, keys_fd, -1, priority, request_id,
                                   sequence, error, error_size);
 }
 
@@ -266,8 +280,41 @@ int latcd_client_channel_submit_session_keys_fd(
     }
     return channel_submit_keys_fd(channel_fd,
                                   LATCD_OP_SUBMIT_SESSION_KEYS,
-                                  source_fd, keys_fd, priority, session_id,
+                                  source_fd, keys_fd, -1, priority, session_id,
                                   request_id, error, error_size);
+}
+
+int latcd_client_submit_single_keys(const char *socket_path, int channel_fd,
+    int source_fd, int keys_fd, int config_fd, uint32_t priority,
+    uint64_t session_id, uint64_t request_id, uint64_t sequence,
+    char *error, size_t error_size)
+{
+    if (config_fd < 0 || !request_id) {
+        errno = EINVAL;
+        return fail(error, error_size, "invalid single-generation submission");
+    }
+    uint32_t operation = session_id ? LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS :
+                                      LATCD_OP_SUBMIT_SINGLE_KEYS;
+    uint64_t wire_id = session_id ? session_id : request_id;
+    uint64_t wire_sequence = session_id ? request_id : sequence;
+    if (channel_fd >= 0) {
+        return channel_submit_keys_fd(channel_fd, operation, source_fd, keys_fd,
+            config_fd, priority, wire_id, wire_sequence, error, error_size);
+    }
+    return exchange_config(socket_path, source_fd, keys_fd, config_fd, operation,
+        priority, wire_id, wire_sequence, NULL, NULL, error, error_size);
+}
+
+int latcd_client_precompile_single_source(const char *socket_path, int source_fd,
+    int config_fd, uint64_t request_id, char *error, size_t error_size)
+{
+    if (config_fd < 0 || !request_id) {
+        errno = EINVAL;
+        return fail(error, error_size, "invalid single-generation precompile");
+    }
+    return exchange_config(socket_path, source_fd, -1, config_fd,
+        LATCD_OP_PRECOMPILE_SINGLE_SOURCE, LATCD_PRIORITY_STARTUP, request_id, 0,
+        NULL, NULL, error, error_size);
 }
 
 int latcd_client_session_attach(const char *socket_path, uint64_t session_id,
