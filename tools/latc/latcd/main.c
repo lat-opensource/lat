@@ -189,6 +189,11 @@ typedef struct LatcdEffectiveConfig {
     uint8_t digest[32];
 } LatcdEffectiveConfig;
 
+typedef struct LatcdSingleEviction {
+    char source[65];
+    uint64_t sequence;
+} LatcdSingleEviction;
+
 typedef struct LatcdJob {
     char *snapshot;
     struct stat source_identity;
@@ -201,6 +206,7 @@ typedef struct LatcdJob {
     bool exclusive;
     bool competing;
     LatcdEffectiveConfig effective;
+    GArray *single_evictions;
     char key[130];
     char source_key[65];
     uint8_t digest[32];
@@ -242,6 +248,7 @@ typedef struct LatcdSourceState {
     bool single_generation_complete;
     bool single_generation_needs_configured_request;
     bool single_generation_config_bound;
+    bool single_generation_evicted;
     uint8_t single_generation_config[32];
 } LatcdSourceState;
 
@@ -423,6 +430,11 @@ static void timing_publish_phase(const char *source, uint64_t sequence,
 
 static int sync_directory(const char *path, char *error, size_t error_size);
 static int hex_digest(const char text[64], uint8_t digest[32]);
+static bool same_single_current(const LatSingleCurrent *a, const LatSingleCurrent *b);
+static char *write_single_temp(const char *dir, const char *name,
+                               const void *data, size_t size, bool durable,
+                               char *error, size_t error_size);
+static bool single_publish_failpoint(const char *name);
 
 static void digest_hex(const uint8_t digest[32], char hex[65])
 {
@@ -2348,6 +2360,8 @@ typedef struct LatcdCacheEntry {
     char *module_name;
     uint64_t size;
     struct timespec modified;
+    LatSingleCurrent *single;
+    uint8_t source_digest[32];
 } LatcdCacheEntry;
 
 static void cache_entry_free(gpointer opaque)
@@ -2358,6 +2372,7 @@ static void cache_entry_free(gpointer opaque)
     g_free(entry->tbset_path);
     g_free(entry->index_path);
     g_free(entry->module_name);
+    g_free(entry->single);
     g_free(entry);
 }
 
@@ -2472,17 +2487,25 @@ static uint64_t superseded_generations_size(const LatcdConfig *config,
     return total;
 }
 
+static char *single_record_path(const LatcdConfig *config, const char *source,
+                                const char *suffix)
+{
+    g_autofree char *name = g_strconcat(source, suffix, NULL);
+    return g_build_filename(config->cache_dir, ".tmp", name, NULL);
+}
+
 static char *single_pending_path(const LatcdConfig *config, const char *source)
 {
-    g_autofree char *name = g_strdup_printf("%s.pending-v4", source);
-    return g_build_filename(config->cache_dir, ".tmp", name, NULL);
+    return single_record_path(config, source, ".pending-v4");
 }
 
 static bool single_pending_present(const LatcdConfig *config, const char *source)
 {
     g_autofree char *path = single_pending_path(config, source);
     struct stat st;
-    return !lstat(path, &st) || errno != ENOENT;
+    if (!lstat(path, &st) || errno != ENOENT) return true;
+    g_autofree char *eviction = single_record_path(config, source, ".evict-v4");
+    return !lstat(eviction, &st) || errno != ENOENT;
 }
 
 static bool cache_current_generation_name(const LatcdConfig *config,
@@ -2664,9 +2687,81 @@ static bool cache_single_index_name(int directory_fd, const char *name)
            !lat_single_current_read(directory_fd, source, &current);
 }
 
-static int cache_make_room(const LatcdConfig *config, uint64_t incoming,
+static bool inspect_cached_single(int fd, const uint8_t source[32],
+                                  const LatSingleCurrent *current)
+{
+    uint8_t build[32];
+    if (strlen(LATC_BUILD_ID) != 64 || hex_digest(LATC_BUILD_ID, build) ||
+        memcmp(build, current->build_id, 32)) return false;
+    LatAotExpectedV2 expected = {
+        .available_features = LAT_AOT_FEATURE_LBT | LAT_AOT_FEATURE_LSX | LAT_AOT_FEATURE_LASX,
+    };
+    memcpy(expected.source_sha256, source, 32);
+    expected_codegen_id(expected.codegen_id);
+    LatAotModuleInfoV2 info;
+    LatTbKeySet requests = {0};
+    bool valid = !lat_aot_v2_module_inspect_single_fd(fd, &expected,
+        current->module_sha256, current->config_sha256, current->sequence,
+        &info, &requests, NULL, 0);
+    lat_tb_key_set_destroy(&requests);
+    return valid;
+}
+
+/* A durable record must precede removing the active reference. Recovery
+ * keeps an index that survived and retires only an unreferenced module. */
+static int evict_single_cache_entry(const LatcdConfig *config, const LatcdCacheEntry *entry,
+                                    GArray *evictions, char *error, size_t error_size)
+{
+    LatcdSingleEviction eviction = {.sequence = entry->single->sequence};
+    digest_hex(entry->source_digest, eviction.source);
+    if (single_pending_present(config, eviction.source)) return 1;
+    int dir = open(config->cache_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir < 0) return 1;
+    LatSingleCurrent actual;
+    int fd = -1;
+    if (!lat_single_current_read(dir, entry->source_digest, &actual) &&
+        same_single_current(&actual, entry->single)) {
+        fd = lat_single_current_open_module(dir, entry->source_digest, &actual);
+    }
+    bool valid = fd >= 0 && inspect_cached_single(fd, entry->source_digest, &actual);
+    if (fd >= 0) close(fd);
+    close(dir);
+    if (!valid) return 1;
+    g_autofree char *record = single_record_path(config, eviction.source, ".evict-v4");
+    g_autofree char *temporary = g_path_get_dirname(record);
+    g_autofree char *text = lat_single_current_encode(entry->source_digest, &actual);
+    if (!text) return fail(error, error_size, "cannot encode single-generation eviction");
+    g_autofree char *staged = write_single_temp(temporary, "single-evict-XXXXXX",
+        text, strlen(text), true, error, error_size);
+    if (!staged) return -1;
+    if (rename(staged, record)) {
+        int saved_errno = errno;
+        unlink(staged);
+        return fail(error, error_size, "cannot record eviction: %s", strerror(saved_errno));
+    }
+    if (sync_directory(temporary, error, error_size)) return -1;
+    if (single_publish_failpoint("LATCD_TEST_CRASH_BEFORE_SINGLE_EVICT_CURRENT")) _exit(88);
+    if (unlink(entry->index_path)) {
+        return fail(error, error_size, "cannot withdraw single-generation current: %s", strerror(errno));
+    }
+    g_array_append_val(evictions, eviction);
+    if (sync_directory(config->cache_dir, error, error_size)) return -1;
+    if (single_publish_failpoint("LATCD_TEST_CRASH_AFTER_SINGLE_EVICT_CURRENT")) _exit(89);
+    if (unlink(entry->module_path) || sync_directory(config->cache_dir, error, error_size) ||
+        unlink(record) || sync_directory(temporary, error, error_size)) {
+        if (!error[0]) fail(error, error_size, "cannot finish eviction: %s", strerror(errno));
+        return -1;
+    }
+    if (compile_timing_enabled()) {
+        fprintf(stderr, "latcd: single-generation evicted source=%s sequence=%" PRIu64
+                " cache_bytes=%" PRIu64 "\n", eviction.source, eviction.sequence, entry->size);
+    }
+    return 0;
+}
+
+static int cache_make_room_impl(const LatcdConfig *config, uint64_t incoming,
                            const char *incoming_name, bool evict,
-                           char *error, size_t error_size)
+                           GArray *single_evictions, char *error, size_t error_size)
 {
     if (incoming > config->max_cache_bytes) {
         return fail(error, error_size,
@@ -2691,6 +2786,8 @@ static int cache_make_room(const LatcdConfig *config, uint64_t incoming,
     while ((name = g_dir_read_name(directory))) {
         char digest_text[65];
         bool is_module = cache_module_name(name, digest_text);
+        /* For v4 the staged module is already linked, but charged as incoming. */
+        if (single_evictions && !strcmp(name, incoming_name)) continue;
         /* Recognize and count v4 without making it a legacy eviction candidate. */
         if (!is_module && !cache_generated_name(name) && !cache_single_index_name(single_dir, name)) {
             continue;
@@ -2726,6 +2823,25 @@ static int cache_make_room(const LatcdConfig *config, uint64_t incoming,
          * new manifest becomes the commit point. */
         if (!strncmp(name, incoming_name, 64)) {
             g_free(module_path);
+            continue;
+        }
+        if (single_evictions) {
+            LatSingleCurrent current;
+            if (single_dir >= 0 && !single_pending_present(config, digest_text) &&
+                !lat_single_current_read(single_dir, digest, &current) &&
+                !strcmp(current.module, name)) {
+                LatcdCacheEntry *entry = g_new0(LatcdCacheEntry, 1);
+                entry->module_path = module_path;
+                entry->index_path = g_strdup_printf("%s/%s.current", config->cache_dir, digest_text);
+                entry->size = cache_add_regular_file_size(status.st_size, entry->index_path);
+                entry->modified = status.st_mtim;
+                entry->single = g_new(LatSingleCurrent, 1);
+                *entry->single = current;
+                memcpy(entry->source_digest, digest, 32);
+                g_ptr_array_add(entries, entry);
+            } else {
+                g_free(module_path);
+            }
             continue;
         }
         LatAotModuleInfoV2 info;
@@ -2774,7 +2890,7 @@ static int cache_make_room(const LatcdConfig *config, uint64_t incoming,
     uint64_t evictable = 0;
     for (guint i = 0; i < entries->len; i++) {
         LatcdCacheEntry *entry = g_ptr_array_index(entries, i);
-        if (cache_index_points_to(entry->index_path, entry->module_name)) {
+        if (entry->single || cache_index_points_to(entry->index_path, entry->module_name)) {
             evictable = entry->size > UINT64_MAX - evictable ?
                 UINT64_MAX : evictable + entry->size;
         }
@@ -2796,6 +2912,16 @@ static int cache_make_room(const LatcdConfig *config, uint64_t incoming,
          i < entries->len;
          i++) {
         LatcdCacheEntry *entry = g_ptr_array_index(entries, i);
+        if (entry->single) {
+            int result = evict_single_cache_entry(config, entry, single_evictions,
+                                                  error, error_size);
+            if (result < 0) {
+                g_ptr_array_free(entries, TRUE);
+                return -1;
+            }
+            if (!result) total = total > entry->size ? total - entry->size : 0;
+            continue;
+        }
         if (cache_index_points_to(entry->index_path, entry->module_name) &&
             !unlink(entry->index_path)) {
             unlink(entry->module_path);
@@ -2808,6 +2934,13 @@ static int cache_make_room(const LatcdConfig *config, uint64_t incoming,
         fail(error, error_size, "cannot reclaim enough cache capacity");
     g_ptr_array_free(entries, TRUE);
     return result;
+}
+
+static int cache_make_room(const LatcdConfig *config, uint64_t incoming,
+                           const char *incoming_name, bool evict,
+                           char *error, size_t error_size)
+{
+    return cache_make_room_impl(config, incoming, incoming_name, evict, NULL, error, error_size);
 }
 
 static void current_manifest_clear(LatcdCurrentManifest *manifest)
@@ -3593,7 +3726,7 @@ static bool single_publish_failpoint(const char *name)
  * manifest to restore or native image to retain. */
 static int commit_single_module(const LatcdConfig *config, const char *temporary,
     const char *candidate, const LatTbKeySet *requests, const LatcdEffectiveConfig *effective,
-    char *error, size_t error_size)
+    GArray *evictions, char *error, size_t error_size)
 {
     const uint8_t *source = requests->source_sha256;
     char source_hex[65], module_hash[65];
@@ -3658,8 +3791,6 @@ static int commit_single_module(const LatcdConfig *config, const char *temporary
         fail(error, error_size, "existing single-generation state prevents publication");
         goto done;
     }
-    if (cache_make_room(config, (uint64_t)staged.st_size + strlen(text),
-                        current.module, true, error, error_size)) goto done;
     record_temp = write_single_temp(temporary, "single-txn-XXXXXX", text,
                                     strlen(text), true, error, error_size);
     if (!record_temp || link(record_temp, pending)) goto done;
@@ -3672,6 +3803,8 @@ static int commit_single_module(const LatcdConfig *config, const char *temporary
         installed.st_ino != staged.st_ino || installed.st_nlink != 1 ||
         sync_directory(temporary, error, error_size) ||
         sync_directory(config->cache_dir, error, error_size)) goto done;
+    if (cache_make_room_impl(config, (uint64_t)staged.st_size + strlen(text),
+                             current.module, true, evictions, error, error_size)) goto done;
     index_temp = write_single_temp(temporary, "single-current-XXXXXX", text,
                                    strlen(text), true, error, error_size);
     if (!index_temp) goto done;
@@ -3755,20 +3888,9 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
         fail(error, sizeof(error), "cannot retire single-generation compiler scratch: %s", strerror(errno));
         goto done;
     }
+    job->single_evictions = g_array_new(FALSE, FALSE, sizeof(LatcdSingleEviction));
     status = commit_single_module(config, temporary, module, &requests, &job->effective,
-                                  error, sizeof(error));
-    if (!status) {
-        char hex[65], cleanup_error[128] = {0};
-        digest_hex(source, hex);
-        g_autofree char *pending = single_pending_path(config, hex);
-        g_autofree char *keys_dir = g_path_get_dirname(job->tbset);
-        if ((unlink(job->tbset) && errno != ENOENT) ||
-            sync_directory(keys_dir, cleanup_error, sizeof(cleanup_error)) ||
-            unlink(pending) || sync_directory(temporary, cleanup_error, sizeof(cleanup_error))) {
-            fprintf(stderr, "latcd: single-generation cleanup pending for %s: %s\n",
-                    hex, cleanup_error[0] ? cleanup_error : strerror(errno));
-        }
-    }
+                                  job->single_evictions, error, sizeof(error));
 done:
     if (module) unlink(module);
     if (request_path) unlink(request_path);
@@ -3778,6 +3900,20 @@ done:
     g_strlcpy(response->message, error[0] ? error : "single-generation staging failed",
               sizeof(response->message));
     return status ? -1 : 0;
+}
+
+static void finish_single_publication(const LatcdConfig *config, const LatcdJob *job)
+{
+    char error[128] = {0};
+    g_autofree char *pending = single_pending_path(config, job->source_key);
+    g_autofree char *temporary = g_path_get_dirname(pending);
+    g_autofree char *keys_dir = g_path_get_dirname(job->tbset);
+    /* The record also pins the pair from eviction until source state is installed. */
+    if ((unlink(job->tbset) && errno != ENOENT) || sync_directory(keys_dir, error, sizeof(error)) ||
+        unlink(pending) || sync_directory(temporary, error, sizeof(error))) {
+        fprintf(stderr, "latcd: single-generation cleanup pending for %s: %s\n",
+                job->source_key, error[0] ? error : strerror(errno));
+    }
 }
 
 static int read_single_pending(int directory_fd, const char *name,
@@ -3805,7 +3941,7 @@ static bool same_single_current(const LatSingleCurrent *a, const LatSingleCurren
 }
 
 /* The cache owner is exclusive, and no RPC handlers run until recovery ends. */
-static void recover_single_publications(const LatcdConfig *config, const char *temporary)
+static void recover_single_transactions(const LatcdConfig *config, const char *temporary)
 {
     if (!single_generation_enabled()) return;
     int cache = open(config->cache_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -3823,40 +3959,50 @@ static void recover_single_publications(const LatcdConfig *config, const char *t
         close(cache);
         return;
     }
-    LatAotExpectedV2 expected = {
-        .available_features = LAT_AOT_FEATURE_LBT | LAT_AOT_FEATURE_LSX | LAT_AOT_FEATURE_LASX,
-    };
-    expected_codegen_id(expected.codegen_id);
     const struct dirent *entry;
     while ((entry = readdir(entries))) {
         const char *name = entry->d_name;
-        const char suffix[] = ".pending-v4";
-        if (strlen(name) != 64 + sizeof(suffix) - 1 || strcmp(name + 64, suffix) ||
-            hex_digest(name, expected.source_sha256)) continue;
+        uint8_t digest[32];
+        if (strlen(name) <= 64) continue;
+        bool eviction = !strcmp(name + 64, ".evict-v4");
+        if ((!eviction && strcmp(name + 64, ".pending-v4")) || hex_digest(name, digest)) continue;
         char source[65], error[128] = {0};
-        digest_hex(expected.source_sha256, source);
+        digest_hex(digest, source);
         if (memcmp(source, name, 64)) continue;
+        g_autofree char *other = g_strconcat(source, eviction ? ".pending-v4" : ".evict-v4", NULL);
+        struct stat st;
+        if (!fstatat(tmp, other, &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) continue;
         LatSingleCurrent candidate, active;
-        if (read_single_pending(tmp, name, expected.source_sha256, &candidate) ||
+        if (read_single_pending(tmp, name, digest, &candidate) ||
             memcmp(candidate.build_id, build, 32)) continue;
-        int found = lat_single_current_read(cache, expected.source_sha256, &active);
-        if (found < 0 || (!found && !same_single_current(&active, &candidate))) continue;
-        int fd = lat_single_current_open_module(cache, expected.source_sha256, &candidate);
-        if (fd < 0 && (!found || errno != ENOENT)) continue;
+        int found = lat_single_current_read(cache, digest, &active);
+        if (found < 0 || (!found && !same_single_current(&active, &candidate))) {
+            fprintf(stderr, "latcd: retained conflicting single-generation transaction source=%s\n", source);
+            continue;
+        }
+        bool active_visible = !found;
+        int fd = lat_single_current_open_module(cache, digest, &candidate);
+        if (fd < 0 && errno != ENOENT) continue;
         if (fd >= 0) {
-            LatAotModuleInfoV2 info;
-            LatTbKeySet requests = {0};
-            bool validated = !lat_aot_v2_module_inspect_single_fd(fd, &expected,
-                candidate.module_sha256, candidate.config_sha256, candidate.sequence,
-                &info, &requests, error, sizeof(error));
-            lat_tb_key_set_destroy(&requests);
-            if (!found && validated && fsync(fd)) validated = false;
+            bool validated = inspect_cached_single(fd, digest, &candidate);
+            if (active_visible && validated && fsync(fd)) validated = false;
             close(fd);
-            if (!validated) continue;
-            if (found && unlinkat(cache, candidate.module, 0)) continue;
+            if (!validated) {
+                fprintf(stderr, "latcd: retained invalid single-generation candidate source=%s\n", source);
+                continue;
+            }
+        } else if (active_visible) {
+            /* Only an unfinished first publication with its exact reference
+             * and a genuinely absent module can return to cold admission. */
+            if (eviction) continue;
+            g_autofree char *index = g_strconcat(source, ".current", NULL);
+            if (unlinkat(cache, index, 0)) continue;
+            active_visible = false;
         }
         if (fsync(cache)) continue;
-        if (!found) {
+        if (!active_visible && fd >= 0 &&
+            (unlinkat(cache, candidate.module, 0) || fsync(cache))) continue;
+        if (active_visible && !eviction) {
             char config_hex[65];
             digest_hex(candidate.config_sha256, config_hex);
             g_autofree char *keys_dir = g_build_filename(config->cache_dir, ".tbsets", NULL);
@@ -3866,8 +4012,10 @@ static void recover_single_publications(const LatcdConfig *config, const char *t
                 sync_directory(keys_dir, error, sizeof(error))) continue;
         }
         if (!unlinkat(tmp, name, 0) && !fsync(tmp)) {
+            const char *result = eviction ? (active_visible ? "cancelled eviction of" : "finished evicting") :
+                (active_visible ? "recovered durable" : "rolled back");
             fprintf(stderr, "latcd: %s single-generation publication source=%s sequence=%" PRIu64 "\n",
-                    found ? "rolled back" : "recovered durable", source, candidate.sequence);
+                    result, source, candidate.sequence);
         }
     }
     closedir(entries);
@@ -4537,6 +4685,7 @@ static void job_free(LatcdJob *job)
     g_free(job->snapshot);
     g_free(job->tbset);
     g_clear_pointer(&job->effective.bytes, g_bytes_unref);
+    g_clear_pointer(&job->single_evictions, g_array_unref);
     g_free(job);
 }
 
@@ -4997,6 +5146,22 @@ static void mark_job_failed_locked(LatcdService *service, const LatcdJob *job)
     state->failed_sequence = MAX(state->failed_sequence, job->accepted_sequence);
 }
 
+static void mark_single_evictions_locked(LatcdService *service, const GArray *evictions)
+{
+    if (!evictions) return;
+    for (guint i = 0; i < evictions->len; i++) {
+        const LatcdSingleEviction *eviction = &g_array_index(evictions, LatcdSingleEviction, i);
+        LatcdSourceState *state = g_hash_table_lookup(service->source_states, eviction->source);
+        if (!state || !state->single_generation_complete ||
+            state->single_generation_sequence != eviction->sequence) continue;
+        *state = (LatcdSourceState){
+            .failed_sequence = eviction->sequence,
+            .single_generation_needs_configured_request = true,
+            .single_generation_evicted = true,
+        };
+    }
+}
+
 static void *compiler_worker(void *opaque)
 {
     LatcdWorker *worker = opaque;
@@ -5250,6 +5415,7 @@ static void *compiler_worker(void *opaque)
         }
 
         pthread_mutex_lock(&service->lock);
+        mark_single_evictions_locked(service, job->single_evictions);
         g_hash_table_remove(service->running_sources, job->source_key);
         LatcdSourceState *source_state = source_state_locked(
             service, job->source_key);
@@ -5270,6 +5436,7 @@ static void *compiler_worker(void *opaque)
                 source_state->single_generation_frozen = false;
                 source_state->single_generation_complete = true;
                 source_state->single_generation_sequence = published_sequence;
+                if (job->effective.bytes) finish_single_publication(service->config, job);
                 if (compile_timing_enabled()) {
                     fprintf(stderr,
                             "latcd: timing single_generation event=complete"
@@ -5790,6 +5957,8 @@ static void load_single_generation_currents(LatcdService *service)
         close(fd);
         lat_tb_key_set_destroy(&requests);
         if (!valid) continue;
+        state->single_generation_config_bound = true;
+        memcpy(state->single_generation_config, current.config_sha256, 32);
         state->single_generation_complete = true;
         state->single_generation_sequence = current.sequence;
         state->published_sequence = current.sequence;
@@ -6225,15 +6394,23 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
     if (effective) {
         pthread_mutex_lock(&service->lock);
         bound = source_state_locked(service, source_key);
-        if (bound->single_generation_config_bound ?
+        if (!bound->single_generation_evicted && (bound->single_generation_config_bound ?
             memcmp(bound->single_generation_config, effective->digest, 32) != 0 :
-            bound->accepted_sequence || bound->single_generation_needs_configured_request) {
+            bound->accepted_sequence || bound->single_generation_needs_configured_request)) {
             response->status = LATCD_STATUS_INVALID_MODULE;
             g_strlcpy(response->message, "incompatible pending single-generation configuration",
                       sizeof(response->message));
             goto reject_configured;
         }
-        if (bound->single_generation_complete || bound->single_generation_frozen) {
+        if (bound->single_generation_complete) {
+            /* A configured disk lookup missed. Do not substitute the old
+             * terminal state during the eviction worker's handoff. */
+            response->status = LATCD_STATUS_INVALID_MODULE;
+            g_strlcpy(response->message, "single-generation current changed; retry cold request",
+                      sizeof(response->message));
+            goto reject_configured;
+        }
+        if (bound->single_generation_frozen) {
             response->status = LATCD_STATUS_OK;
             g_strlcpy(response->message, "single-generation closed: late keys left to JIT",
                       sizeof(response->message));
@@ -6275,6 +6452,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         tbset_canonical = true;
     }
     if (bound) {
+        bound->single_generation_evicted = false;
         bound->single_generation_needs_configured_request = true;
         bound->single_generation_config_bound = true;
         memcpy(bound->single_generation_config, effective->digest, 32);
@@ -6874,6 +7052,28 @@ static int source_flush_state_locked(LatcdService *service,
         }
     }
     if (pending) return 0;
+    if (state && state->single_generation_evicted) return -1;
+    if (state && state->single_generation_config_bound && state->single_generation_complete) {
+        /* The worker may have withdrawn the index but not yet delivered its
+         * eviction event under service->lock. Check the commit point under
+         * cache_lock before acknowledging this generation. */
+        uint8_t digest[32];
+        LatSingleCurrent current;
+        pthread_mutex_lock(&cache_lock);
+        int directory = open(service->config->cache_dir,
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        int module = -1;
+        if (directory >= 0 && !hex_digest(source_key, digest) &&
+            !lat_single_current_read(directory, digest, &current) &&
+            current.sequence == state->single_generation_sequence &&
+            !memcmp(current.config_sha256, state->single_generation_config, 32)) {
+            module = lat_single_current_open_module(directory, digest, &current);
+        }
+        if (module >= 0) close(module);
+        if (directory >= 0) close(directory);
+        pthread_mutex_unlock(&cache_lock);
+        if (module < 0) return -1;
+    }
     if (!state || state->published_sequence >= runtime_target) return 1;
     if (state->failed_sequence >= runtime_target) return -1;
     return 0;
@@ -6913,6 +7113,7 @@ static int prepare_flush_request(LatcdService *service, int source_fd,
         LatcdSourceState *state = value;
         if (request->operation == LATCD_OP_FLUSH_SOURCE &&
             strcmp(key, source_key)) continue;
+        if (request->operation == LATCD_OP_FLUSH_ALL && state->single_generation_evicted) continue;
         LatcdFlushTarget target = {
             .sequence = state->accepted_sequence,
             .runtime_sequence = state->runtime_accepted_sequence,
@@ -7358,7 +7559,7 @@ static int run_service(const LatcdConfig *config)
         g_free(temporary_dir);
         return 1;
     }
-    recover_single_publications(config, temporary_dir);
+    recover_single_transactions(config, temporary_dir);
     g_free(temporary_dir);
     uint8_t journal_build[32], journal_codegen[32];
     unsigned recovered_journals;
