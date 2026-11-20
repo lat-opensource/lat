@@ -184,6 +184,11 @@ static uint32_t default_worker_count(void)
     return MIN((uint32_t)online, LATCD_AUTO_WORKERS_MAX);
 }
 
+typedef struct LatcdEffectiveConfig {
+    GBytes *bytes;
+    uint8_t digest[32];
+} LatcdEffectiveConfig;
+
 typedef struct LatcdJob {
     char *snapshot;
     struct stat source_identity;
@@ -195,6 +200,7 @@ typedef struct LatcdJob {
     bool batch;
     bool exclusive;
     bool competing;
+    LatcdEffectiveConfig effective;
     char key[130];
     char source_key[65];
     uint8_t digest[32];
@@ -235,6 +241,8 @@ typedef struct LatcdSourceState {
     bool single_generation_frozen;
     bool single_generation_complete;
     bool single_generation_needs_configured_request;
+    bool single_generation_config_bound;
+    uint8_t single_generation_config[32];
 } LatcdSourceState;
 
 typedef struct LatcdSessionParticipant {
@@ -1096,7 +1104,8 @@ static int snapshot_tbset(int tbset_fd, const char *source_path,
     return 0;
 }
 
-static int merge_tbset(const LatcdConfig *config, const uint8_t digest[32],
+static int merge_tbset_configured(const LatcdConfig *config, const uint8_t digest[32],
+                       const LatcdEffectiveConfig *effective,
                        const char *incoming, char **canonical, bool *changed,
                        char *error, size_t error_size)
 {
@@ -1108,7 +1117,10 @@ static int merge_tbset(const LatcdConfig *config, const uint8_t digest[32],
         g_free(directory);
         return -1;
     }
-    char *name = g_strdup_printf("%s.tbset", source_hex);
+    char config_hex[65];
+    if (effective) digest_hex(effective->digest, config_hex);
+    char *name = effective ? g_strdup_printf("%s-%s.tbset", source_hex, config_hex) :
+                             g_strdup_printf("%s.tbset", source_hex);
     char *final = g_build_filename(directory, name, NULL);
     g_free(name);
     LatTbKeySet incoming_set = {0};
@@ -1129,7 +1141,7 @@ static int merge_tbset(const LatcdConfig *config, const uint8_t digest[32],
     }
     uint64_t original_count = existing.count;
     uint64_t original_sequence = existing.sequence;
-    if (!result) {
+    if (!result && !effective) {
         LatcdCurrentManifest manifest = {0};
         if (!current_manifest_read(config, source_hex, &manifest) &&
             *manifest.tbset &&
@@ -1196,6 +1208,14 @@ merged_done:
     }
     *canonical = final;
     return 0;
+}
+
+static int merge_tbset(const LatcdConfig *config, const uint8_t digest[32],
+                       const char *incoming, char **canonical, bool *changed,
+                       char *error, size_t error_size)
+{
+    return merge_tbset_configured(config, digest, NULL, incoming, canonical, changed,
+                                  error, error_size);
 }
 
 static int prepare_compile_delta(const LatcdConfig *config,
@@ -1370,7 +1390,7 @@ static uint32_t online_cpu_count(void)
 static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
                         uint32_t compiler_threads, bool competing,
                         const char *source, const char *tbset,
-                        bool static_tbset,
+                        bool static_tbset, const char *effective_path,
                         const char *base_native, const char *base_module,
                         const char *output_native,
                         const char *output, const uint8_t digest[32],
@@ -1468,7 +1488,9 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     g_autofree char *reuse_cfg_environment = reuse_cfg ?
         g_strdup_printf("LATC_REUSE_PLAN_CFG=%s", reuse_cfg) : NULL;
     const char *sealed_stage1 = pe ? NULL : getenv("LATCD_EXPERIMENT_SEALED_STAGE1");
-    const char *environment[26];
+    g_autofree char *effective_environment = effective_path ?
+        g_strdup_printf("LATC_SINGLE_GEN_CONFIG_VERIFY=%s", effective_path) : NULL;
+    const char *environment[27];
     size_t environment_count = 0;
     environment[environment_count++] = "PATH=/usr/bin:/bin";
     environment[environment_count++] = "LANG=C";
@@ -1506,6 +1528,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (sealed_stage1 && !strcmp(sealed_stage1, "1") && single_generation_enabled()) {
         environment[environment_count++] = "LATC_EXPERIMENT_SEALED_STAGE1=1";
     }
+    if (effective_environment) environment[environment_count++] = effective_environment;
     environment[environment_count++] = "LATC_SKIP_FINAL_INSPECT=1";
     environment[environment_count] = NULL;
     int64_t compiler_started = g_get_monotonic_time();
@@ -3497,6 +3520,14 @@ out:
     return result;
 }
 
+static bool first_generation_has_no_current(const LatcdConfig *config, const char *source)
+{
+    g_autofree char *name = g_strdup_printf("%s.current", source);
+    g_autofree char *path = g_build_filename(config->cache_dir, name, NULL);
+    struct stat st;
+    return lstat(path, &st) && errno == ENOENT;
+}
+
 static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
                             const char *snapshot, const char *compile_tbset,
                             const char *complete_tbset,
@@ -3517,6 +3548,9 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     char *final_tbset = NULL;
     char *base_native = NULL;
     char *base_module = NULL;
+    g_autofree char *effective_path = NULL;
+    const LatcdEffectiveConfig *effective = timing_job && timing_job->effective.bytes ?
+                                           &timing_job->effective : NULL;
     char *retained_tbset = NULL;
     char *module_name = NULL;
     char *native_name = NULL;
@@ -3567,6 +3601,12 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
 
     LatAotModuleInfoV2 info;
     pthread_mutex_lock(&cache_lock);
+    if (effective && !first_generation_has_no_current(config, hex)) {
+        status = LATCD_STATUS_INVALID_MODULE;
+        fail(error, sizeof(error), "existing current cannot seed configured generation");
+        pthread_mutex_unlock(&cache_lock);
+        goto out;
+    }
     LatcdCurrentManifest current = {0};
     if (!static_tbset && !current_manifest_read(config, hex, &current)) {
         char *current_module = g_build_filename(config->cache_dir,
@@ -3600,7 +3640,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         }
     }
     current_manifest_clear(&current);
-    bool cache_hit = !static_tbset &&
+    bool cache_hit = !effective && !static_tbset &&
         cached_module_inspect(final_module, digest, &info) &&
         !access(final_native, R_OK) &&
         (!complete_tbset || !access(final_tbset, R_OK));
@@ -3640,7 +3680,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         status = LATCD_STATUS_OK;
         goto out;
     }
-    if (!static_tbset && complete_tbset && compile_tbset &&
+    if (!effective && !static_tbset && complete_tbset && compile_tbset &&
         strcmp(compile_tbset, complete_tbset)) {
         LatcdCurrentManifest previous = {0};
         if (!current_manifest_read(config, hex, &previous)) {
@@ -3681,7 +3721,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         current_manifest_clear(&previous);
     }
     pthread_mutex_unlock(&cache_lock);
-    if (!base_native && preserve_current_keys(config, hex, digest, complete_tbset,
+    if (!effective && !base_native && preserve_current_keys(config, hex, digest, complete_tbset,
                               temporary_dir, &retained_tbset,
                               error, sizeof(error))) {
         goto out;
@@ -3710,12 +3750,27 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     }
     close(placeholder);
     unlink(native);
+    if (effective) {
+        effective_path = g_build_filename(temporary_dir, "effective-XXXXXX", NULL);
+        gsize size;
+        const char *bytes = g_bytes_get_data(effective->bytes, &size);
+        int fd = g_mkstemp_full(effective_path, O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            fail(error, sizeof(error), "cannot reserve compiler configuration file");
+            goto out;
+        }
+        bool saved = write(fd, bytes, size) == (ssize_t)size && !fchmod(fd, 0400);
+        if (close(fd) || !saved) {
+            fail(error, sizeof(error), "cannot write compiler configuration file");
+            goto out;
+        }
+    }
     if (timing_job) timing_job->compiler_attempts++;
     uint32_t compiler_threads = timing_job ? timing_job->compiler_threads : 0;
     bool competing = timing_job && timing_job->competing;
     int compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
-                                       compile_tbset, static_tbset,
+                                       compile_tbset, static_tbset, effective_path,
                                        base_native, base_module, native,
                                        module, digest, error, sizeof(error));
     if (compiler_result) {
@@ -3748,7 +3803,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         }
         compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
-                                       full_compile_tbset, static_tbset,
+                                       full_compile_tbset, static_tbset, NULL,
                                        NULL, NULL, native, module, digest,
                                        error, sizeof(error));
         if (compiler_result) {
@@ -3763,8 +3818,9 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     uint8_t codegen_id[32];
     expected_codegen_id(codegen_id);
     int inspect_result = complete_tbset ?
-        lat_aot_v2_module_inspect_and_validate_tbset_file(
-            module, complete_tbset, &info, error, sizeof(error)) :
+        lat_aot_v2_module_validate_configured_tbset_file(
+            module, complete_tbset, &info, effective ? effective->digest : NULL,
+            error, sizeof(error)) :
         lat_aot_v2_module_inspect_file(module, &info,
                                        error, sizeof(error));
     bool retry_full = inspect_result && complete_tbset && base_native;
@@ -3791,7 +3847,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         }
         compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
-                                       full_compile_tbset, static_tbset,
+                                       full_compile_tbset, static_tbset, NULL,
                                        NULL, NULL, native, module, digest,
                                        error, sizeof(error));
         if (compiler_result) {
@@ -3919,7 +3975,13 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     g_free(generation);
 
     pthread_mutex_lock(&cache_lock);
-    if (validate_current_replacement(config, hex, module, &info,
+    if (effective && !first_generation_has_no_current(config, hex)) {
+        status = LATCD_STATUS_INVALID_MODULE;
+        fail(error, sizeof(error), "current appeared during configured compilation");
+        pthread_mutex_unlock(&cache_lock);
+        goto out;
+    }
+    if (!effective && validate_current_replacement(config, hex, module, &info,
                                       error, sizeof(error))) {
         status = LATCD_STATUS_INVALID_MODULE;
         pthread_mutex_unlock(&cache_lock);
@@ -4024,6 +4086,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     snprintf(error, sizeof(error), "published: %s", final_module);
     status = LATCD_STATUS_OK;
 out:
+    if (effective_path) unlink(effective_path);
     response->status = status;
     g_strlcpy(response->message, error[0] ? error : "unknown error",
               sizeof(response->message));
@@ -4153,6 +4216,7 @@ static void job_free(LatcdJob *job)
     }
     g_free(job->snapshot);
     g_free(job->tbset);
+    g_clear_pointer(&job->effective.bytes, g_bytes_unref);
     g_free(job);
 }
 
@@ -4726,7 +4790,7 @@ static void *compiler_worker(void *opaque)
             }
             if (tbset_fd >= 0) close(tbset_fd);
             g_free(temporary_dir);
-            if (!result) {
+            if (!result && !job->effective.bytes) {
                 char *complete = NULL;
                 result = prepare_static_tbset(service->config, job->digest,
                                                stable_tbset, &complete,
@@ -4741,7 +4805,7 @@ static void *compiler_worker(void *opaque)
         const char *compile_tbset = job->tbset_canonical || job->static_tbset ?
                                     stable_tbset :
                                     (canonical ? canonical : job->tbset);
-        if (!result && compile_tbset && !job->static_tbset) {
+        if (!result && compile_tbset && !job->static_tbset && !job->effective.bytes) {
             result = prepare_compile_delta(service->config, job->digest,
                                            compile_tbset, &compile_delta,
                                            &has_base, &delta_empty,
@@ -5423,9 +5487,10 @@ static bool source_requires_configured_request_locked(
     return state && state->single_generation_needs_configured_request;
 }
 
-static int read_single_request_config(int fd, uint8_t build[32], uint8_t digest[32],
+static int read_single_request_config(int fd, LatcdEffectiveConfig *effective,
                                       char *error, size_t error_size)
 {
+    uint8_t build[32];
     uint8_t bytes[LAT_TRANSLATION_CONFIG_HEADER_SIZE +
         8 * (LAT_CONFIG_FIELD_COUNT + LAT_TRANSLATION_CONFIG_FEATURE_LIMIT)];
     const int required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
@@ -5453,48 +5518,43 @@ static int read_single_request_config(int fd, uint8_t build[32], uint8_t digest[
         parsed.values[LAT_CONFIG_LEGACY_AOT] || parsed.values[LAT_CONFIG_PARALLEL] != 1) {
         return fail(error, error_size, "single-generation configuration is not an effective runner snapshot");
     }
-    return lat_translation_config_digest(&parsed, digest, error, error_size);
+    if (lat_translation_config_digest(&parsed, effective->digest, error, error_size)) {
+        return -1;
+    }
+    effective->bytes = g_bytes_new(bytes, count);
+    return 0;
 }
 
 /* Consult only the typed current. Do not use legacy module keys or the pending
- * canonical TBSET to decide whether a completed request has been published. */
-static void configured_current_request(LatcdService *service, int source_fd,
-                                       int tbset_fd, int config_fd,
+ * canonical TBSET to decide whether a completed request has been published.
+ * Only a genuinely absent current permits first-generation admission. */
+static bool configured_current_reply(LatcdService *service, int tbset_fd,
+                                       const LatcdEffectiveConfig *effective,
                                        LatcdResponseV2 *response)
 {
     char *error = response->message;
     size_t error_size = sizeof(response->message);
-    uint8_t build[32], config_digest[32];
-    if (!service->single_generation) {
-        response->status = LATCD_STATUS_BAD_REQUEST;
-        fail(error, error_size, "configured request requires single-generation service");
-        return;
-    }
-    if (read_single_request_config(config_fd, build, config_digest, error, error_size)) {
-        response->status = LATCD_STATUS_BAD_REQUEST;
-        return;
-    }
-    if (hash_source(source_fd, service->config->max_input, response->source_sha256,
-                    error, error_size)) {
-        response->status = LATCD_STATUS_BAD_SOURCE;
-        return;
-    }
-    LatTbKeySet requested = {0}, published = {0}, missing = {0};
-    if (tbset_fd >= 0 && lat_tb_key_set_read_fd(tbset_fd, response->source_sha256,
-                                               &requested, error, error_size)) {
-        response->status = LATCD_STATUS_BAD_REQUEST;
-        return;
-    }
+    uint8_t build[32];
     const uint8_t *source = response->source_sha256;
     LatSingleCurrent current;
     int dir = open(service->config->cache_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     int result = dir < 0 ? -1 : lat_single_current_read(dir, source, &current);
     response->status = LATCD_STATUS_INVALID_MODULE;
-    if (result) {
+    if (result || hex_digest(LATC_BUILD_ID, build)) {
+        if (dir >= 0) close(dir);
         fail(error, error_size, result == 1 ? "single-generation current is absent" :
                                                "invalid single-generation current");
-    } else if (memcmp(current.build_id, build, sizeof(build)) ||
-               memcmp(current.config_sha256, config_digest, sizeof(config_digest))) {
+        return result != 1;
+    }
+    LatTbKeySet requested = {0}, published = {0}, missing = {0};
+    if (tbset_fd >= 0 && lat_tb_key_set_read_fd(tbset_fd, response->source_sha256,
+                                               &requested, error, error_size)) {
+        response->status = LATCD_STATUS_BAD_REQUEST;
+        close(dir);
+        return true;
+    }
+    if (memcmp(current.build_id, build, sizeof(build)) ||
+        memcmp(current.config_sha256, effective->digest, sizeof(effective->digest))) {
         fail(error, error_size, "single-generation build or configuration mismatch");
     } else {
         int module = lat_single_current_open_module(dir, source, &current);
@@ -5527,10 +5587,39 @@ static void configured_current_request(LatcdService *service, int source_fd,
         }
         if (module >= 0) close(module);
     }
-    if (dir >= 0) close(dir);
+    close(dir);
     lat_tb_key_set_destroy(&missing);
     lat_tb_key_set_destroy(&published);
     lat_tb_key_set_destroy(&requested);
+    return true;
+}
+
+static int configured_request_identity(LatcdService *service, int config_fd,
+                                       LatcdEffectiveConfig *effective,
+                                       LatcdResponseV2 *response)
+{
+    response->status = LATCD_STATUS_BAD_REQUEST;
+    if (!service->single_generation) {
+        return fail(response->message, sizeof(response->message),
+                    "configured request requires single-generation service");
+    }
+    return read_single_request_config(config_fd, effective, response->message,
+                                      sizeof(response->message));
+}
+
+static void configured_current_request(LatcdService *service, int source_fd,
+                                       int tbset_fd, int config_fd,
+                                       LatcdResponseV2 *response)
+{
+    LatcdEffectiveConfig effective = {0};
+    if (configured_request_identity(service, config_fd, &effective, response)) return;
+    if (hash_source(source_fd, service->config->max_input, response->source_sha256,
+                    response->message, sizeof(response->message))) {
+        response->status = LATCD_STATUS_BAD_SOURCE;
+    } else {
+        configured_current_reply(service, tbset_fd, &effective, response);
+    }
+    g_bytes_unref(effective.bytes);
 }
 
 static char *reuse_known_source(LatcdService *service, int source_fd,
@@ -5611,7 +5700,8 @@ static void service_defer_request_locked(
     char *tbset, bool tbset_canonical,
     uint64_t source_size, uint64_t accepted_sequence,
     int64_t request_arrived_at_us, bool tbset_changed,
-    const LatcdRequestV2 *request, LatcdResponseV2 *response)
+    const LatcdRequestV2 *request, const LatcdEffectiveConfig *effective,
+    LatcdResponseV2 *response)
 {
     LatcdSourceState *source_state = source_state_locked(service, source_key);
     source_state->runtime_accepted_sequence = accepted_sequence;
@@ -5650,6 +5740,10 @@ static void service_defer_request_locked(
         deferred->source_identity = *identity;
         deferred->tbset = tbset;
         deferred->tbset_canonical = tbset_canonical;
+        if (effective) {
+            deferred->effective = *effective;
+            g_bytes_ref(deferred->effective.bytes);
+        }
         g_strlcpy(deferred->key, key, sizeof(deferred->key));
         g_strlcpy(deferred->source_key, source_key,
                   sizeof(deferred->source_key));
@@ -5675,9 +5769,10 @@ static void service_defer_request_locked(
     write_stats_locked(service);
 }
 
-static int service_queue_request(LatcdService *service, int source_fd,
+static int service_queue_request_configured(LatcdService *service, int source_fd,
                                  int tbset_fd, const char *journal_config_path,
                                  const LatcdRequestV2 *request,
+                                 const LatcdEffectiveConfig *effective,
                                  LatcdResponseV2 *response)
 {
     int64_t request_arrived_at_us = g_get_monotonic_time();
@@ -5702,7 +5797,13 @@ static int service_queue_request(LatcdService *service, int source_fd,
     }
     char source_key[65];
     digest_hex(response->source_sha256, source_key);
-    if (service->single_generation) {
+    if (effective && configured_current_reply(service, tbset_fd, effective, response)) {
+        unlink(snapshot);
+        g_free(snapshot);
+        g_free(temporary_dir);
+        return response->status == LATCD_STATUS_OK ? 0 : -1;
+    }
+    if (service->single_generation && !effective) {
         pthread_mutex_lock(&service->lock);
         bool needs_config = source_requires_configured_request_locked(service, source_key);
         pthread_mutex_unlock(&service->lock);
@@ -5734,7 +5835,7 @@ static int service_queue_request(LatcdService *service, int source_fd,
         return -1;
     }
     bool request_counted = false;
-    if (service->single_generation) {
+    if (service->single_generation && !effective) {
         pthread_mutex_lock(&service->lock);
         service->requests++;
         if (source_reused) service->source_reuses++;
@@ -5790,16 +5891,47 @@ static int service_queue_request(LatcdService *service, int source_fd,
         }
         pthread_mutex_unlock(&service->lock);
     }
+    LatcdSourceState *bound = NULL;
+    if (effective) {
+        pthread_mutex_lock(&service->lock);
+        bound = source_state_locked(service, source_key);
+        if (bound->single_generation_config_bound ?
+            memcmp(bound->single_generation_config, effective->digest, 32) != 0 :
+            bound->accepted_sequence || bound->single_generation_needs_configured_request) {
+            response->status = LATCD_STATUS_INVALID_MODULE;
+            g_strlcpy(response->message, "incompatible pending single-generation configuration",
+                      sizeof(response->message));
+            goto reject_configured;
+        }
+        if (bound->single_generation_complete || bound->single_generation_frozen) {
+            response->status = LATCD_STATUS_OK;
+            g_strlcpy(response->message, "single-generation closed: late keys left to JIT",
+                      sizeof(response->message));
+            goto reject_configured;
+        }
+        g_autofree char *legacy_name = g_strdup_printf("%s.tbset", source_key);
+        g_autofree char *legacy_path = g_build_filename(service->config->cache_dir,
+                                                        ".tbsets", legacy_name, NULL);
+        struct stat legacy;
+        if (!lstat(legacy_path, &legacy) || errno != ENOENT) {
+            response->status = LATCD_STATUS_INVALID_MODULE;
+            g_strlcpy(response->message, "legacy pending TBSET cannot seed configured generation",
+                      sizeof(response->message));
+            goto reject_configured;
+        }
+    }
     bool tbset_canonical = false;
     bool tbset_changed = false;
     bool static_tbset = request->operation == LATCD_OP_SUBMIT_STATIC_KEYS;
     if (tbset && !static_tbset) {
         char *canonical = NULL;
-        if (merge_tbset(service->config, response->source_sha256, tbset,
+        if (merge_tbset_configured(service->config, response->source_sha256,
+                        effective, tbset,
                         &canonical, &tbset_changed,
                         error, sizeof(error))) {
             response->status = LATCD_STATUS_BAD_REQUEST;
             g_strlcpy(response->message, error, sizeof(response->message));
+            if (effective) goto reject_configured;
             unlink(snapshot);
             unlink(tbset);
             g_free(snapshot);
@@ -5811,6 +5943,11 @@ static int service_queue_request(LatcdService *service, int source_fd,
         g_free(tbset);
         tbset = canonical;
         tbset_canonical = true;
+    }
+    if (bound) {
+        bound->single_generation_needs_configured_request = true;
+        bound->single_generation_config_bound = true;
+        memcpy(bound->single_generation_config, effective->digest, 32);
     }
     g_free(temporary_dir);
     char key[130];
@@ -5845,11 +5982,12 @@ static int service_queue_request(LatcdService *service, int source_fd,
         if (tbset && !tbset_canonical) unlink(tbset);
         g_free(snapshot);
         g_free(tbset);
+        if (effective) pthread_mutex_unlock(&service->lock);
         return -1;
     }
     uint64_t source_size = snapshot_status.st_size;
 
-    pthread_mutex_lock(&service->lock);
+    if (!effective) pthread_mutex_lock(&service->lock);
     if (!request_counted) {
         service->requests++;
         if (source_reused) service->source_reuses++;
@@ -5861,7 +5999,7 @@ static int service_queue_request(LatcdService *service, int source_fd,
     source_state->accepted_sequence = accepted_sequence;
     response->accepted_sequence = accepted_sequence;
     response->published_sequence = source_state->published_sequence;
-    if (!tbset && cache_contains(service->config,
+    if (!effective && !tbset && cache_contains(service->config,
                                    response->source_sha256)) {
         service->cache_hits++;
         source_state->published_sequence = accepted_sequence;
@@ -5878,7 +6016,7 @@ static int service_queue_request(LatcdService *service, int source_fd,
         g_free(tbset);
         return 0;
     }
-    if (tbset_canonical &&
+    if (!effective && tbset_canonical &&
         cache_contains_tbset(service->config, response->source_sha256,
                              tbset)) {
         service->cache_hits++;
@@ -5895,11 +6033,15 @@ static int service_queue_request(LatcdService *service, int source_fd,
         g_free(tbset);
         return 0;
     }
-    if (request->operation == LATCD_OP_SUBMIT_SESSION_KEYS) {
+    bool session_request = request->operation == LATCD_OP_SUBMIT_SESSION_KEYS ||
+                           request->operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS;
+    if ((session_request && (!effective || !g_hash_table_contains(service->active, key))) ||
+        (effective && g_hash_table_contains(service->deferred, key))) {
         service_defer_request_locked(
-            service, request->request_id, key, source_key, &identity,
+            service, session_request ? request->request_id : 0,
+            key, source_key, &identity,
             snapshot, tbset, tbset_canonical, source_size, accepted_sequence,
-            request_arrived_at_us, tbset_changed, request, response);
+            request_arrived_at_us, tbset_changed, request, effective, response);
         pthread_mutex_unlock(&service->lock);
         return 0;
     }
@@ -5998,6 +6140,10 @@ static int service_queue_request(LatcdService *service, int source_fd,
     job->tbset = tbset;
     job->tbset_canonical = tbset_canonical;
     job->static_tbset = static_tbset;
+    if (effective) {
+        job->effective = *effective;
+        g_bytes_ref(job->effective.bytes);
+    }
     g_strlcpy(job->key, key, sizeof(job->key));
     memcpy(job->source_key, key, 64);
     job->source_key[64] = '\0';
@@ -6038,6 +6184,38 @@ static int service_queue_request(LatcdService *service, int source_fd,
     pthread_cond_signal(&service->ready);
     pthread_mutex_unlock(&service->lock);
     return 0;
+
+reject_configured:
+    pthread_mutex_unlock(&service->lock);
+    unlink(snapshot);
+    if (tbset) unlink(tbset);
+    g_free(snapshot);
+    g_free(tbset);
+    g_free(temporary_dir);
+    return response->status == LATCD_STATUS_OK ? 0 : -1;
+}
+
+static int service_queue_request(LatcdService *service, int source_fd, int tbset_fd,
+                                 const char *journal_config_path,
+                                 const LatcdRequestV2 *request,
+                                 LatcdResponseV2 *response)
+{
+    return service_queue_request_configured(service, source_fd, tbset_fd,
+                                            journal_config_path,
+                                            request, NULL, response);
+}
+
+static void configured_submit_request(LatcdService *service, int source_fd,
+                                     int tbset_fd, int config_fd,
+                                     const LatcdRequestV2 *request,
+                                     LatcdResponseV2 *response)
+{
+    LatcdEffectiveConfig effective = {0};
+    response_init(response, request->request_id);
+    if (configured_request_identity(service, config_fd, &effective, response)) return;
+    service_queue_request_configured(service, source_fd, tbset_fd, NULL, request,
+                                     &effective, response);
+    g_bytes_unref(effective.bytes);
 }
 
 static bool deferred_remove_locked(LatcdService *service, const char *key,
@@ -7047,7 +7225,7 @@ static int run_service(const LatcdConfig *config)
                 pthread_mutex_unlock(&service.lock);
             } else if (request.operation == LATCD_OP_SUBMIT_SINGLE_KEYS ||
                        request.operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS) {
-                configured_current_request(&service, source, tbset, effective, &response);
+                configured_submit_request(&service, source, tbset, effective, &request, &response);
             } else if (request.operation != LATCD_OP_SUBMIT_KEYS &&
                        request.operation != LATCD_OP_SUBMIT_SESSION_KEYS) {
                 response.status = LATCD_STATUS_BAD_REQUEST;
@@ -7128,7 +7306,7 @@ static int run_service(const LatcdConfig *config)
         } else if (request.operation == LATCD_OP_SUBMIT_SINGLE_KEYS ||
                    request.operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS) {
             response_init(&response, request.request_id);
-            configured_current_request(&service, source, tbset, effective, &response);
+            configured_submit_request(&service, source, tbset, effective, &request, &response);
         } else if (request.operation == LATCD_OP_SUBMIT_KEYS ||
                    request.operation == LATCD_OP_SUBMIT_SESSION_KEYS ||
                    request.operation == LATCD_OP_SUBMIT_STATIC_KEYS) {

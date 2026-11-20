@@ -48,7 +48,7 @@ if [ "$reuse_plan_cfg" -eq 1 ] && [ -z "${LATC_NATIVE_BASE:-}" ]; then
     fi
     "$latc" emit-aot-v2 "$native_image" "$work" --guest "$guest" --tbset "$tbset" \
         --plan-directory "$LATC_NATIVE_PLAN_DIRECTORY" \
-        --translation-config "$LATC_NATIVE_PLAN_DIRECTORY.config" >/dev/null
+        --translation-config "${LATC_SINGLE_GEN_CONFIG_VERIFY:-$LATC_NATIVE_PLAN_DIRECTORY.config}" >/dev/null
 elif [ -n "$tbset" ]; then
     "$latc" emit-aot-v2 "$native_image" "$work" "$guest" "$tbset" >/dev/null
 elif [ -n "$guest" ]; then

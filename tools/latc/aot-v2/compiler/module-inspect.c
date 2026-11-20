@@ -464,7 +464,7 @@ out:
 
 static int module_missing_tbset_file(
     const char *path, const char *tbset_path, LatAotModuleInfoV2 *info,
-    LatTbKeySet *missing, size_t *requested_count,
+    LatTbKeySet *missing, size_t *requested_count, const uint8_t *config_digest,
     char *error, size_t error_size)
 {
     memset(missing, 0, sizeof(*missing));
@@ -472,6 +472,16 @@ static int module_missing_tbset_file(
     ModuleTbView actual;
     if (module_tb_view_open(path, info, &actual, error, error_size)) {
         return -1;
+    }
+    if (config_digest) {
+        const unsigned char *data = (const void *)g_mapped_file_get_contents(actual.mapping);
+        const Elf64_Shdr *config = metadata_section(data,
+            g_mapped_file_get_length(actual.mapping), LAT_SINGLE_CONFIG_SECTION);
+        if (!config || config->sh_size != 32 ||
+            memcmp(data + config->sh_offset, config_digest, 32)) {
+            g_mapped_file_unref(actual.mapping);
+            return fail(error, error_size, "compiled module did not attest the effective configuration");
+        }
     }
     if (lat_tb_key_set_read_file(tbset_path, info->note.source_sha256,
                                  &tbset, error, error_size)) {
@@ -514,18 +524,18 @@ int lat_aot_v2_module_missing_tbset_file(
         return fail(error, error_size,
                     "invalid missing module TB set arguments");
     }
-    return module_missing_tbset_file(path, tbset_path, info, missing, NULL,
+    return module_missing_tbset_file(path, tbset_path, info, missing, NULL, NULL,
                                      error, error_size);
 }
 
-int lat_aot_v2_module_inspect_and_validate_tbset_file(
+int lat_aot_v2_module_validate_configured_tbset_file(
     const char *path, const char *tbset_path, LatAotModuleInfoV2 *info,
-    char *error, size_t error_size)
+    const uint8_t *config_digest, char *error, size_t error_size)
 {
     LatTbKeySet missing = {0};
     size_t requested = 0;
     if (module_missing_tbset_file(path, tbset_path, info, &missing,
-                                  &requested, error, error_size)) {
+                                  &requested, config_digest, error, error_size)) {
         return -1;
     }
     int result = 0;
@@ -538,4 +548,12 @@ int lat_aot_v2_module_inspect_and_validate_tbset_file(
     }
     lat_tb_key_set_destroy(&missing);
     return result;
+}
+
+int lat_aot_v2_module_inspect_and_validate_tbset_file(
+    const char *path, const char *tbset_path, LatAotModuleInfoV2 *info,
+    char *error, size_t error_size)
+{
+    return lat_aot_v2_module_validate_configured_tbset_file(path, tbset_path, info,
+                                                            NULL, error, error_size);
 }
