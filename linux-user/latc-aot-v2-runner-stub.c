@@ -172,6 +172,11 @@ bool latc_aot_v2_is_file_pc(target_ulong guest_pc)
     return false;
 }
 
+void latc_aot_v2_set_warm_config(const uint8_t digest[32])
+{
+    (void)digest;
+}
+
 int latc_aot_v2_prepare(CPUArchState *env)
 {
     (void)env;

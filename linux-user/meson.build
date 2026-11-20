@@ -33,7 +33,13 @@ linux_user_ss.add(when: 'TARGET_X86_64',
                   if_false: files('latc-aot-v2-runner-stub.c'))
 
 if 'CONFIG_LATX' in config_host
-  linux_user_ss.add(lat_aot_runtime_dep)
+  linux_user_ss.add(lat_aot_runtime_dep, libdl)
+  linux_user_ss.add(files('../tools/latc/aot-v2/common/single-current.c',
+                          '../tools/latc/aot-v2/compiler/module-inspect.c',
+                          '../tools/latc/aot-v2/runtime/elf-validate.c'))
+  linux_user_ss.add(declare_dependency(include_directories: include_directories(
+    '../tools/latc/aot-v2/include', '../tools/latc/aot-v2/compiler',
+    '../tools/latc/aot-v2/runtime')))
 endif
 
 if 'CONFIG_LATX' in config_host

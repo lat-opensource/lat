@@ -208,8 +208,11 @@ static bool translation_config_requested;
 static const char *translation_config_input;
 static const char *translation_config_output;
 static LatTranslationConfig replay_config;
+static LatTranslationConfig single_export_config;
+static bool single_export;
 static bool translation_config_native_worker;
 static bool translation_config_export_domain;
+static bool translation_config_single_generation;
 
 /* XXX: on x86 MAP_GROWSDOWN only works if ESP <= address + 32, so
    we allocate a bigger stack. Need a better solution, for example
@@ -687,6 +690,35 @@ static void handle_arg_translation_config_native(const char *arg)
 {
     translation_config_requested = true;
     translation_config_export_domain = true;
+}
+
+static void handle_arg_translation_config_single(const char *arg)
+{
+    translation_config_requested = true;
+    translation_config_single_generation = true;
+}
+
+static bool single_generation_capture(CPUArchState *env, uint32_t cflags,
+                                      bool exporting, LatTranslationConfig *out)
+{
+    if (gdbstub || singlestep) return false;
+#ifdef TARGET_X86_64
+    if (latx_wine) return false;
+#endif
+    return latx_single_generation_config(env, cflags, exporting, out);
+}
+
+static bool single_export_compatible(CPUArchState *env, uint32_t cflags,
+                                     uint8_t *digest)
+{
+    LatTranslationConfig actual;
+    if (single_generation_capture(env, cflags, true, &actual) &&
+        lat_translation_config_compatible(&single_export_config, &actual) &&
+        (!digest || !lat_translation_config_digest(&actual, digest, NULL, 0))) {
+        return true;
+    }
+    fprintf(stderr, "latc: single-generation worker configuration mismatch\n");
+    return false;
 }
 
 static bool native_translation_config_domain(void)
@@ -1430,6 +1462,8 @@ static const struct qemu_argument arg_table[] = {
      "path",       "export a binary configuration for a diagnostic query"},
     {"latc-translation-config-native", NULL, false, handle_arg_translation_config_native,
      "",           "restrict binary export to the native replay domain"},
+    {"latc-translation-config-single", NULL, false, handle_arg_translation_config_single,
+     "",           "query the effective single-generation configuration"},
     {"version",    "LAT_VERSION",     false, handle_arg_version,
      "",           "display version information and exit"},
     {NULL, NULL, false, NULL, NULL, NULL}
@@ -1653,6 +1687,7 @@ static int parse_args(int argc, char **argv)
                         || !strcmp(r, "runtime-info")
                         || !strcmp(r, "latc-translation-config")
                         || !strcmp(r, "latc-translation-config-native")
+                        || !strcmp(r, "latc-translation-config-single")
                         || !strcmp(r, "kzt-libs")) {
                         /*
                          * Query options must take effect here so they can be
@@ -1689,6 +1724,11 @@ static int parse_args(int argc, char **argv)
     }
     if (translation_config_export_domain && !translation_config_output) {
         fprintf(stderr, "latc: native configuration query requires an output\n");
+        exit(EXIT_FAILURE);
+    }
+    if (translation_config_single_generation &&
+        (translation_config_export_domain || translation_config_input)) {
+        fprintf(stderr, "latc: single-generation configuration query cannot replay configuration\n");
         exit(EXIT_FAILURE);
     }
 
@@ -1869,7 +1909,7 @@ int main(int argc, char **argv, char **envp)
         "LATC_DISABLE_PRETRANSLATE", "LATC_EMIT_AOT",
         "LATC_NAMED_GUEST", "LATC_PROFILE_OUT", "LATC_STATS_OUT",
         "LATC_TRANSLATION_CONFIG_FROM", "LATC_PE_TARGET_CONFIG",
-        "LATC_PLAN_CONFIG_VERIFY",
+        "LATC_PLAN_CONFIG_VERIFY", "LATC_SINGLE_GEN_CONFIG_VERIFY",
         "LATX_AOT_V2_SOURCE", "LATX_AOT_V2_TEST_HWCAP",
         "LATX_AOT_V2_TEST_LIFECYCLE_ROUNDS",
         "LATX_AOT_V2_TEST_SIGNAL_INVALIDATION_RACE",
@@ -1976,6 +2016,37 @@ int main(int argc, char **argv, char **envp)
     if (translation_config_input && load_translation_config()) {
         return EXIT_FAILURE;
     }
+#ifdef CONFIG_LATX
+    const char *single_config_path = getenv("LATC_SINGLE_GEN_CONFIG_VERIFY");
+    if (single_config_path) {
+        char error[256] = {0};
+        const char *emit = getenv("LATC_EMIT_AOT");
+        const char *image = getenv("LATC_NATIVE_IMAGE_OUT");
+        uint8_t source[32];
+        if (!*single_config_path || !emit || strcmp(emit, "1") || !image || !*image ||
+            getenv("LATC_PLAN_CONFIG_VERIFY") ||
+            translation_config_requested || translation_config_input ||
+            !latc_bundle_native_export_eligible() ||
+            latc_bundle_verified_guest_digest(source) != 1 ||
+            getenv("LATC_DISABLE_PRETRANSLATE") ||
+            read_translation_config(single_config_path, &single_export_config) ||
+            !single_export_config.compatibility_complete || single_export_config.native_replay_domain ||
+            single_export_config.guest_abi != LAT_CONFIG_ABI_X86_64 ||
+            single_export_config.feature_count != FEATURE_WORDS ||
+            single_export_config.values[LAT_CONFIG_LEGACY_AOT] ||
+            single_export_config.values[LAT_CONFIG_PARALLEL] != 1) {
+            fprintf(stderr, "latc: invalid single-generation export configuration\n");
+            return EXIT_FAILURE;
+        }
+        LatTranslationConfig applied = single_export_config;
+        applied.values[LAT_CONFIG_LEGACY_AOT] = 1;
+        if (latx_translation_config_apply(&applied, error, sizeof(error))) {
+            fprintf(stderr, "latc: single-generation export configuration: %s\n", error);
+            return EXIT_FAILURE;
+        }
+        single_export = true;
+    }
+#endif
 
 #if defined(CONFIG_LATX) && defined(TARGET_I386) && TARGET_ABI_BITS == 32
     if (option_mem_test) {
@@ -2129,7 +2200,7 @@ int main(int argc, char **argv, char **envp)
 #ifdef CONFIG_LATX
     /* AOT v2 stores only the thread-safe CF_PARALLEL translation.  Keep JIT
      * fallback and AOT execution on that same CPU mode from process start. */
-    if (latc_aot_v2_mapping_enabled() || query_aot_v2 ||
+    if (latc_aot_v2_mapping_enabled() || query_aot_v2 || single_export ||
         latc_bundle_pe_source_fd() >= 0) {
         cpu->tcg_cflags |= CF_PARALLEL;
     }
@@ -2149,6 +2220,10 @@ int main(int argc, char **argv, char **envp)
 
 
 #ifdef CONFIG_LATX
+    if (single_export && !single_export_compatible(env, cpu->tcg_cflags, NULL)) {
+        close(execfd);
+        return EXIT_FAILURE;
+    }
     if (translation_config_requested) {
         g_autoptr(GString) config = NULL;
         LatTranslationConfig snapshot;
@@ -2163,7 +2238,16 @@ int main(int argc, char **argv, char **envp)
                 return EXIT_FAILURE;
             }
         }
-        latx_translation_config_capture(env, cpu->tcg_cflags, &snapshot);
+        if (translation_config_single_generation) {
+            if (!query_aot_v2 || !single_generation_capture(env, cpu->tcg_cflags, false,
+                                                            &snapshot)) {
+                fprintf(stderr, "latc: unsupported single-generation configuration\n");
+                close(execfd);
+                return EXIT_FAILURE;
+            }
+        } else {
+            latx_translation_config_capture(env, cpu->tcg_cflags, &snapshot);
+        }
         if (translation_config_export_domain) {
             if (!native_translation_config_domain() ||
                 snapshot.guest_abi != LAT_CONFIG_ABI_X86_64 ||
@@ -2189,7 +2273,7 @@ int main(int argc, char **argv, char **envp)
     tcg_prologue_init(tcg_ctx);
     tcg_region_init();
     latx_dt_init();
-    if (!translation_config_input) latx_handle_args(exec_path);
+    if (!translation_config_input && !single_export) latx_handle_args(exec_path);
     const char *plan_config_path = getenv("LATC_PLAN_CONFIG_VERIFY");
     if (plan_config_path) {
         LatTranslationConfig plan_config;
@@ -2493,6 +2577,21 @@ int main(int argc, char **argv, char **envp)
     target_cpu_copy_regs(env, regs);
 
 #ifdef CONFIG_LATX
+    if (lat_aot_read_only()) {
+        LatTranslationConfig config;
+        uint8_t digest[32];
+        if (single_generation_capture(env, cpu->tcg_cflags, false, &config) &&
+            !lat_translation_config_digest(&config, digest, NULL, 0)) {
+            latc_aot_v2_set_warm_config(digest);
+        }
+    }
+    if (single_export) {
+        uint8_t digest[32];
+        if (!single_export_compatible(env, cpu->tcg_cflags, digest)) {
+            return EXIT_FAILURE;
+        }
+        latx_single_generation_set_export_digest(digest);
+    }
     if (latc_aot_v2_prepare(env) && latc_aot_v2_strict_enabled()) {
         exit(EXIT_FAILURE);
     }

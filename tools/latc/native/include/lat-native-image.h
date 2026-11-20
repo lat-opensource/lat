@@ -184,6 +184,8 @@ enum LatNativeImageFlags {
     LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED = 1u << 6,
     /* Actual worker configuration for a PE linked at its preferred base. */
     LAT_NATIVE_IMAGE_PE_CONFIG = 1u << 7,
+    /* Digest of the effective configuration checked by the single-generation worker. */
+    LAT_NATIVE_IMAGE_CONFIG_SINGLE_GENERATION = 1u << 8,
     LAT_NATIVE_IMAGE_X86_STATIC_EXEC = 1u << 28,
     LAT_NATIVE_IMAGE_X86_EXIT_SMOKE = LAT_NATIVE_IMAGE_X86_STATIC_EXEC,
     LAT_NATIVE_IMAGE_C_ABI_DISPATCH_SMOKE = 1u << 29,

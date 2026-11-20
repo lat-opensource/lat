@@ -7,6 +7,7 @@
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "latx-config.h"
+#include "latx-debug.h"
 #include "latx-options.h"
 #include "latc-build-id.h"
 #include "latc-translation-capabilities.h"
@@ -23,6 +24,22 @@ G_STATIC_ASSERT(FEATURE_WORDS <= LAT_TRANSLATION_CONFIG_FEATURE_LIMIT);
 static bool native_replay;
 static uint8_t native_replay_digest[32];
 static GBytes *native_replay_bytes;
+static bool single_export_verified;
+static uint8_t single_export_digest[32];
+
+void latx_single_generation_set_export_digest(const uint8_t digest[32])
+{
+    memcpy(single_export_digest, digest, sizeof(single_export_digest));
+    single_export_verified = true;
+}
+
+bool latx_single_generation_export_digest(uint8_t digest[32])
+{
+    if (single_export_verified) {
+        memcpy(digest, single_export_digest, sizeof(single_export_digest));
+    }
+    return single_export_verified;
+}
 
 int latx_translation_cvt_opt(void)
 {
@@ -141,6 +158,33 @@ void latx_translation_config_capture(CPUX86State *env, uint32_t cflags,
 #undef VALUE
     memcpy(snapshot.features, env->features, sizeof(env->features));
     *output = snapshot;
+}
+
+bool latx_single_generation_config(CPUX86State *env, uint32_t cflags,
+                                   bool exporting, LatTranslationConfig *output)
+{
+#if !defined(TARGET_X86_64) || defined(CONFIG_LATX_DEBUG) || defined(CONFIG_DEBUG_TCG)
+    return false;
+#else
+    if (option_aot != (int)exporting || !(cflags & CF_PARALLEL) ||
+        (cflags & CF_USE_ICOUNT) || close_latx_parallel ||
+        option_real_maps || option_begin_trace_addr || option_end_trace_addr ||
+        imm_skip_pc || option_debug_imm_reg || option_debug_lative ||
+        latx_trace_mem || latx_break_insn || option_lative || option_jr_ra ||
+        option_anonym || option_mem_test || option_minke_16k_page_check ||
+        option_softfpu || option_aot_wine
+#ifdef CONFIG_LATX_KZT
+        || option_kzt
+#endif
+        ) {
+        return false;
+    }
+    latx_translation_config_capture(env, cflags, output);
+    /* The exporter enables legacy AOT internally to record relocations. */
+    output->values[LAT_CONFIG_LEGACY_AOT] = 0;
+    output->compatibility_complete = true;
+    return true;
+#endif
 }
 
 GString *latx_translation_config_json(const LatTranslationConfig *snapshot)

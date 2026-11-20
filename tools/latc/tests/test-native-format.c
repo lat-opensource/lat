@@ -265,6 +265,48 @@ int main(int argc, char **argv)
         return 1;
     }
     header->flags &= ~LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED;
+    header->flags |= LAT_NATIVE_IMAGE_CONFIG_SINGLE_GENERATION;
+    if (!lat_native_image_validate(image, image_size, error, sizeof(error))) {
+        fprintf(stderr, "missing single-generation configuration digest accepted\n");
+        return 1;
+    }
+    header->translation_config_sha256[0] = 1;
+    if (lat_native_image_validate(image, image_size, error, sizeof(error))) {
+        fprintf(stderr, "single-generation configuration rejected: %s\n", error);
+        return 1;
+    }
+    header->flags |= LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED;
+    if (!lat_native_image_validate(image, image_size, error, sizeof(error))) {
+        fprintf(stderr, "mixed native configuration modes accepted\n");
+        return 1;
+    }
+    header->flags &= ~LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED;
+    LatNativeImageHeaderV2 *config_peer = g_malloc(image_size);
+    memcpy(config_peer, image, image_size);
+    void *config_merged = NULL;
+    size_t config_merged_size = 0;
+    if (lat_native_image_merge_memory(image, image_size, config_peer, image_size,
+            &config_merged, &config_merged_size, error, sizeof(error))) {
+        fprintf(stderr, "cannot merge matching single-generation images: %s\n", error);
+        return 1;
+    }
+    const LatNativeImageHeaderV2 *config_header = config_merged;
+    if (!(config_header->flags & LAT_NATIVE_IMAGE_CONFIG_SINGLE_GENERATION) ||
+        memcmp(config_header->translation_config_sha256,
+               header->translation_config_sha256, 32)) {
+        fprintf(stderr, "single-generation merge lost configuration\n");
+        return 1;
+    }
+    free(config_merged);
+    config_peer->translation_config_sha256[0] = 2;
+    if (!lat_native_image_merge_memory(image, image_size, config_peer, image_size,
+            &config_merged, &config_merged_size, error, sizeof(error))) {
+        fprintf(stderr, "single-generation merge accepted a different configuration\n");
+        return 1;
+    }
+    g_free(config_peer);
+    header->flags &= ~LAT_NATIVE_IMAGE_CONFIG_SINGLE_GENERATION;
+    header->translation_config_sha256[0] = 0;
     if (argc == 4) {
         if (write_image(argv[1], image, image_size)) return 1;
         tb->guest_pc = 0x401010;

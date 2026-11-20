@@ -166,9 +166,10 @@ int lat_native_image_validate(const void *data, size_t size,
     static const uint8_t zero_digest[32];
     bool replay = header->flags & LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED;
     bool pe_config = header->flags & LAT_NATIVE_IMAGE_PE_CONFIG;
-    if ((replay && pe_config) ||
-        (replay || pe_config) ==
-        !memcmp(header->translation_config_sha256, zero_digest, 32)) {
+    bool single_generation = header->flags & LAT_NATIVE_IMAGE_CONFIG_SINGLE_GENERATION;
+    bool has_digest = memcmp(header->translation_config_sha256, zero_digest, 32) != 0;
+    if (replay + pe_config + single_generation > 1 ||
+        has_digest != (replay || pe_config || single_generation)) {
         return invalid(error, error_size,
                        "invalid native translation configuration identity");
     }

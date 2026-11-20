@@ -15,6 +15,7 @@
 #include "latcd-protocol.h"
 #include "auto-config.h"
 #include "lat-tb-key-set.h"
+#include "lat-single-current.h"
 #include "lat-translation-config.h"
 #include "latx-config.h"
 #include "latx-options.h"
@@ -22,11 +23,13 @@
 #include "guest-pe-map.h"
 #include "pe-image.h"
 #include "module-loader.h"
+#include "module-inspect.h"
 #include "qemu-def.h"
 #include "translate.h"
 
 #include <dlfcn.h>
 #include <elf.h>
+#include <dlfcn.h>
 #include <glib.h>
 #include <math.h>
 #include <sched.h>
@@ -51,6 +54,15 @@ typedef struct LatAotV2RuntimeModule {
     const LatAotPeConfigV2 *pe_config;
     struct LatAotV2RuntimeModule *next;
 } LatAotV2RuntimeModule;
+
+static uint8_t warm_config_digest[32];
+static bool warm_config_ready;
+
+void latc_aot_v2_set_warm_config(const uint8_t digest[32])
+{
+    memcpy(warm_config_digest, digest, sizeof(warm_config_digest));
+    warm_config_ready = true;
+}
 
 typedef enum LatAotV2ModuleState {
     LAT_AOT_V2_MODULE_MISSING,
@@ -2830,7 +2842,7 @@ static void record_elf_provenance(LatAotV2SourceMapping *mapping,
 
 static void drain_mappings(void)
 {
-    if (have_mmap_lock()) {
+    if (have_mmap_lock() || (lat_aot_read_only() && !prepared)) {
         return;
     }
     bool lock_mappings = false;
@@ -4123,6 +4135,89 @@ static int run_lifecycle_stress(LatAotV2RuntimeModule *module)
     return 0;
 }
 
+static int load_warm_module(const char *cache, const uint8_t source_sha256[32],
+                            bool legacy_fast_cache, bool pe_image,
+                            char *error, size_t error_size)
+{
+    if (!warm_config_ready) {
+        snprintf(error, error_size, "effective single-generation configuration unavailable");
+        return -1;
+    }
+    LatTranslationConfig build;
+    if (lat_translation_config_init(&build, LATC_BUILD_ID,
+                                     LAT_CONFIG_ABI_X86_64, 1, error, error_size)) {
+        return -1;
+    }
+    int dir = open(cache, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir < 0) {
+        if (errno == ENOENT) return 0;
+        snprintf(error, error_size, "cannot open read-only AOT cache: %s", strerror(errno));
+        return -1;
+    }
+    LatSingleCurrent current;
+    int result = lat_single_current_read(dir, source_sha256, &current);
+    if (result) {
+        close(dir);
+        if (result == 1) return 0;
+        snprintf(error, error_size, "invalid single-generation manifest");
+        return -1;
+    }
+    if (memcmp(current.build_id, build.build_id, sizeof(build.build_id)) ||
+        memcmp(current.config_sha256, warm_config_digest, sizeof(warm_config_digest))) {
+        close(dir);
+        snprintf(error, error_size, "single-generation build or configuration mismatch");
+        return -1;
+    }
+    int fd = lat_single_current_open_module(dir, source_sha256, &current);
+    int saved_errno = errno;
+    close(dir);
+    if (fd < 0) {
+        snprintf(error, error_size, "cannot open single-generation module: %s",
+                 strerror(saved_errno));
+        return -1;
+    }
+    LatAotExpectedV2 expected = { .available_features = available_aot_features() };
+    memcpy(expected.source_sha256, source_sha256, sizeof(expected.source_sha256));
+    digest_bytes(LATC_BUILD_ID, strlen(LATC_BUILD_ID), expected.codegen_id);
+    LatAotModuleInfoV2 metadata;
+    LatTbKeySet requests = {0};
+    if (lat_aot_v2_module_inspect_single_fd(fd, &expected, current.module_sha256,
+            current.config_sha256, current.sequence, &metadata, &requests,
+            error, error_size)) {
+        close(fd);
+        return -1;
+    }
+    lat_tb_key_set_destroy(&requests);
+    LatAotV2RuntimeModule *module = g_new0(LatAotV2RuntimeModule, 1);
+    if (lat_aot_v2_module_open_fd(fd, &expected, &module->loaded, error, error_size)) {
+        g_free(module);
+        return -1;
+    }
+    if (pe_image) {
+        module->pe_config = lat_aot_v2_module_pe_config(&module->loaded);
+        if (!module->pe_config) {
+            snprintf(error, error_size, "invalid AOT PE configuration metadata");
+            dlclose(module->loaded.dl_handle);
+            close(module->loaded.backing_fd);
+            g_free(module);
+            errno = ENOEXEC;
+            return -1;
+        }
+    }
+    if (register_host_module(module)) {
+        snprintf(error, error_size, "cannot index read-only AOT module: %s", strerror(errno));
+        dlclose(module->loaded.dl_handle);
+        close(module->loaded.backing_fd);
+        g_free(module);
+        return -1;
+    }
+    module->legacy_fast_cache = legacy_fast_cache;
+    module->path = g_build_filename(cache, current.module, NULL);
+    module->next = runtime_modules;
+    runtime_modules = module;
+    return 1;
+}
+
 static int load_cached_modules(const uint8_t source_sha256[32],
                                 bool legacy_fast_cache,
                                 bool pe_image,
@@ -4140,11 +4235,11 @@ static int load_cached_modules(const uint8_t source_sha256[32],
     if (aot_v2_collect_only) {
         return 0;
     }
-    if (lat_aot_read_only()) {
-        /* The online reader does not establish single-generation identity. */
-        return 0;
-    }
     LatAotV2RuntimeModule *module = find_runtime_module(source_sha256);
+    if (!module && lat_aot_read_only()) {
+        return load_warm_module(cache, source_sha256, legacy_fast_cache,
+                                pe_image, error, error_size);
+    }
     if (!module) {
         char source_hex[65];
         digest_hex(source_sha256, source_hex);
@@ -5474,6 +5569,7 @@ int latc_aot_v2_prepare(CPUArchState *env)
                 strerror(errno));
         return strict ? -1 : 0;
     }
+    if (lat_aot_read_only()) prepared = true;
     session_initialize();
     drain_mappings();
     if (getenv("LATX_AOT_V2_PE_MANIFEST_SEED")) {

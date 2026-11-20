@@ -2,6 +2,7 @@
 #include "config-host.h"
 
 #include "lat-aot-v2.h"
+#include "module-inspect.h"
 #include "native-image.h"
 #include "lat-eflags-link.h"
 
@@ -2749,6 +2750,12 @@ static int emit_assembly(const char *path, const ModulePack *pack,
         }
         emit_local_dispatch_gap(
             file, pack, pack->local_base + pack->local_size - next);
+    }
+    if (pack->header->flags & LAT_NATIVE_IMAGE_CONFIG_SINGLE_GENERATION) {
+        fprintf(file, ".section " LAT_SINGLE_CONFIG_SECTION ",\"\",@progbits\n");
+        for (size_t i = 0; i < sizeof(pack->header->translation_config_sha256); i++) {
+            fprintf(file, ".byte 0x%02x\n", pack->header->translation_config_sha256[i]);
+        }
     }
     int result = 0;
     if (fclose(file)) {

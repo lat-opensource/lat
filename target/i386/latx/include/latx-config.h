@@ -51,6 +51,11 @@ void latx_handle_args(char *filename);
 GString *latx_translation_config_json(const LatTranslationConfig *snapshot);
 void latx_translation_config_capture(CPUX86State *env, uint32_t cflags,
                                     LatTranslationConfig *output);
+/* Capture the audited x86-64 file AOT domain, excluding export bookkeeping. */
+bool latx_single_generation_config(CPUX86State *env, uint32_t cflags,
+                                   bool exporting, LatTranslationConfig *output);
+void latx_single_generation_set_export_digest(const uint8_t digest[32]);
+bool latx_single_generation_export_digest(uint8_t digest[32]);
 int latx_translation_config_apply(const LatTranslationConfig *config,
                                  char *error, size_t error_size);
 int latx_translation_config_verify(CPUX86State *env, uint32_t cflags,
