@@ -12446,17 +12446,25 @@ static int open_self_maps_1_real(CPUArchState *env, int fd, bool smaps)
 {
     struct open_self_maps_data d = {
         .ts = env_cpu(env)->opaque,
-        .host_maps = read_self_maps(),
         .fd = fd,
         .smaps = smaps
     };
 
+    /*
+     * The host map snapshot must match the page-flag tree.  Guest threads
+     * can map and unmap while /proc/self/maps is being generated; sampling
+     * before taking mmap_lock can leave a page-flag region without a host
+     * mapping and make open_self_maps_2() dereference a missing tree node.
+     */
+    mmap_lock();
+    d.host_maps = read_self_maps();
     if (d.host_maps) {
         walk_memory_regions(&d, open_self_maps_2);
         free_self_maps(d.host_maps);
     } else {
         walk_memory_regions(&d, open_self_maps_3);
     }
+    mmap_unlock();
 
     return 0;
 }
@@ -12494,11 +12502,10 @@ static int open_self_maps_1(CPUArchState *cpu_env, int fd, bool smaps)
 {
     CPUState *cpu = env_cpu((CPUArchState *)cpu_env);
     TaskState *ts = cpu->opaque;
-    IntervalTreeRoot *map_info = read_self_maps();
+    IntervalTreeRoot *map_info;
 #ifdef TARGET_I386
     struct open_self_maps_data data = {
         .ts = ts,
-        .host_maps = map_info,
         .fd = fd,
         .smaps = smaps,
     };
@@ -12507,6 +12514,10 @@ static int open_self_maps_1(CPUArchState *cpu_env, int fd, bool smaps)
     int count;
 
     mmap_lock();
+    map_info = read_self_maps();
+#ifdef TARGET_I386
+    data.host_maps = map_info;
+#endif
     for (s = interval_tree_iter_first(map_info, 0, -1); s;
          s = interval_tree_iter_next(s, 0, -1)) {
         MapInfo *e = container_of(s, MapInfo, itree);
