@@ -1049,10 +1049,13 @@ void latc_aot_v2_fork_start(void)
     pthread_mutex_lock(&session_rpc_lock);
     pthread_mutex_lock(&key_journal_lock);
     pthread_mutex_lock(&tbset_lock);
+    /* Guest path and fd checks can race with fork, even in offline mode. */
+    pthread_mutex_lock(&protected_object_lock);
 }
 
 void latc_aot_v2_fork_end(CPUState *cpu, bool child)
 {
+    pthread_mutex_unlock(&protected_object_lock);
     if (!child) {
         pthread_mutex_unlock(&tbset_lock);
         pthread_mutex_unlock(&key_journal_lock);
