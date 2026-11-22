@@ -189,6 +189,15 @@ def check_plan_cfg_publication(prefix, guest, work):
         assert not list(default.glob("*.current"))
     assert "base CFG reuse requires" in (work / "default-missing.daemon.log").read_text()
 
+    with serve("default-publish-fault", default) as stats:
+        failpoint.touch()
+        configured_cold("default-publish-fault", default, ok=False)
+        assert not failpoint.exists() and read_stats(stats)["failed"] == 1
+        assert not single_files(default)
+        assert not list(work.glob("latc-aot-v2-compile.*"))
+        assert not list(work.glob("latc-native.*"))
+    assert "native_materialize_ms=" in (work / "default-publish-fault.daemon.log").read_text()
+
     with serve("default-cold", default) as stats:
         configured_cold("default-cold", default)
         assert read_stats(stats)["compiled"] == 1 and read_stats(stats)["single_generation"] == 1
@@ -198,6 +207,7 @@ def check_plan_cfg_publication(prefix, guest, work):
     assert "mode=artifact" in log and "shard_compile_ms=" in log
     assert log.count("sealed Stage1 verified_bytes=") == 1
     assert "sealed Stage1 shard_binding_ns=" in log
+    assert "native_materialize_ms=" in log
     with serve("default-restart", default) as stats:
         warm("default-online-warm", default)
         counters = read_stats(stats)
@@ -216,6 +226,7 @@ def check_plan_cfg_publication(prefix, guest, work):
         assert snapshot("compat-after-failure", compat) == original
     log = (work / "compat-fail.daemon.log").read_text()
     assert "mode=artifact" in log and "sealed Stage1 shard_binding_ns=" in log
+    assert "native_materialize_ms=" not in log
     assert "injected failure before manifest commit" in log
     warm("compat-failed-warm", compat)
     with serve("compat-recovery", compat, compatibility=True) as stats:

@@ -1,13 +1,21 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "lat-fallback.h"
 #include "lat-native-image.h"
 #include "native-image.h"
 #include "lat-translation-config.h"
 
 #include <elf.h>
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 _Static_assert(sizeof(LatX86StateV1) == 560,
                "LatX86StateV1 ABI size changed");
@@ -28,6 +36,78 @@ static int write_image(const char *path, const void *image, size_t size)
 {
     FILE *output = fopen(path, "wb");
     return !output || fwrite(image, size, 1, output) != 1 || fclose(output);
+}
+
+static int test_private_guest(const void *image, size_t size, const char *prefix)
+{
+    const LatNativeImageHeaderV2 *header = image;
+    const uint8_t *data = image;
+    const uint8_t *elf = data + header->guest_image_offset;
+    int guest = memfd_create("native-test-guest", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+    int other = memfd_create("native-test-other", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+    const int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+    struct stat st;
+    char error[256] = {0};
+    g_autofree char *input = g_strdup_printf("%s.private", prefix);
+    g_autofree char *merged = g_strdup_printf("%s.private-merged", prefix);
+    g_autofree char *output = g_strdup_printf("%s.private-final", prefix);
+    g_autofree char *actual = NULL;
+    g_autofree void *expected = NULL;
+    g_autofree uint8_t *bytes = NULL;
+    gsize actual_size = 0;
+    size_t expected_size = 0;
+    int result = 1;
+
+    if (guest < 0 || other < 0 || fstat(guest, &st) ||
+        write(guest, elf, header->guest_image_size) != (ssize_t)header->guest_image_size ||
+        write(other, elf, header->guest_image_size) != (ssize_t)header->guest_image_size) {
+        goto out;
+    }
+    LatNativeImageHeaderV2 fragment = *header;
+    LatNativePrivateGuestV1 binding = { st.st_dev, st.st_ino };
+    size_t cut = header->code_offset - sizeof(fragment) - sizeof(binding);
+    fragment.flags |= LAT_NATIVE_IMAGE_PRIVATE_GUEST;
+    fragment.code_offset -= cut;
+    fragment.tb_table_offset -= cut;
+    fragment.relocation_offset -= cut;
+    fragment.pc_map_offset -= cut;
+    fragment.tu_table_offset -= cut;
+    bytes = g_malloc(size - cut);
+    memcpy(bytes, &fragment, sizeof(fragment));
+    memcpy(bytes + sizeof(fragment), &binding, sizeof(binding));
+    memcpy(bytes + fragment.code_offset, data + header->code_offset,
+           size - header->code_offset);
+
+    LatNativeImageHeaderV2 unused;
+    if (write_image(input, bytes, size - cut) ||
+        !lat_native_image_inspect_file(input, &unused, error, sizeof(error)) ||
+        !lat_native_image_materialize_private(input, output, guest,
+             header->guest_sha256, error, sizeof(error)) ||
+        fcntl(guest, F_ADD_SEALS, seals) || fcntl(other, F_ADD_SEALS, seals) ||
+        !lat_native_image_merge_private(input, input, merged, other,
+             header->guest_sha256, error, sizeof(error)) ||
+        !lat_native_image_materialize_private(input, output, other,
+             header->guest_sha256, error, sizeof(error)) ||
+        !access(output, F_OK) || !access(merged, F_OK) ||
+        lat_native_image_merge_private(input, input, merged, guest,
+             header->guest_sha256, error, sizeof(error)) ||
+        lat_native_image_materialize_private(merged, output, guest,
+             header->guest_sha256, error, sizeof(error)) ||
+        lat_native_image_merge_memory(image, size, image, size, &expected,
+             &expected_size, error, sizeof(error)) ||
+        !g_file_get_contents(output, &actual, &actual_size, NULL) ||
+        actual_size != expected_size || memcmp(actual, expected, actual_size)) {
+        goto out;
+    }
+    result = 0;
+out:
+    if (result) fprintf(stderr, "private native guest test failed: %s\n", error);
+    if (guest >= 0) close(guest);
+    if (other >= 0) close(other);
+    unlink(input);
+    unlink(merged);
+    unlink(output);
+    return result;
 }
 
 static int test_branch_target_decode(void)
@@ -305,6 +385,9 @@ int main(int argc, char **argv)
         return 1;
     }
     g_free(config_peer);
+    if (argc == 4 && test_private_guest(image, image_size, argv[3])) {
+        return 1;
+    }
     header->flags &= ~LAT_NATIVE_IMAGE_CONFIG_SINGLE_GENERATION;
     header->translation_config_sha256[0] = 0;
     if (argc == 4) {

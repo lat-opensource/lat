@@ -1,13 +1,27 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "native-image.h"
 #include "lat-translation-config.h"
 #include "../../aot-v2/runtime/pe-image.h"
 
 #include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef struct PrivateGuest {
+    LatNativePrivateGuestV1 identity;
+    uint64_t size;
+    const uint8_t *digest;
+} PrivateGuest;
 
 static int invalid(char *error, size_t error_size, const char *format, ...)
 {
@@ -141,8 +155,8 @@ static int validate_pe_guest(const LatNativeImageHeaderV2 *header,
     return 0;
 }
 
-int lat_native_image_validate(const void *data, size_t size,
-                              char *error, size_t error_size)
+static int validate_image(const void *data, size_t size, const PrivateGuest *guest,
+                          char *error, size_t error_size)
 {
     const LatNativeImageHeaderV2 *header = data;
     const LatNativeTbV1 *tbs;
@@ -218,13 +232,30 @@ int lat_native_image_validate(const void *data, size_t size,
         header->guest_image_offset < sizeof(*header)) {
         return invalid(error, error_size, "native image has an empty section");
     }
-    if (!range_valid(header->guest_image_offset, header->guest_image_size,
+    bool private = header->flags & LAT_NATIVE_IMAGE_PRIVATE_GUEST;
+    uint64_t stored_guest_size = header->guest_image_size;
+    if (private != (guest != NULL) || (private && pe_config)) {
+        return invalid(error, error_size, "native image requires its sealed job guest");
+    }
+    if (guest) {
+        stored_guest_size = sizeof(guest->identity);
+        if (!single_generation || header->guest_image_offset != sizeof(*header) ||
+            header->code_offset != align_up(sizeof(*header) + stored_guest_size, 8) ||
+            !range_valid(header->guest_image_offset, stored_guest_size, size) ||
+            header->guest_image_size != guest->size ||
+            memcmp(header->guest_sha256, guest->digest, sizeof(header->guest_sha256)) ||
+            memcmp((const uint8_t *)data + header->guest_image_offset,
+                   &guest->identity, stored_guest_size)) {
+            return invalid(error, error_size, "native image belongs to a different sealed guest");
+        }
+    }
+    if (!range_valid(header->guest_image_offset, stored_guest_size,
                      payload_size) ||
         !range_valid(header->code_offset, header->code_size, size)) {
         return invalid(error, error_size, "native image payload is truncated");
     }
     if (header->code_offset <
-        header->guest_image_offset + header->guest_image_size) {
+        header->guest_image_offset + stored_guest_size) {
         return invalid(error, error_size, "native image sections overlap");
     }
     LatPeImageV2 pe;
@@ -562,10 +593,16 @@ int lat_native_image_validate(const void *data, size_t size,
     return 0;
 }
 
-int lat_native_image_merge_memory(const void *base_input, size_t base_size,
-                                  const void *delta_input, size_t delta_size,
-                                  void **output, size_t *output_size_out,
-                                  char *error, size_t error_size)
+int lat_native_image_validate(const void *data, size_t size,
+                              char *error, size_t error_size)
+{
+    return validate_image(data, size, NULL, error, error_size);
+}
+
+static int merge_memory(const void *base_input, size_t base_size,
+                        const void *delta_input, size_t delta_size,
+                        void **output, size_t *output_size_out,
+                        const PrivateGuest *guest, char *error, size_t error_size)
 {
     const unsigned char *base_data = base_input;
     const unsigned char *delta_data = delta_input;
@@ -575,12 +612,13 @@ int lat_native_image_merge_memory(const void *base_input, size_t base_size,
     if (output) *output = NULL;
     if (output_size_out) *output_size_out = 0;
     if (!base_data || !delta_data || !output || !output_size_out ||
-        lat_native_image_validate(base_data, base_size, error, error_size) ||
-        lat_native_image_validate(delta_data, delta_size, error, error_size)) {
+        validate_image(base_data, base_size, guest, error, error_size) ||
+        validate_image(delta_data, delta_size, guest, error, error_size)) {
         goto out;
     }
     const LatNativeImageHeaderV2 *base = (const void *)base_data;
     const LatNativeImageHeaderV2 *delta = (const void *)delta_data;
+    uint64_t stored_guest_size = guest ? sizeof(guest->identity) : base->guest_image_size;
     if (base->flags != delta->flags ||
         memcmp(base->translation_config_sha256,
                delta->translation_config_sha256, 32) ||
@@ -597,14 +635,14 @@ int lat_native_image_merge_memory(const void *base_input, size_t base_size,
         strcmp(base->lat_build_id, delta->lat_build_id) ||
         memcmp(base_data + base->guest_image_offset,
                delta_data + delta->guest_image_offset,
-               base->guest_image_size)) {
+               stored_guest_size)) {
         size_t guest_difference = SIZE_MAX;
         if (base->guest_image_size == delta->guest_image_size) {
             const unsigned char *base_guest =
                 base_data + base->guest_image_offset;
             const unsigned char *delta_guest =
                 delta_data + delta->guest_image_offset;
-            for (size_t i = 0; i < base->guest_image_size; i++) {
+            for (size_t i = 0; i < stored_guest_size; i++) {
                 if (base_guest[i] != delta_guest[i]) {
                     guest_difference = i;
                     break;
@@ -670,7 +708,7 @@ int lat_native_image_merge_memory(const void *base_input, size_t base_size,
     LatNativeImageHeaderV2 merged = *base;
     merged.guest_image_offset = sizeof(merged);
     merged.code_offset = align_up(merged.guest_image_offset +
-                                  merged.guest_image_size, 8);
+                                  stored_guest_size, 8);
     merged.code_size = delta_code_offset + delta->code_size;
     if (merged.code_offset > UINT64_MAX - merged.code_size - 7) {
         invalid(error, error_size, "merged native image offsets overflow");
@@ -737,7 +775,7 @@ int lat_native_image_merge_memory(const void *base_input, size_t base_size,
            base_data + base_size - base->translation_config_size,
            base->translation_config_size);
     memcpy(output_data + merged.guest_image_offset,
-           base_data + base->guest_image_offset, base->guest_image_size);
+           base_data + base->guest_image_offset, stored_guest_size);
     memcpy(output_data + merged.code_offset,
            base_data + base->code_offset, base->code_size);
     memcpy(output_data + merged.code_offset + delta_code_offset,
@@ -846,8 +884,7 @@ int lat_native_image_merge_memory(const void *base_input, size_t base_size,
         merged_tus[base->tu_count + i].search_offset += delta_code_offset;
     }
 
-    if (lat_native_image_validate(output_data, output_size,
-                                  error, error_size)) {
+    if (validate_image(output_data, output_size, guest, error, error_size)) {
         goto out;
     }
     *output = output_data;
@@ -859,10 +896,18 @@ out:
     return result;
 }
 
-int lat_native_image_merge_files(const char *base_path,
-                                 const char *delta_path,
-                                 const char *output_path,
-                                 char *error, size_t error_size)
+int lat_native_image_merge_memory(const void *base_input, size_t base_size,
+                                  const void *delta_input, size_t delta_size,
+                                  void **output, size_t *output_size_out,
+                                  char *error, size_t error_size)
+{
+    return merge_memory(base_input, base_size, delta_input, delta_size,
+                        output, output_size_out, NULL, error, error_size);
+}
+
+static int merge_files(const char *base_path, const char *delta_path,
+                       const char *output_path, const PrivateGuest *guest,
+                       char *error, size_t error_size)
 {
     unsigned char *base_data = NULL;
     unsigned char *delta_data = NULL;
@@ -872,8 +917,8 @@ int lat_native_image_merge_files(const char *base_path,
     if (!base_path || !delta_path || !output_path ||
         read_image(base_path, &base_data, &base_size, error, error_size) ||
         read_image(delta_path, &delta_data, &delta_size, error, error_size) ||
-        lat_native_image_merge_memory(base_data, base_size,
-            delta_data, delta_size, &merged, &merged_size,
+        merge_memory(base_data, base_size,
+            delta_data, delta_size, &merged, &merged_size, guest,
             error, error_size)) {
         goto out;
     }
@@ -883,6 +928,102 @@ out:
     free(merged);
     free(delta_data);
     free(base_data);
+    return result;
+}
+
+int lat_native_image_merge_files(const char *base_path, const char *delta_path,
+                                 const char *output_path,
+                                 char *error, size_t error_size)
+{
+    return merge_files(base_path, delta_path, output_path, NULL, error, error_size);
+}
+
+static int get_private_guest(int fd, const uint8_t digest[32], PrivateGuest *guest,
+                             char *error, size_t error_size)
+{
+    struct stat st;
+    if (!digest || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        fcntl(fd, F_GET_SEALS) != (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)) {
+        return invalid(error, error_size, "invalid sealed native guest descriptor");
+    }
+    *guest = (PrivateGuest){ { st.st_dev, st.st_ino }, st.st_size, digest };
+    return 0;
+}
+
+int lat_native_image_merge_private(const char *base_path, const char *delta_path,
+                                   const char *output_path, int guest_fd,
+                                   const uint8_t digest[32],
+                                   char *error, size_t error_size)
+{
+    PrivateGuest guest;
+    if (get_private_guest(guest_fd, digest, &guest, error, error_size)) {
+        return -1;
+    }
+    return merge_files(base_path, delta_path, output_path, &guest, error, error_size);
+}
+
+int lat_native_image_materialize_private(const char *path, const char *output_path,
+                                         int guest_fd, const uint8_t digest[32],
+                                         char *error, size_t error_size)
+{
+    PrivateGuest guest;
+    unsigned char *data = NULL;
+    size_t size;
+    int result = -1;
+    if (get_private_guest(guest_fd, digest, &guest, error, error_size) ||
+        read_image(path, &data, &size, error, error_size) ||
+        validate_image(data, size, &guest, error, error_size)) {
+        goto out;
+    }
+    LatNativeImageHeaderV2 header = *(const LatNativeImageHeaderV2 *)data;
+    size_t old_code_offset = header.code_offset;
+    uint64_t new_code_offset = align_up(sizeof(header) + guest.size, 8);
+    if (new_code_offset > SIZE_MAX - (size - old_code_offset)) {
+        invalid(error, error_size, "materialized native image is too large");
+        goto out;
+    }
+    header.flags &= ~LAT_NATIVE_IMAGE_PRIVATE_GUEST;
+    header.code_offset = new_code_offset;
+    header.tb_table_offset = header.tb_table_offset - old_code_offset + new_code_offset;
+    header.relocation_offset = header.relocation_offset - old_code_offset + new_code_offset;
+    header.pc_map_offset = header.pc_map_offset - old_code_offset + new_code_offset;
+    if (header.tu_table_offset) {
+        header.tu_table_offset = header.tu_table_offset - old_code_offset + new_code_offset;
+    }
+
+    FILE *output = fopen(output_path, "wb");
+    if (!output) {
+        invalid(error, error_size, "cannot create materialized native image %s", output_path);
+        goto out;
+    }
+    bool failed = fwrite(&header, sizeof(header), 1, output) != 1;
+    for (uint64_t offset = 0; !failed && offset < guest.size;) {
+        unsigned char buffer[64 * 1024];
+        size_t length = guest.size - offset < sizeof(buffer) ?
+                        guest.size - offset : sizeof(buffer);
+        ssize_t got;
+        do {
+            got = pread(guest_fd, buffer, length, offset);
+        } while (got < 0 && errno == EINTR);
+        failed = got <= 0 || fwrite(buffer, 1, got, output) != (size_t)got;
+        if (!failed) {
+            offset += got;
+        }
+    }
+    static const unsigned char zero[8];
+    size_t padding = new_code_offset - sizeof(header) - guest.size;
+    if (!failed) {
+        failed = fwrite(zero, 1, padding, output) != padding ||
+            fwrite(data + old_code_offset, size - old_code_offset, 1, output) != 1;
+    }
+    if (fclose(output) || failed) {
+        remove(output_path);
+        invalid(error, error_size, "cannot write materialized native image %s", output_path);
+    } else {
+        result = 0;
+    }
+out:
+    free(data);
     return result;
 }
 

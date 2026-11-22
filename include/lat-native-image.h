@@ -186,6 +186,8 @@ enum LatNativeImageFlags {
     LAT_NATIVE_IMAGE_PE_CONFIG = 1u << 7,
     /* Digest of the effective configuration checked by the single-generation worker. */
     LAT_NATIVE_IMAGE_CONFIG_SINGLE_GENERATION = 1u << 8,
+    /* Internal to a sealed single-generation compiler job, never published. */
+    LAT_NATIVE_IMAGE_PRIVATE_GUEST = 1u << 9,
     LAT_NATIVE_IMAGE_X86_STATIC_EXEC = 1u << 28,
     LAT_NATIVE_IMAGE_X86_EXIT_SMOKE = LAT_NATIVE_IMAGE_X86_STATIC_EXEC,
     LAT_NATIVE_IMAGE_C_ABI_DISPATCH_SMOKE = 1u << 29,
@@ -308,6 +310,11 @@ typedef struct LatNativeImageHeaderV2 {
     uint32_t translation_config_size;
     uint32_t translation_config_projection;
 } LatNativeImageHeaderV2;
+
+typedef struct LatNativePrivateGuestV1 {
+    uint64_t device;
+    uint64_t inode;
+} LatNativePrivateGuestV1;
 
 typedef struct LatNativeTbV1 {
     uint64_t guest_pc;

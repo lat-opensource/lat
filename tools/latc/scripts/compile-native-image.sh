@@ -53,6 +53,7 @@ case "$output" in
 esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/latc-native.XXXXXX")
 sealed_pid=
+private_guest=0
 cleanup()
 {
     if [ -n "$sealed_pid" ]; then
@@ -63,6 +64,25 @@ cleanup()
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+
+merge_native()
+{
+    if [ "$private_guest" -eq 1 ]; then
+        "$shared_stage1" --latc-sealed-stage1-request "$work" "$sealed_pid" \
+            merge-native "$1" "$2" "$4"
+    else
+        "$latc" merge-native "$@"
+    fi
+}
+
+stop_supervisor()
+{
+    "$shared_stage1" --latc-sealed-stage1-request "$work" "$sealed_pid" || return $?
+    local rc=0
+    wait "$sealed_pid" || rc=$?
+    sealed_pid=
+    return "$rc"
+}
 
 missing="$work/missing.tbset"
 rm -f "$output"
@@ -107,7 +127,7 @@ compile_part()
             "$directory/left" || exit 1
         compile_part "$directory/right.tbset" "$directory/right.native" \
             "$directory/right" || exit 1
-        "$latc" merge-native "$directory/left.native" \
+        merge_native "$directory/left.native" \
             "$directory/right.native" -o "$image" || exit 1
         rm -f "$directory/left.native" "$directory/right.native"
         exit 0
@@ -190,7 +210,11 @@ if [ "$planned" -eq 1 ]; then
             if [ "${LATC_EXPERIMENT_SEALED_STAGE1:-1}" = 1 ] &&
                [ "${LATC_STAGE1_CFG_MODE:-ranges}" = ranges ] &&
                [ -n "${LATC_TRUSTED_SOURCE_SHA256:-}" ]; then
-                "$shared_stage1" --latc-sealed-stage1-supervise "$work" "$$" \
+                if [ -n "${LATC_SINGLE_GEN_CONFIG_VERIFY:-}" ] && [ -z "$paired" ]; then
+                    private_guest=1
+                fi
+                LATC_STAGE1_PRIVATE_NATIVE=$private_guest \
+                    "$shared_stage1" --latc-sealed-stage1-supervise "$work" "$$" \
                     </dev/null >/dev/null &
                 sealed_pid=$!
             fi
@@ -235,7 +259,7 @@ if [ "$planned" -eq 1 ]; then
         if [ -n "$paired" ]; then rm -f "$part"; fi
         level=0
         while [ -f "$work/level-$level.native" ]; do
-            "$latc" merge-native "$work/level-$level.native" "$image" \
+            merge_native "$work/level-$level.native" "$image" \
                 -o "$work/merge.native" || { status=$?; break; }
             rm -f "$work/level-$level.native" "$image"
             mv "$work/merge.native" "$image"
@@ -249,24 +273,22 @@ if [ "$planned" -eq 1 ]; then
         fi
         index=$((index + 1))
     done <"$work/parts"
-    if [ "$status" -eq 0 ] && [ -n "$sealed_pid" ]; then
-        "$shared_stage1" --latc-sealed-stage1-request "$work" "$sealed_pid" || status=$?
-        if [ "$status" -eq 0 ]; then
-            wait "$sealed_pid" || status=$?
-            sealed_pid=
-        fi
+    if [ "$status" -eq 0 ] && [ -n "$sealed_pid" ] && [ "$private_guest" -eq 0 ]; then
+        stop_supervisor || status=$?
     fi
     report_timing translation_shards
     if [ "$timing" -eq 1 ]; then
         echo "latc: compile timing source=$timing_source shard_compile_ms=$((shard_compile_ns / 1000000)) shard_merge_ms=$((shard_merge_ns / 1000000))" >&2
     fi
+    merged_output=$output
+    if [ "$private_guest" -eq 1 ]; then merged_output=$work/combined.native; fi
     if [ "$status" -eq 0 ]; then
         for image in "$work"/level-*.native; do
             test -f "$image" || continue
-            if [ ! -f "$output" ]; then mv "$image" "$output"; continue; fi
-            "$latc" merge-native "$image" "$output" -o "$work/final.native" || { status=$?; break; }
-            rm -f "$image" "$output"
-            mv "$work/final.native" "$output"
+            if [ ! -f "$merged_output" ]; then mv "$image" "$merged_output"; continue; fi
+            merge_native "$image" "$merged_output" -o "$work/final.native" || { status=$?; break; }
+            rm -f "$image" "$merged_output"
+            mv "$work/final.native" "$merged_output"
         done
         if [ "$status" -eq 0 ] && [ -n "$paired" ]; then
             if [ -f "$output" ]; then
@@ -282,6 +304,16 @@ if [ "$planned" -eq 1 ]; then
         fi
     fi
     report_timing native_merge
+    if [ "$status" -eq 0 ] && [ "$private_guest" -eq 1 ]; then
+        "$shared_stage1" --latc-sealed-stage1-request "$work" "$sealed_pid" \
+            materialize-native "$merged_output" "$work/materialized.native" || status=$?
+        if [ "$status" -eq 0 ]; then stop_supervisor || status=$?; fi
+        if [ "$status" -eq 0 ]; then
+            rm -f "$merged_output"
+            mv "$work/materialized.native" "$output"
+        fi
+        report_timing native_materialize
+    fi
 else
     compile_part "$tbset" "$output" "$work/root" || status=$?
     report_timing native_compile

@@ -15,6 +15,7 @@
 
 #include <elf.h>
 #include <glib.h>
+#include <sys/mman.h>
 
 static uint64_t align_up(uint64_t value, uint64_t alignment)
 {
@@ -300,9 +301,9 @@ static const aot_segment *find_tb_segment(const aot_header *header,
     return NULL;
 }
 
-static int copy_guest(const char *path, GByteArray **guest,
+static int read_guest(const char *path, GByteArray *guest,
         uint64_t *entry, uint64_t *base, uint8_t digest[32],
-        bool digest_verified)
+        bool digest_verified, LatNativePrivateGuestV1 *private_guest)
 {
     gchar *data = NULL;
     gsize size = 0;
@@ -322,28 +323,44 @@ static int copy_guest(const char *path, GByteArray **guest,
             return -1;
         }
         size = st.st_size;
-        data = g_malloc(size);
-        for (size_t offset = 0; offset < size;) {
-            ssize_t got = TEMP_FAILURE_RETRY(pread(fd, data + offset,
-                                                  size - offset, offset));
-            if (got <= 0) {
-                g_free(data);
-                fprintf(stderr, "latc: cannot read sealed native guest\n");
+        if (private_guest) {
+            data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (data == MAP_FAILED) {
+                fprintf(stderr, "latc: cannot map sealed native guest: %s\n", strerror(errno));
                 return -1;
             }
-            offset += got;
+            *private_guest = (LatNativePrivateGuestV1){ st.st_dev, st.st_ino };
+        } else {
+            data = g_malloc(size);
+            for (size_t offset = 0; offset < size;) {
+                ssize_t got = TEMP_FAILURE_RETRY(pread(fd, data + offset,
+                                                      size - offset, offset));
+                if (got <= 0) {
+                    g_free(data);
+                    fprintf(stderr, "latc: cannot read sealed native guest\n");
+                    return -1;
+                }
+                offset += got;
+            }
         }
-    } else if (!g_file_get_contents(path, &data, &size, &error)) {
+    } else if (private_guest || !g_file_get_contents(path, &data, &size, &error)) {
         fprintf(stderr, "latc: cannot read native guest %s: %s\n", path,
                 error ? error->message : "unknown error");
         g_clear_error(&error);
         return -1;
     }
+    if (size > G_MAXUINT) {
+        g_free(data);
+        fprintf(stderr, "latc: native guest is too large\n");
+        return -1;
+    }
+    guest->data = (guint8 *)data;
+    guest->len = size;
     if (size >= 2 && !memcmp(data, "MZ", 2)) {
         LatPeImageV2 image;
-        if (pe_fd < 0 || lat_pe_image_parse_v2(data, size, &image, NULL, 0)) {
+        if (private_guest || pe_fd < 0 ||
+            lat_pe_image_parse_v2(data, size, &image, NULL, 0)) {
             fprintf(stderr, "latc: invalid original PE native source\n");
-            g_free(data);
             return -1;
         }
         GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
@@ -354,18 +371,15 @@ static int copy_guest(const char *path, GByteArray **guest,
         g_checksum_free(sum);
         if (digest_verified && memcmp(actual, digest, sizeof(actual))) {
             fprintf(stderr, "latc: original PE source identity changed\n");
-            g_free(data);
             return -1;
         }
         memcpy(digest, actual, sizeof(actual));
         *entry = image.preferred_base + image.entry_rva;
         *base = image.preferred_base;
-        *guest = g_byte_array_new_take((guint8 *)data, size);
         return 0;
     }
     if (size < sizeof(Elf64_Ehdr)) {
         fprintf(stderr, "latc: native guest is not ELF64\n");
-        g_free(data);
         return -1;
     }
     const Elf64_Ehdr *elf = (const void *)data;
@@ -373,14 +387,12 @@ static int copy_guest(const char *path, GByteArray **guest,
         elf->e_ident[EI_CLASS] != ELFCLASS64 ||
         elf->e_machine != EM_X86_64) {
         fprintf(stderr, "latc: native guest is not an x86-64 ELF\n");
-        g_free(data);
         return -1;
     }
     if (elf->e_phentsize != sizeof(Elf64_Phdr) ||
         elf->e_phoff > size ||
         (uint64_t)elf->e_phnum * sizeof(Elf64_Phdr) > size - elf->e_phoff) {
         fprintf(stderr, "latc: native guest has an invalid program header table\n");
-        g_free(data);
         return -1;
     }
     const Elf64_Phdr *program_headers =
@@ -394,7 +406,6 @@ static int copy_guest(const char *path, GByteArray **guest,
     }
     if (*base == UINT64_MAX) {
         fprintf(stderr, "latc: native guest has no loadable segments\n");
-        g_free(data);
         return -1;
     }
     if (!digest_verified) {
@@ -405,7 +416,6 @@ static int copy_guest(const char *path, GByteArray **guest,
         g_checksum_free(sum);
     }
     *entry = elf->e_entry;
-    *guest = g_byte_array_new_take((guint8 *)data, size);
     return 0;
 }
 
@@ -1218,7 +1228,10 @@ int latc_native_export(const char *path, const char *guest_path,
         const GArray *const *numeric_words, size_t numeric_owner_count,
         const void *code, uint64_t code_size, uint64_t aot_code_offset)
 {
-    GByteArray *guest = NULL;
+    GByteArray guest_view = {0};
+    const GByteArray *guest = &guest_view;
+    LatNativePrivateGuestV1 private_identity;
+    bool private_guest = g_strcmp0(getenv("LATC_STAGE1_PRIVATE_NATIVE"), "1") == 0;
     GArray *native_tbs = NULL;
     GArray *native_relocations = NULL;
     RelocationOffsetSet relocation_offsets = {0};
@@ -1243,8 +1256,9 @@ int latc_native_export(const char *path, const char *guest_path,
     }
     int digest_verified = latc_bundle_verified_guest_digest(guest_digest);
     if (digest_verified < 0 ||
-        copy_guest(guest_path, &guest, &guest_entry, &guest_base,
-                   guest_digest, digest_verified == 1)) {
+        read_guest(guest_path, &guest_view, &guest_entry, &guest_base,
+                   guest_digest, digest_verified == 1,
+                   private_guest ? &private_identity : NULL)) {
         goto out;
     }
     if (find_guest_load_bias(guest, header, segments, &guest_load_bias)) {
@@ -1625,12 +1639,20 @@ int latc_native_export(const char *path, const char *guest_path,
             native_header.translation_config_sha256)) {
         native_header.flags |= LAT_NATIVE_IMAGE_CONFIG_SINGLE_GENERATION;
     }
+    if (private_guest) {
+        if (!(native_header.flags & LAT_NATIVE_IMAGE_CONFIG_SINGLE_GENERATION)) {
+            fprintf(stderr, "latc: private native guest requires single-generation configuration\n");
+            goto out;
+        }
+        native_header.flags |= LAT_NATIVE_IMAGE_PRIVATE_GUEST;
+    }
     native_header.guest_entry = guest_entry;
     native_header.preferred_guest_base = guest_base;
     native_header.guest_image_offset = sizeof(native_header);
     native_header.guest_image_size = guest->len;
+    size_t stored_guest_size = private_guest ? sizeof(private_identity) : guest->len;
     native_header.code_offset = align_up(native_header.guest_image_offset +
-                                         native_header.guest_image_size, 8);
+                                         stored_guest_size, 8);
     native_header.code_size = constant_data->len ?
         constant_base + constant_data->len : code_size;
     native_header.tb_table_offset = align_up(native_header.code_offset +
@@ -1656,10 +1678,11 @@ int latc_native_export(const char *path, const char *guest_path,
         goto out;
     }
     if (fwrite(&native_header, sizeof(native_header), 1, output) != 1 ||
-        fwrite(guest->data, guest->len, 1, output) != 1) {
+        fwrite(private_guest ? (const void *)&private_identity : guest->data,
+               stored_guest_size, 1, output) != 1) {
         goto write_error;
     }
-    uint64_t position = sizeof(native_header) + guest->len;
+    uint64_t position = sizeof(native_header) + stored_guest_size;
     static const uint8_t zero[8] = {0};
     if (native_header.code_offset > position &&
         fwrite(zero, native_header.code_offset - position, 1, output) != 1) {
@@ -1722,6 +1745,10 @@ out:
     if (native_pc_maps) g_array_free(native_pc_maps, TRUE);
     if (native_tus) g_array_free(native_tus, TRUE);
     g_free(native_code);
-    if (guest) g_byte_array_unref(guest);
+    if (guest->data && private_guest) {
+        munmap(guest->data, guest->len);
+    } else {
+        g_free(guest->data);
+    }
     return result;
 }

@@ -4,6 +4,7 @@
 #include "latc-bundle-format.h"
 #include "lat-aot-v2.h"
 #include "lat-tb-key-set.h"
+#include "native-image.h"
 
 #include "accel/tcg/internal.h"
 #include "exec/exec-all.h"
@@ -708,11 +709,30 @@ static int sealed_send(int fd, const void *data, size_t size)
     return TEMP_FAILURE_RETRY(send(fd, data, size, MSG_NOSIGNAL)) == size ? 0 : -1;
 }
 
-static int sealed_request(int argc, char **argv, pid_t supervisor)
+static int sealed_connect(const char *directory, pid_t supervisor)
 {
     struct ucred peer;
     socklen_t length = sizeof(peer);
-    int fd = -1, status = EXIT_FAILURE;
+    int fd = -1;
+    for (int i = 0; i < 500; i++) {
+        fd = sealed_control_socket(directory, false);
+        if (fd >= 0 || (errno != ENOENT && errno != ECONNREFUSED) ||
+            kill(supervisor, 0)) {
+            break;
+        }
+        g_usleep(10000);
+    }
+    if (fd >= 0 && (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &length) ||
+                   peer.pid != supervisor || peer.uid != geteuid())) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+static int sealed_request(int argc, char **argv, pid_t supervisor)
+{
+    int status = EXIT_FAILURE;
     g_autoptr(GByteArray) request = g_byte_array_new();
 
     for (int i = 4; i < argc; i++) {
@@ -725,17 +745,9 @@ static int sealed_request(int argc, char **argv, pid_t supervisor)
     if (!request->len) {
         g_byte_array_append(request, (const guint8 *)"", 1);
     }
-    for (int i = 0; i < 500; i++) {
-        fd = sealed_control_socket(argv[2], false);
-        if (fd >= 0 || (errno != ENOENT && errno != ECONNREFUSED) ||
-            kill(supervisor, 0)) {
-            break;
-        }
-        g_usleep(10000);
-    }
+    int fd = sealed_connect(argv[2], supervisor);
     unsigned char reply;
-    if (fd >= 0 && !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &length) &&
-        peer.pid == supervisor && peer.uid == geteuid() &&
+    if (fd >= 0 &&
         !sealed_send(fd, request->data, request->len) &&
         TEMP_FAILURE_RETRY(recv(fd, &reply, sizeof(reply), MSG_TRUNC)) == sizeof(reply)) {
         status = reply;
@@ -789,6 +801,33 @@ static bool sealed_worker_environment(char *const fields[5])
         !setenv("LATX_AOT_V2_AUTOSTART", "0", 1) && !setenv("LATC_EMIT_AOT", "1", 1);
 }
 
+static int sealed_native_operation(char *const fields[5], size_t count)
+{
+    uint8_t digest[32];
+    char error[256] = {0};
+    if (g_strcmp0(getenv("LATC_STAGE1_PRIVATE_NATIVE"), "1") ||
+        latc_bundle_verified_guest_digest(digest) != 1) {
+        return EXIT_FAILURE;
+    }
+    /* The child inherits the supervisor's verified fd and digest. Neither
+     * identity can come from a socket request or a caller-supplied fd. */
+    int rc;
+    if (count == 4 && !strcmp(fields[0], "merge-native")) {
+        rc = lat_native_image_merge_private(fields[1], fields[2], fields[3],
+                                             sealed_guest_fd, digest, error, sizeof(error));
+    } else if (count == 3 && !strcmp(fields[0], "materialize-native")) {
+        rc = lat_native_image_materialize_private(fields[1], fields[2],
+                                                   sealed_guest_fd, digest, error, sizeof(error));
+    } else {
+        return EXIT_FAILURE;
+    }
+    if (rc) {
+        fprintf(stderr, "latc: %s\n", error);
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}
+
 static int sealed_supervise(int *argc, char **argv, pid_t owner)
 {
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != owner) {
@@ -821,22 +860,27 @@ static int sealed_supervise(int *argc, char **argv, pid_t owner)
         }
         if (size > 0 && size <= sizeof(request)) {
             char *fields[5], *cursor = request, *end = request + size;
-            for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
-                fields[i] = cursor;
+            size_t count = 0;
+            while (cursor < end && count < ARRAY_SIZE(fields)) {
                 char *next = memchr(cursor, 0, end - cursor);
                 if (!next || next == cursor || next - cursor >= PATH_MAX) {
-                    cursor = NULL;
                     break;
                 }
+                fields[count++] = cursor;
                 cursor = next + 1;
             }
-            if (cursor == end) {
+            if (cursor == end && count >= 3) {
                 pid_t child = fork();
                 if (!child) {
                     close(channel);
                     close(listener);
-                    if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != supervisor ||
-                        !sealed_worker_environment(fields)) {
+                    if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != supervisor) {
+                        _exit(EXIT_FAILURE);
+                    }
+                    if (count != ARRAY_SIZE(fields)) {
+                        _exit(sealed_native_operation(fields, count));
+                    }
+                    if (!sealed_worker_environment(fields)) {
                         _exit(EXIT_FAILURE);
                     }
                     *argc = 1;
@@ -868,7 +912,7 @@ int latc_bundle_sealed_dispatch(int *argc, char **argv)
     if (!supervise && strcmp(argv[1], "--latc-sealed-stage1-request")) {
         return -1;
     }
-    if (*argc != 4 && (supervise || *argc != 9)) {
+    if (*argc != 4 && (supervise || *argc < 7 || *argc > 9)) {
         return EXIT_FAILURE;
     }
     char *end;
