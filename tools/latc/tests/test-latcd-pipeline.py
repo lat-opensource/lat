@@ -101,9 +101,10 @@ def check_plan_cfg_publication(prefix, guest, work):
     env = {**os.environ, "LD_LIBRARY_PATH": str(prefix / "lib"),
            "TMPDIR": str(work), "LATCD_COMPILE_TMPDIR": str(work),
            "LATCD_COMPILE_TIMING": "1", "LATC_REUSE_STAGE1_BUNDLE": "1",
-           "LATC_STAGE1_CFG_MODE": "ranges", "LATC_TBSET_SELECTION": "bounded",
-           "LATC_REUSE_PLAN_CFG": "1"}
-    env.pop("LATCD_SINGLE_GENERATION", None)
+           "LATC_STAGE1_CFG_MODE": "ranges", "LATC_TBSET_SELECTION": "bounded"}
+    for name in ("LATCD_SINGLE_GENERATION", "LATCD_EXPERIMENT_SEALED_STAGE1",
+                 "LATC_WRITE_PLAN_CFG", "LATC_REUSE_PLAN_CFG"):
+        env.pop(name, None)
     socket_path = work / "latcd.sock"
     failpoint = work / "fail-before-manifest"
 
@@ -118,9 +119,9 @@ def check_plan_cfg_publication(prefix, guest, work):
         return result.stdout
 
     @contextmanager
-    def serve(label, cache, compatibility=False, write=True):
-        daemon_env = {**env, "LATC_WRITE_PLAN_CFG": str(int(write)),
-                      "LATCD_TEST_FAIL_BEFORE_MANIFEST": str(failpoint)}
+    def serve(label, cache, compatibility=False, **overrides):
+        daemon_env = {**env, "LATCD_TEST_FAIL_BEFORE_MANIFEST": str(failpoint),
+                      **overrides}
         if compatibility:
             daemon_env["LATCD_SINGLE_GENERATION"] = "0"
         stats = work / f"{label}.stats.json"
@@ -181,7 +182,8 @@ def check_plan_cfg_publication(prefix, guest, work):
                 for suffix in (".current", ".so") for p in cache.glob("*" + suffix)}
 
     default = work / "default"
-    with serve("default-missing", default, write=False) as stats:
+    with serve("default-missing", default, LATC_WRITE_PLAN_CFG="0",
+               LATC_REUSE_PLAN_CFG="1") as stats:
         configured_cold("default-missing", default, ok=False)
         assert read_stats(stats)["failed"] == 1
         assert not list(default.glob("*.current"))
@@ -192,7 +194,10 @@ def check_plan_cfg_publication(prefix, guest, work):
         assert read_stats(stats)["compiled"] == 1 and read_stats(stats)["single_generation"] == 1
         original = single_files(default)
         assert len(original) == 2
-    assert "mode=artifact" in (work / "default-cold.daemon.log").read_text()
+    log = (work / "default-cold.daemon.log").read_text()
+    assert "mode=artifact" in log and "shard_compile_ms=" in log
+    assert log.count("sealed Stage1 verified_bytes=") == 1
+    assert "sealed Stage1 shard_binding_ns=" in log
     with serve("default-restart", default) as stats:
         warm("default-online-warm", default)
         counters = read_stats(stats)
@@ -209,7 +214,9 @@ def check_plan_cfg_publication(prefix, guest, work):
         submit_flush("compat-fail", late, ok=False)
         assert not failpoint.exists() and read_stats(stats)["failed"] == 1
         assert snapshot("compat-after-failure", compat) == original
-    assert "injected failure before manifest commit" in (work / "compat-fail.daemon.log").read_text()
+    log = (work / "compat-fail.daemon.log").read_text()
+    assert "mode=artifact" in log and "sealed Stage1 shard_binding_ns=" in log
+    assert "injected failure before manifest commit" in log
     warm("compat-failed-warm", compat)
     with serve("compat-recovery", compat, compatibility=True) as stats:
         submit_flush("compat-recovery", late)
@@ -226,7 +233,19 @@ def check_plan_cfg_publication(prefix, guest, work):
         assert expected <= set(tb_key_set.read_key_set(keys)[2])
     log = (work / "compat-recovery.daemon.log").read_text()
     assert "mode=incremental status=ok" in log and "role=emit_aot_v2" not in log
+    assert log.count("sealed Stage1 verified_bytes=") == 1
+    assert "sealed Stage1 shard_binding_ns=" in log
     warm("compat-recovered-warm", compat)
+
+    control = work / "control"
+    with serve("control", control, compatibility=True,
+               LATC_REUSE_PLAN_CFG="0", LATCD_EXPERIMENT_SEALED_STAGE1="0") as stats:
+        submit_flush("control", initial)
+        assert read_stats(stats)["compiled"] == 1
+    log = (work / "control.daemon.log").read_text()
+    assert any("mode=full" in line and "role=emit_aot_v2" in line
+               for line in log.splitlines())
+    assert "sealed Stage1" not in log
     assert not list(work.glob("latc-aot-v2-compile.*"))
     print("test-latcd-pipeline: PASS plan-CFG default restart/zero-delta and compatibility rollback/recovery")
 

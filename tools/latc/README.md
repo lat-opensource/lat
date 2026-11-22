@@ -605,7 +605,8 @@ python3 tools/latc/scripts/summarize-cache-generation-timing.py \
 
 Job records include request-to-run and ready-to-run queue time, run, publish,
 and arrival-to-finish total time. Compiler phase records remain source-tagged
-for native export, merge, emit, module/link and validation. Sync records
+for native export, merge, emit, module/link and validation. Daemon compiler
+records also report child CPU time, maximum RSS and block I/O. Sync records
 separate module, native, tbset, manifest, temporary-directory and cache-directory
 fsync; zstd remains a distinct phase. The optional runner log contributes
 runtime compiler submissions, JIT fallbacks, dispatch misses and process-exit
@@ -622,6 +623,20 @@ mutating the canonical tbset or creating another native/module generation; keys
 not covered by the frozen cache remain JIT fallbacks. The terminal state is
 recovered from a valid persisted current after daemon restart. Set
 `LATCD_SINGLE_GENERATION=0` to restore the legacy multi-generation behavior.
+
+Both policies use same-job base CFG reuse by default when compiling a planned
+module from an explicit TB set. Exact jobs and compatibility deltas linked
+from a native base do not need a reusable CFG artifact. Set
+`LATC_REUSE_PLAN_CFG=0` to compare against the full CFG analysis at emit.
+Ranges-only shared Stage1 also defaults to a verified sealed guest when the
+compiler has a trusted source digest, including for compatibility deltas.
+Set `LATCD_EXPERIMENT_SEALED_STAGE1=0` on the daemon (or
+`LATC_EXPERIMENT_SEALED_STAGE1=0` on a direct compiler invocation) to use the
+file-backed Stage1 path instead. Neither setting changes the cache policy.
+
+For planned compiles, `shard_compile_ms` includes shard translation and native
+export; `shard_merge_ms` measures the intermediate merges in the shard loop.
+Both are subphases of `translation_shards_ms`, not additional elapsed time.
 Statistics and timing events expose terminal sources and ignored late requests
 and keys.
 

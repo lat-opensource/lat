@@ -187,9 +187,8 @@ if [ "$planned" -eq 1 ]; then
                 "$@" >/dev/null
             report_timing stage1_bundle
             export LATC_SHARED_STAGE1_BUNDLE=$shared_stage1
-            if [ "${LATC_EXPERIMENT_SEALED_STAGE1:-0}" = 1 ] &&
+            if [ "${LATC_EXPERIMENT_SEALED_STAGE1:-1}" = 1 ] &&
                [ "${LATC_STAGE1_CFG_MODE:-ranges}" = ranges ] &&
-               [ -z "${LATC_NATIVE_BASE:-}" ] &&
                [ -n "${LATC_TRUSTED_SOURCE_SHA256:-}" ]; then
                 "$shared_stage1" --latc-sealed-stage1-supervise "$work" "$$" \
                     </dev/null >/dev/null &
@@ -201,6 +200,8 @@ if [ "$planned" -eq 1 ]; then
             exit 2
             ;;
     esac
+    shard_compile_ns=0
+    shard_merge_ns=0
     while read -r mode name; do
         case "$mode" in exact|exact-static) ;; *) exit 1 ;; esac
         case "$name" in required-*.tbset|static-*.tbset) ;; *) exit 1 ;; esac
@@ -220,12 +221,17 @@ if [ "$planned" -eq 1 ]; then
             fi
             part=$delta
         fi
+        if [ "$timing" -eq 1 ]; then shard_start=$(date +%s%N); fi
         (
             export LATC_TBSET_SELECTION=$mode
             unset LATC_NATIVE_STATIC_CHECK
             if [ "$mode" = exact-static ]; then export LATC_NATIVE_STATIC_CHECK=1; fi
             compile_part "$part" "$image" "$work/part-$index"
         ) || { status=$?; break; }
+        if [ "$timing" -eq 1 ]; then
+            shard_translated=$(date +%s%N)
+            shard_compile_ns=$((shard_compile_ns + shard_translated - shard_start))
+        fi
         if [ -n "$paired" ]; then rm -f "$part"; fi
         level=0
         while [ -f "$work/level-$level.native" ]; do
@@ -237,6 +243,10 @@ if [ "$planned" -eq 1 ]; then
         done
         if [ "$status" -ne 0 ]; then break; fi
         mv "$image" "$work/level-$level.native"
+        if [ "$timing" -eq 1 ]; then
+            shard_merged=$(date +%s%N)
+            shard_merge_ns=$((shard_merge_ns + shard_merged - shard_translated))
+        fi
         index=$((index + 1))
     done <"$work/parts"
     if [ "$status" -eq 0 ] && [ -n "$sealed_pid" ]; then
@@ -247,6 +257,9 @@ if [ "$planned" -eq 1 ]; then
         fi
     fi
     report_timing translation_shards
+    if [ "$timing" -eq 1 ]; then
+        echo "latc: compile timing source=$timing_source shard_compile_ms=$((shard_compile_ns / 1000000)) shard_merge_ms=$((shard_merge_ns / 1000000))" >&2
+    fi
     if [ "$status" -eq 0 ]; then
         for image in "$work"/level-*.native; do
             test -f "$image" || continue

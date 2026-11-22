@@ -43,21 +43,31 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/latc-aot-v2-compile.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 export LATC_NATIVE_PLAN_DIRECTORY=$work/plan
 
-case "${LATC_REUSE_PLAN_CFG:-0}" in
-    0) ;;
-    1)
-        if [ -z "${LATC_NATIVE_BASE:-}" ]; then
-            if [ -z "$tbset" ] || [ "${LATC_WRITE_PLAN_CFG:-0}" -ne 1 ]; then
-                echo 'latc: base CFG reuse requires a TB set and LATC_WRITE_PLAN_CFG=1' >&2
-                exit 1
-            fi
-        else
-            # Compatibility incrementals emit from native layout, without an ELF CFG.
-            export LATC_WRITE_PLAN_CFG=0
-        fi
-        ;;
+reuse_cfg=${LATC_REUSE_PLAN_CFG:-${LATC_WRITE_PLAN_CFG:-1}}
+write_cfg=${LATC_WRITE_PLAN_CFG:-$reuse_cfg}
+case "$reuse_cfg" in
+    0|1) ;;
     *) echo 'latc: invalid LATC_REUSE_PLAN_CFG' >&2; exit 2 ;;
 esac
+case "$write_cfg" in
+    0|1) ;;
+    *) echo 'latc: invalid LATC_WRITE_PLAN_CFG' >&2; exit 2 ;;
+esac
+plan_input=$tbset
+case "${LATC_TBSET_SELECTION:-}" in
+    exact|exact-static) plan_input= ;;
+esac
+if [ -z "$plan_input" ] || [ -n "${LATC_NATIVE_BASE:-}" ]; then
+    # Exact builds skip planning, static-only emit has no request TBSET,
+    # and compatibility deltas emit from native layout, not an ELF CFG.
+    reuse_cfg=0
+    write_cfg=0
+fi
+if [ "$reuse_cfg" = 1 ] && [ "$write_cfg" != 1 ]; then
+    echo 'latc: base CFG reuse requires LATC_WRITE_PLAN_CFG=1' >&2
+    exit 1
+fi
+export LATC_REUSE_PLAN_CFG=$reuse_cfg LATC_WRITE_PLAN_CFG=$write_cfg
 
 if [ -n "$tbset" ]; then
     set -- --module

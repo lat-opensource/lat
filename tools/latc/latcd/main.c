@@ -1559,6 +1559,8 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     g_autofree char *reuse_cfg_environment = reuse_cfg ?
         g_strdup_printf("LATC_REUSE_PLAN_CFG=%s", reuse_cfg) : NULL;
     const char *sealed_stage1 = pe ? NULL : getenv("LATCD_EXPERIMENT_SEALED_STAGE1");
+    g_autofree char *sealed_stage1_environment = sealed_stage1 ?
+        g_strdup_printf("LATC_EXPERIMENT_SEALED_STAGE1=%s", sealed_stage1) : NULL;
     g_autofree char *effective_environment = effective_path ?
         g_strdup_printf("LATC_SINGLE_GEN_CONFIG_VERIFY=%s", effective_path) : NULL;
     g_autofree char *requests_environment = requests_path ?
@@ -1598,8 +1600,8 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     environment[environment_count++] = stage1_mode_environment;
     if (write_cfg_environment) environment[environment_count++] = write_cfg_environment;
     if (reuse_cfg_environment) environment[environment_count++] = reuse_cfg_environment;
-    if (sealed_stage1 && !strcmp(sealed_stage1, "1") && single_generation_enabled()) {
-        environment[environment_count++] = "LATC_EXPERIMENT_SEALED_STAGE1=1";
+    if (sealed_stage1_environment) {
+        environment[environment_count++] = sealed_stage1_environment;
     }
     if (effective_environment) environment[environment_count++] = effective_environment;
     if (requests_environment) environment[environment_count++] = requests_environment;
@@ -1708,11 +1710,17 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         fprintf(stderr,
                 "latcd: timing compiler source=%s mode=%s status=%s "
                 "wall_ms=%" PRIi64 " maxrss_kib=%ld keys=%" PRIi64
-                " threads=%u stage1_cfg_mode=%s write_plan_cfg=%s reuse_plan_cfg=%s\n",
+                " threads=%u stage1_cfg_mode=%s write_plan_cfg=%s reuse_plan_cfg=%s"
+                " user_ms=%" PRIi64 " sys_ms=%" PRIi64
+                " inblock=%ld oublock=%ld\n",
                 digest_text, mode, ok ? "ok" : "failed",
                 (g_get_monotonic_time() - compiler_started) / 1000,
                 usage.ru_maxrss, tbset_keys, aot_thread_count, stage1_mode,
-                write_cfg ? write_cfg : "0", reuse_cfg ? reuse_cfg : "0");
+                write_cfg && *write_cfg ? write_cfg : "default",
+                reuse_cfg && *reuse_cfg ? reuse_cfg : "default",
+                (int64_t)usage.ru_utime.tv_sec * 1000 + usage.ru_utime.tv_usec / 1000,
+                (int64_t)usage.ru_stime.tv_sec * 1000 + usage.ru_stime.tv_usec / 1000,
+                usage.ru_inblock, usage.ru_oublock);
     }
     if (!WIFEXITED(status)) {
         return fail(error, error_size, "compiler terminated by signal");
