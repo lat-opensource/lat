@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export LATCD_SINGLE_GENERATION=0
 if [ "$#" -lt 6 ] || [ "$#" -gt 7 ]; then
     echo "usage: $0 LATC LATCD RUNNER RUNTIME_DIR GUEST WORKDIR [nested|shared]" >&2
     exit 2

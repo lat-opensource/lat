@@ -253,6 +253,7 @@ static int test_deferred_request(const char *work)
 
 int main(void)
 {
+    g_setenv("LATCD_SINGLE_GENERATION", "0", TRUE);
     const char *temporary = getenv("TMPDIR");
     char *fallback = NULL;
     if (!temporary || !*temporary) {

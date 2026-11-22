@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+export LATCD_SINGLE_GENERATION=0
 
 if [ "$#" -ne 8 ]; then
     echo "usage: $0 LATCD LATC RUNNER RUNTIME_DIR ROOTFS STATIC_GUEST DYNAMIC_GUEST WORKDIR" >&2

@@ -524,6 +524,7 @@ static void check_range_edges(const char *parent, const char *source,
 
 int main(void)
 {
+    g_setenv("LATCD_SINGLE_GENERATION", "0", TRUE);
     alarm(60);
     char *directory = g_dir_make_tmp("journal-store-XXXXXX", NULL);
     g_assert_nonnull(directory);

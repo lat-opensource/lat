@@ -72,9 +72,9 @@ static void run_case(int number)
         bool v2 = number != 0 && number != 4 && number != 7 && number != 9;
         assert(legacy == (v2 ? 0 : 1));
         assert((lat_aot_cache_path() != NULL) == v2);
-        if (number == 6) {
+        if (number == 6 || number == 8) {
             assert(!strcmp(lat_aot_cache_path(), "/unused/cache"));
-            assert(!strcmp(lat_aot_socket_path(), "/unused/socket"));
+            assert(!lat_aot_socket_path());
         }
         if (number == 11) {
             assert(!*lat_aot_cache_path());

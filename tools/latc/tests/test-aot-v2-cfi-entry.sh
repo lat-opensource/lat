@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+export LATCD_SINGLE_GENERATION=0
 
 if [ "$#" -ne 4 ]; then
     echo "usage: $0 PREFIX ROOTFS X86_CFI_GUEST WORK" >&2

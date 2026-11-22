@@ -6,6 +6,12 @@
 #include <sys/un.h>
 
 #define LATCD_REQUEST_MAGIC UINT32_C(0x4c415444)
+
+/* Persistent first byte of the existing cache owner lock. */
+#define LATCD_CACHE_OWNER_LOCK ".latcd.lock"
+#define LATCD_CACHE_MULTI 'M'
+#define LATCD_CACHE_SINGLE_COLD 'S'
+#define LATCD_CACHE_SINGLE_WARM 'W'
 #define LATCD_CHANNEL_REQUEST_MAGIC UINT32_C(0x4c415443)
 #define LATCD_RESPONSE_MAGIC UINT32_C(0x4c415452)
 #define LATCD_PROTOCOL_VERSION 2u

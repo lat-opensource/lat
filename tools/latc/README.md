@@ -27,7 +27,7 @@ Older explicit cache/socket/module configurations still imply v2 when the
 mode is unset; they are subject to the same mutual exclusion check.
 
 When an administrator deploys the default system service, setting only
-`LATX_AOT_V2=1` is sufficient: automatic setup first checks the deployed
+`LATX_AOT_V2=1` is sufficient: cold automatic setup checks the deployed
 `/run/lat-aot-v2/latcd.sock` and uses it only when its build ID and default
 cache identity match. Other users, stale sockets and custom cache registries
 fall back to the existing per-user automatic daemon path. No client
@@ -35,7 +35,24 @@ environment file is required for the default deployment.
 
 The default cache is `${XDG_CACHE_HOME:-$HOME/.cache}/lat-aot-v2/<build-id>/live`.
 
-Persisted native images use the versioned `.native.zst` container: a 64-byte
+`latcd` defaults to single generation. It publishes only the `.so` module and
+version-4 `.current` for each ELF. Once the first publication is durable,
+new runner process trees use that cache read-only without contacting `latcd`.
+No separate cold or warm environment variable is required. Uncovered code
+continues to use JIT unless strict AOT is requested. `LATCD_SINGLE_GENERATION=0`
+on the daemon (or on a runner that starts its own daemon) selects the old
+multi-generation policy. Use a separate cache when switching policies; v2/v3
+and v4 caches are not converted or mixed.
+When pointing a runner at a custom single-generation service, specify both
+`LATX_AOT_V2_CACHE_DIR` and `LATX_AOT_V2_LATCD_SOCKET`.
+
+Raw TB-set and standalone `--once` inputs have no verified effective runner
+configuration and require multi-generation mode. For configured static
+precompilation on a cold single-generation cache, launch the guest with
+`LATX_AOT_V2_PRECOMPILE=1` and a daemon configured with its x86 rootfs.
+
+In multi-generation mode, persisted native images use the versioned
+`.native.zst` container: a 64-byte
 header records the raw native size and SHA256, followed by a checksummed zstd
 frame. Version-3 current manifests record both the decompressed raw identity and
 the compressed file identity. The runner only reads the `.so` module; `latcd`
@@ -540,7 +557,7 @@ stable snapshot, validates the module source digest, and publishes it with an
 atomic rename:
 
 ```sh
-build/latcd/latcd --once --socket "$XDG_RUNTIME_DIR/latcd.sock" \
+LATCD_SINGLE_GENERATION=0 build/latcd/latcd --once --socket "$XDG_RUNTIME_DIR/latcd.sock" \
   --cache-dir /path/to/cache --latc build/latc \
   --runner /path/to/latx-x86_64 --runtime-dir /path/to/aot-v2-runtime
 build/latcd/latcd --submit --socket "$XDG_RUNTIME_DIR/latcd.sock" \
@@ -895,8 +912,8 @@ CPUs. `latcd` runs up to 8 ELF compile jobs concurrently by default and divides
 the online CPUs among those jobs, so module-level and within-module parallelism
 share one CPU budget. Explicit thread counts are honored, including 1 and 2.
 
-An application can also seed the cache before it runs. Start the normal
-resident `latcd`, then run:
+In multi-generation mode, an application can also seed the cache before it
+runs. Start resident `latcd` with `LATCD_SINGLE_GENERATION=0`, then run:
 
 ```sh
 latcd --precompile --socket "$XDG_RUNTIME_DIR/latcd.sock" \

@@ -18,7 +18,8 @@ def main():
     runtime = prefix/'lib'
     latc, latcd, runner = [prefix/'bin'/name for name in ('latc', 'latcd', 'latx-x86_64')]
     env = {**os.environ, 'TMPDIR': str(work), 'LATCD_COMPILE_TMPDIR': str(work),
-           'LD_LIBRARY_PATH': str(runtime), 'LATC_TBSET_SELECTION': 'exact-static'}
+           'LD_LIBRARY_PATH': str(runtime), 'LATC_TBSET_SELECTION': 'exact-static',
+           'LATCD_SINGLE_GENERATION': '0'}
     for name in ('LATC_NATIVE_BASE', 'LATC_NATIVE_BASE_MODULE', 'LATC_NATIVE_OUTPUT'):
         env.pop(name, None)
     commands = []

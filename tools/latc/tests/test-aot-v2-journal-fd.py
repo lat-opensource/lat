@@ -254,6 +254,7 @@ def guest_environment(prefix, work, root, endpoint):
     env = {key: os.environ[key] for key in ('PATH', 'LANG', 'LC_ALL', 'TZ')
            if key in os.environ}
     env.update(HOME=str(work), TMPDIR=str(root), LATX_AOT='0', LATX_AOT_V2='1',
+               LATCD_SINGLE_GENERATION='0',
                LATX_AOT_V2_AUTOSTART='0', LATX_AOT_V2_REPORT='1',
                LATX_AOT_V2_CACHE_DIR=str(work / 'cache'),
                LATX_AOT_V2_LATCD_SOCKET=endpoint, LATX_AOT_V2_KEY_JOURNAL='1',

@@ -119,6 +119,7 @@ typedef struct LatcdConfig {
     uint32_t idle_seconds;
     uint32_t session_lease_ms;
     uint32_t session_close_ms;
+    int cache_owner;
 } LatcdConfig;
 
 typedef enum LatcdNativeStorage {
@@ -627,7 +628,7 @@ static int acquire_cache_owner(const LatcdConfig *config, char *error,
     if (ensure_private_directory(config->cache_dir, error, error_size)) {
         return -1;
     }
-    char *path = g_build_filename(config->cache_dir, ".latcd.lock", NULL);
+    char *path = g_build_filename(config->cache_dir, LATCD_CACHE_OWNER_LOCK, NULL);
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         fail(error, error_size, "cannot open cache owner lock %s: %s", path,
@@ -658,10 +659,50 @@ static int acquire_cache_owner(const LatcdConfig *config, char *error,
         g_free(path);
         return -1;
     }
-    char *owner = g_strdup_printf("pid=%ld\nsocket=%s\nbuild_id=%s\n",
-                                  (long)getpid(), config->socket_path, LATC_BUILD_ID);
+    char existing[2];
+    ssize_t n = pread(fd, existing, sizeof(existing), 0);
+    char policy = single_generation_enabled() ? LATCD_CACHE_SINGLE_COLD : LATCD_CACHE_MULTI;
+    bool known = n == sizeof(existing) && existing[1] == '\n' &&
+        (existing[0] == LATCD_CACHE_MULTI || existing[0] == LATCD_CACHE_SINGLE_COLD ||
+         existing[0] == LATCD_CACHE_SINGLE_WARM);
+    bool incompatible = known && (existing[0] == LATCD_CACHE_MULTI) !=
+                                  (policy == LATCD_CACHE_MULTI);
+    if (!known) {
+        GDir *cache = g_dir_open(config->cache_dir, 0, NULL);
+        const char *name;
+        incompatible = !cache;
+        while (cache && (name = g_dir_read_name(cache))) {
+            if (strlen(name) != 72 || !g_str_has_suffix(name, ".current")) continue;
+            if (policy == LATCD_CACHE_SINGLE_COLD) {
+                incompatible = true;
+            } else {
+                g_autofree char *current = g_build_filename(config->cache_dir, name, NULL);
+                int manifest = open(current, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+                char prefix;
+                if (manifest >= 0) {
+                    incompatible = read(manifest, &prefix, 1) == 1 && prefix == '[';
+                    close(manifest);
+                }
+            }
+            if (incompatible) break;
+        }
+        if (cache) g_dir_close(cache);
+    }
+    if (n < 0 || incompatible) {
+        fail(error, error_size, "cannot use cache with a different or unreadable publication mode: %s",
+             config->cache_dir);
+        close(fd);
+        g_free(path);
+        return -1;
+    }
+    if (known) policy = existing[0];
+    char *owner = g_strdup_printf("%c\npid=%ld\nsocket=%s\nbuild_id=%s\n",
+                                  policy, (long)getpid(), config->socket_path, LATC_BUILD_ID);
     size_t length = strlen(owner);
-    if (ftruncate(fd, 0) || pwrite(fd, owner, length, 0) != (ssize_t)length ||
+    /* Never erase the warm byte while restarting a daemon on a published cache. */
+    size_t offset = known ? sizeof(existing) : 0;
+    if (pwrite(fd, owner + offset, length - offset, offset) != (ssize_t)(length - offset) ||
+        ftruncate(fd, length) ||
         fsync(fd)) {
         fail(error, error_size, "cannot record cache owner in %s: %s", path,
              strerror(errno));
@@ -673,6 +714,20 @@ static int acquire_cache_owner(const LatcdConfig *config, char *error,
     g_free(owner);
     g_free(path);
     return fd;
+}
+
+static int mark_single_warm(const LatcdConfig *config)
+{
+    char policy;
+    if (pread(config->cache_owner, &policy, 1, 0) != 1) return -1;
+    if (policy == LATCD_CACHE_SINGLE_WARM) return fsync(config->cache_owner);
+    if (policy != LATCD_CACHE_SINGLE_COLD) {
+        errno = EINVAL;
+        return -1;
+    }
+    policy = LATCD_CACHE_SINGLE_WARM;
+    if (pwrite(config->cache_owner, &policy, 1, 0) != 1) return -1;
+    return fsync(config->cache_owner);
 }
 
 static int validate_x86_elf(int fd, uint64_t file_size, char *error,
@@ -3821,7 +3876,7 @@ static int commit_single_module(const LatcdConfig *config, const char *temporary
         goto done;
     }
     if (sync_directory(config->cache_dir, error, error_size) ||
-        sync_directory(temporary, error, error_size)) goto done;
+        sync_directory(temporary, error, error_size) || mark_single_warm(config)) goto done;
     if (compile_timing_enabled()) {
         fprintf(stderr, "latcd: timing current event=durable source=%s sequence=%" PRIu64
                 " monotonic_us=%" PRIi64 "\n", source_hex, current.sequence,
@@ -3999,7 +4054,7 @@ static void recover_single_transactions(const LatcdConfig *config, const char *t
             if (unlinkat(cache, index, 0)) continue;
             active_visible = false;
         }
-        if (fsync(cache)) continue;
+        if (fsync(cache) || (active_visible && !eviction && mark_single_warm(config))) continue;
         if (!active_visible && fd >= 0 &&
             (unlinkat(cache, candidate.module, 0) || fsync(cache))) continue;
         if (active_visible && !eviction) {
@@ -5970,13 +6025,6 @@ static void load_single_generation_currents(LatcdService *service)
     closedir(entries);
 }
 
-static bool source_requires_configured_request_locked(
-    const LatcdService *service, const char source[65])
-{
-    const LatcdSourceState *state = g_hash_table_lookup(service->source_states, source);
-    return state && state->single_generation_needs_configured_request;
-}
-
 static int read_single_request_config(int fd, LatcdEffectiveConfig *effective,
                                       char *error, size_t error_size)
 {
@@ -6274,13 +6322,19 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
                                  const LatcdEffectiveConfig *effective,
                                  LatcdResponseV2 *response)
 {
+    response_init(response, request->request_id);
+    if (service->single_generation && !effective) {
+        response->status = LATCD_STATUS_INVALID_MODULE;
+        g_strlcpy(response->message, "single-generation cache requires effective configuration",
+                  sizeof(response->message));
+        return -1;
+    }
     int64_t request_arrived_at_us = g_get_monotonic_time();
     char error[sizeof(response->message)] = {0};
     char *temporary_dir = g_build_filename(service->config->cache_dir,
                                             ".tmp", NULL);
     char *snapshot = NULL;
     char *tbset = NULL;
-    response_init(response, request->request_id);
     struct stat identity;
     snapshot = reuse_known_source(service, source_fd, temporary_dir,
                                   response->source_sha256, &identity);
@@ -6301,21 +6355,6 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         g_free(snapshot);
         g_free(temporary_dir);
         return response->status == LATCD_STATUS_OK ? 0 : -1;
-    }
-    if (service->single_generation && !effective) {
-        pthread_mutex_lock(&service->lock);
-        bool needs_config = source_requires_configured_request_locked(service, source_key);
-        pthread_mutex_unlock(&service->lock);
-        if (needs_config || single_pending_present(service->config, source_key)) {
-            response->status = LATCD_STATUS_INVALID_MODULE;
-            g_strlcpy(response->message,
-                      "single-generation cache requires effective configuration",
-                      sizeof(response->message));
-            unlink(snapshot);
-            g_free(snapshot);
-            g_free(temporary_dir);
-            return -1;
-        }
     }
     if (!source_reused && !effective) {
         publish_source_identity(service->config, &identity,
@@ -7328,16 +7367,7 @@ static void precompile_request_worker(gpointer data, gpointer user_data)
         g_free(guest);
         guest = NULL;
     }
-    bool needs_config = false;
-    if (guest && !configured && work->service->single_generation) {
-        char source[65];
-        digest_hex(response.source_sha256, source);
-        pthread_mutex_lock(&work->service->lock);
-        needs_config = source_requires_configured_request_locked(work->service, source) ||
-                       single_pending_present(work->config, source);
-        pthread_mutex_unlock(&work->service->lock);
-    }
-    if (needs_config) {
+    if (!configured && work->service->single_generation) {
         response.status = LATCD_STATUS_INVALID_MODULE;
         g_strlcpy(response.message, "single-generation cache requires effective configuration",
                   sizeof(response.message));
@@ -8284,11 +8314,16 @@ int main(int argc, char **argv)
         long maximum = sysconf(_SC_OPEN_MAX);
         for (int fd = 3; fd < maximum; fd++) close(fd);
     }
+    if (once && single_generation_enabled()) {
+        fprintf(stderr, "latcd: --once has no effective runner configuration; use --serve or LATCD_SINGLE_GENERATION=0\n");
+        return 1;
+    }
     int cache_owner = acquire_cache_owner(&config, error, sizeof(error));
     if (cache_owner < 0) {
         fprintf(stderr, "latcd: %s\n", error);
         return 1;
     }
+    config.cache_owner = cache_owner;
     int result = serve ? run_service(&config) : run_once(&config);
     close(cache_owner);
     return result;

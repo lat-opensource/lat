@@ -170,23 +170,34 @@ def check_plan_cfg_publication(prefix, guest, work):
         assert "module=registered" in log and "compiler_submissions=0" in log
         assert read_stats(stats)["runtime_file_tb_gen_attempts"] == 0
 
+    def configured_cold(label, cache, ok=True):
+        run(label + "-guest", [runner, guest],
+            {**env, "LATX_AOT": "0", "LATX_AOT_V2": "1",
+             "LATX_AOT_V2_CACHE_DIR": str(cache), "LATX_AOT_V2_LATCD_SOCKET": str(socket_path)})
+        run(label + "-flush", [latcd, "--flush-all", "--socket", socket_path], ok=ok)
+
+    def single_files(cache):
+        return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                for suffix in (".current", ".so") for p in cache.glob("*" + suffix)}
+
     default = work / "default"
     with serve("default-missing", default, write=False) as stats:
-        submit_flush("default-missing", initial, ok=False)
+        configured_cold("default-missing", default, ok=False)
         assert read_stats(stats)["failed"] == 1
         assert not list(default.glob("*.current"))
     assert "base CFG reuse requires" in (work / "default-missing.daemon.log").read_text()
 
     with serve("default-cold", default) as stats:
-        submit_flush("default-cold", initial)
+        configured_cold("default-cold", default)
         assert read_stats(stats)["compiled"] == 1 and read_stats(stats)["single_generation"] == 1
-        original = snapshot("default-cold", default)
+        original = single_files(default)
+        assert len(original) == 2
     assert "mode=artifact" in (work / "default-cold.daemon.log").read_text()
     with serve("default-restart", default) as stats:
-        submit_flush("default-zero-delta", initial)
+        warm("default-online-warm", default)
         counters = read_stats(stats)
-        assert counters["compiled"] == 0 and counters["failed"] == 0 and counters["cache_hits"] == 1
-        assert snapshot("default-restart", default) == original
+        assert counters["compiled"] == 0 and counters["failed"] == 0 and counters["cache_hits"] == 0
+        assert single_files(default) == original
     warm("default-warm", default)
 
     compat = work / "compat"

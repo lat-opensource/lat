@@ -4,6 +4,7 @@
 #include "auto-config.h"
 #include "latcd-client.h"
 #include "latc-build-id.h"
+#include "latcd-protocol.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -98,6 +99,34 @@ static char *xdg_path(const char *variable, const char *home, const char *fallba
         g_build_filename(home, fallback, NULL);
 }
 
+static char cache_policy(void)
+{
+    if (!cache || !*cache || (module && *module)) return 0;
+    int dir = open(cache, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir < 0) return 0;
+    int fd = openat(dir, LATCD_CACHE_OWNER_LOCK,
+                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    close(dir);
+    if (fd < 0) return 0;
+    struct stat st;
+    char policy[2];
+    bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+        st.st_uid == geteuid() && st.st_nlink == 1 && !(st.st_mode & 0077) &&
+        pread(fd, policy, sizeof(policy), 0) == sizeof(policy) && policy[1] == '\n';
+    close(fd);
+    return valid ? policy[0] : 0;
+}
+
+static void make_cache_absolute(void)
+{
+    if (!cache || !*cache || g_path_is_absolute(cache)) return;
+    char *cwd = g_get_current_dir();
+    char *absolute = g_build_filename(cwd, cache, NULL);
+    g_free(cwd);
+    g_free(cache);
+    cache = absolute;
+}
+
 void lat_aot_config_environment(void)
 {
     const char *keys[] = { "LATX_AOT_V2", "LATX_AOT_V2_CACHE_DIR",
@@ -184,13 +213,7 @@ int lat_aot_config_init(int *legacy, bool explicit_legacy, const char *bindir,
             cache = g_build_filename(root, "lat-aot-v2", LATC_BUILD_ID, "live", NULL);
             g_free(root);
         }
-        if (!g_path_is_absolute(cache)) {
-            char *cwd = g_get_current_dir();
-            char *absolute_cache = g_build_filename(cwd, cache, NULL);
-            g_free(cwd);
-            g_free(cache);
-            cache = absolute_cache;
-        }
+        make_cache_absolute();
         return 0;
     }
     managed = !(socket_path && *socket_path) && !(module && *module);
@@ -211,6 +234,15 @@ int lat_aot_config_init(int *legacy, bool explicit_legacy, const char *bindir,
     char *state_root = xdg_path("XDG_STATE_HOME", home, ".local/state");
     if (!cache && !module && managed) {
         cache = g_build_filename(cache_root, "lat-aot-v2", LATC_BUILD_ID, "live", NULL);
+    }
+    make_cache_absolute();
+    /* Choose once for the whole exec tree, before probing any daemon. */
+    char policy = cache_policy();
+    if (policy == LATCD_CACHE_SINGLE_WARM) {
+        read_only = true;
+        g_free(cache_root);
+        g_free(state_root);
+        return 0;
     }
     state = g_build_filename(state_root, "lat-aot-v2", LATC_BUILD_ID, NULL);
     g_free(cache_root);
@@ -257,6 +289,17 @@ int lat_aot_config_init(int *legacy, bool explicit_legacy, const char *bindir,
     compiler_path = g_build_filename(bindir, "latc", NULL);
     runner_path = g_build_filename(bindir, "latx-x86_64", NULL);
     runtime_path = g_strdup(libdir);
+    if (socket_path && cache && *cache && (!module || !*module)) {
+        if (!policy && (can_start || !managed)) {
+            if (lat_aot_ensure_daemon()) {
+                policy = cache_policy();
+            } else if (!managed) {
+                g_clear_pointer(&socket_path, g_free);
+            }
+        }
+        if (policy == LATCD_CACHE_SINGLE_WARM) read_only = true;
+        if (policy == LATCD_CACHE_SINGLE_COLD) single_cold = true;
+    }
     return 0;
 }
 
@@ -376,9 +419,12 @@ bool lat_aot_ensure_daemon(void)
             char *temporary = g_build_filename(state, "tmp", NULL);
             char *tmpenv = g_strconcat("TMPDIR=", temporary, NULL);
             char *loaderenv = g_strconcat("LD_LIBRARY_PATH=", runtime_path, NULL);
+            const char *single = getenv("LATCD_SINGLE_GENERATION");
+            char *policy = g_strdup_printf("LATCD_SINGLE_GENERATION=%s",
+                                            single && !strcmp(single, "0") ? "0" : "1");
             const char *environment[] = { "PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C",
                 "LATX_AOT=0", "LATX_AOT_V2=0", "LATX_AOT_V2_AUTOSTART=0",
-                tmpenv, loaderenv, NULL };
+                tmpenv, loaderenv, policy, NULL };
             pid_t child;
             /* POSIX spawn does not modify argv/envp, despite its mutable API. */
             if (private_directory(temporary) &&
@@ -402,6 +448,7 @@ bool lat_aot_ensure_daemon(void)
                 }
             }
             g_free(loaderenv);
+            g_free(policy);
             g_free(tmpenv);
             g_free(temporary);
             posix_spawn_file_actions_destroy(&actions);

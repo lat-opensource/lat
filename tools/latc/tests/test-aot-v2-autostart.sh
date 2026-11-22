@@ -142,7 +142,7 @@ connection.close()
 s.settimeout(0.5)
 try:
     s.accept()
-except TimeoutError:
+except socket.timeout:
     open(sys.argv[2], 'w').write('no compilation request\n')
 else:
     raise AssertionError('wrong peer received a second request')

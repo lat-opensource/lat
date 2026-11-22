@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+export LATCD_SINGLE_GENERATION=0
 
 if [ "$#" -ne 4 ]; then
     echo "usage: $0 INSTALL_PREFIX X86_ROOTFS X86_GUEST WORKDIR" >&2

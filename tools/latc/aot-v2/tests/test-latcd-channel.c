@@ -147,6 +147,7 @@ static void test_source_reuse(const char *directory, const char *source_path)
 
 int main(void)
 {
+    g_setenv("LATCD_SINGLE_GENERATION", "0", TRUE);
     test_flush_snapshot();
     char *directory = g_dir_make_tmp("latcd-channel-XXXXXX", NULL);
     g_assert_nonnull(directory);
