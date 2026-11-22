@@ -1620,8 +1620,9 @@ int latc_native_export(const char *path, const char *guest_path,
         native_header.translation_config_projection =
             LAT_NATIVE_CONFIG_PROJECTION_PE_FIXED_BASE;
         native_header.translation_config_size = g_bytes_get_size(pe_config);
-    } else if (latx_single_generation_export_digest(
-                   native_header.translation_config_sha256)) {
+    }
+    if (latx_single_generation_export_digest(
+            native_header.translation_config_sha256)) {
         native_header.flags |= LAT_NATIVE_IMAGE_CONFIG_SINGLE_GENERATION;
     }
     native_header.guest_entry = guest_entry;

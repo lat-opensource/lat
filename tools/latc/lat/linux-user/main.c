@@ -687,9 +687,6 @@ static bool single_generation_capture(CPUArchState *env, uint32_t cflags,
                                       bool exporting, LatTranslationConfig *out)
 {
     if (gdbstub || singlestep) return false;
-#ifdef TARGET_X86_64
-    if (latx_wine) return false;
-#endif
     return latx_single_generation_config(env, cflags, exporting, out);
 }
 
@@ -1746,8 +1743,8 @@ int main(int argc, char **argv, char **envp)
     bool pe_worker = latc_bundle_pe_source_fd() >= 0;
     const char *worker_config = getenv(pe_worker ? "LATC_PE_TARGET_CONFIG" :
                                                  "LATC_TRANSLATION_CONFIG_FROM");
-    if (pe_worker && (!worker_config || !*worker_config)) {
-        fprintf(stderr, "latc: PE compilation requires LATC_PE_TARGET_CONFIG\n");
+    if (pe_worker && !worker_config && !getenv("LATC_SINGLE_GEN_CONFIG_VERIFY")) {
+        fprintf(stderr, "latc: PE compilation requires a target configuration\n");
         return EXIT_FAILURE;
     }
     if (worker_config) {
@@ -2315,7 +2312,9 @@ int main(int argc, char **argv, char **envp)
     g_checksum_update(ctx, (const guchar *)real, strlen(real));
     int aotac = 4;
     for (i = 0; i < target_argc; i++) {
-        if (option_aot_wine == 0 && strstr(target_argv[i], "wine")) {
+        if (option_aot_wine == 0 && strstr(target_argv[i], "wine") &&
+            !single_export && !lat_aot_read_only() &&
+            !lat_aot_single_generation_cold()) {
             option_aot_wine = 1;
         }
         int arglen = strlen(target_argv[i]);

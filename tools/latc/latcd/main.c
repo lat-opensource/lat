@@ -1475,8 +1475,10 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     bool pe = lat_pe_image_has_magic_fd_v2(fd);
     close(fd);
-    g_autofree char *pe_target_config = pe ? pe_config_path(config, digest) : NULL;
-    if (pe && (!tbset || static_tbset || access(pe_target_config, R_OK))) {
+    g_autofree char *pe_target_config = pe && !effective_path ?
+        pe_config_path(config, digest) : NULL;
+    if (pe && (!tbset || static_tbset ||
+               (pe_target_config && access(pe_target_config, R_OK)))) {
         return fail(error, error_size,
                     "PE compilation requires observed keys and a validated target configuration");
     }
@@ -1536,7 +1538,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     const char *selection = pe ? "exact" : getenv("LATC_TBSET_SELECTION");
     char *selection_environment = g_strdup_printf("LATC_TBSET_SELECTION=%s",
         selection && *selection ? selection : "bounded");
-    g_autofree char *pe_config_environment = pe ?
+    g_autofree char *pe_config_environment = pe_target_config ?
         g_strdup_printf("LATC_PE_TARGET_CONFIG=%s", pe_target_config) : NULL;
     const char *script_dir = getenv("LATC_SCRIPT_DIR");
     g_autofree char *script_dir_environment = script_dir && *script_dir ?
@@ -6362,7 +6364,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
     }
     if (tbset_fd >= 0 && snapshot_tbset(
             tbset_fd, snapshot, temporary_dir, response->source_sha256,
-            request->operation == LATCD_OP_SUBMIT_STATIC_KEYS ? NULL :
+            effective || request->operation == LATCD_OP_SUBMIT_STATIC_KEYS ? NULL :
                 service->config,
             journal_config_path, &tbset, error, sizeof(error))) {
         response->status = LATCD_STATUS_BAD_REQUEST;

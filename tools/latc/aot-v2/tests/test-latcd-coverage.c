@@ -266,7 +266,7 @@ static void test_two_file_recovery(void)
             LatcdRequestV2 request = {.operation = LATCD_OP_SUBMIT_KEYS, .request_id = 1};
             LatcdResponseV2 response;
             g_assert_cmpint(service_queue_request(&service, source_fd, -1,
-                                                  &request, &response), ==, -1);
+                                                  NULL, &request, &response), ==, -1);
             g_assert_cmpuint(response.status, ==, LATCD_STATUS_INVALID_MODULE);
             g_assert_cmpuint(response.published_sequence, ==, 0);
             if (single_generation_enabled()) {

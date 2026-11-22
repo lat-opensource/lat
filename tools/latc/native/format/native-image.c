@@ -168,7 +168,7 @@ int lat_native_image_validate(const void *data, size_t size,
     bool pe_config = header->flags & LAT_NATIVE_IMAGE_PE_CONFIG;
     bool single_generation = header->flags & LAT_NATIVE_IMAGE_CONFIG_SINGLE_GENERATION;
     bool has_digest = memcmp(header->translation_config_sha256, zero_digest, 32) != 0;
-    if (replay + pe_config + single_generation > 1 ||
+    if ((replay && (pe_config || single_generation)) ||
         has_digest != (replay || pe_config || single_generation)) {
         return invalid(error, error_size,
                        "invalid native translation configuration identity");
@@ -194,12 +194,17 @@ int lat_native_image_validate(const void *data, size_t size,
                         config.values[LAT_CONFIG_ANONYM] ||
                         config.values[LAT_CONFIG_MEM_TEST] ||
                         config.values[LAT_CONFIG_MINKE_16K_PAGE_CHECK])) ||
-            lat_translation_config_digest(&config, digest, error, error_size) ||
-            memcmp(digest, header->translation_config_sha256, 32) ||
             lat_translation_config_init(&identity, header->lat_build_id,
                 LAT_CONFIG_ABI_X86_64, config.feature_count, error, error_size) ||
             memcmp(identity.build_id, config.build_id, 32)) {
             return invalid(error, error_size, "invalid native configuration snapshot");
+        }
+        /* PE dispatch keeps the worker snapshot; single publication binds
+         * the same values in the complete configuration domain. */
+        config.compatibility_complete = single_generation;
+        if (lat_translation_config_digest(&config, digest, error, error_size) ||
+            memcmp(digest, header->translation_config_sha256, 32)) {
+            return invalid(error, error_size, "invalid native configuration digest");
         }
     } else if (header->translation_config_size ||
                header->translation_config_projection) {

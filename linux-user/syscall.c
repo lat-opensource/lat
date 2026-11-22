@@ -16000,6 +16000,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         latc_aot_v2_flush_pending_keys();
         {
             char **argp, **envp, **exec_envp = NULL;
+            char **base_envp = NULL;
             char **exec_argp = NULL;
             char *hash_str = NULL;
             char *pidof_arg = NULL;
@@ -16112,12 +16113,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 
             exec_envp = envp;
 #endif
+            base_envp = exec_envp;
             if (x86_file || lat_aot_read_only()) {
-                char **base_envp = exec_envp;
                 exec_envp = latc_aot_v2_prepare_exec_env(base_envp);
-                if (exec_envp != base_envp && base_envp != envp) {
-                    g_free(base_envp);
-                }
             }
             exec_argp = argp;
             if (argp[0] && p && pname && strcmp(p, argp[0]) &&
@@ -16220,7 +16218,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             ret = -TARGET_EFAULT;
 
         execveat_end:
-            latc_aot_v2_release_exec_env(envp, exec_envp);
+            latc_aot_v2_release_exec_env(base_envp, exec_envp);
+            if (base_envp != envp) g_free(base_envp);
             unlock_user(p, arg2, 0);
             for (gp = guest_argp, q = argp; *q;
                   gp += sizeof(abi_ulong), q++) {
@@ -16258,6 +16257,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         latc_aot_v2_flush_pending_keys();
         {
             char **argp, **envp, **exec_envp = NULL;
+            char **base_envp = NULL;
             char **exec_argp = NULL;
             char *hash_str = NULL;
             char *pidof_arg = NULL;
@@ -16356,12 +16356,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 
             exec_envp = envp;
 #endif
+            base_envp = exec_envp;
             if (x86_file || lat_aot_read_only()) {
-                char **base_envp = exec_envp;
                 exec_envp = latc_aot_v2_prepare_exec_env(base_envp);
-                if (exec_envp != base_envp && base_envp != envp) {
-                    g_free(base_envp);
-                }
             }
             exec_argp = argp;
             if (argp[0] && p && pname && strcmp(p, argp[0]) &&
@@ -16500,7 +16497,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             ret = -TARGET_EFAULT;
 
         execve_end:
-            latc_aot_v2_release_exec_env(envp, exec_envp);
+            latc_aot_v2_release_exec_env(base_envp, exec_envp);
+            if (base_envp != envp) g_free(base_envp);
             unlock_user(p, arg1, 0);
             for (gp = guest_argp, q = argp; *q;
                   gp += sizeof(abi_ulong), q++) {

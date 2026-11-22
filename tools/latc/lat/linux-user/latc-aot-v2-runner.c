@@ -2627,7 +2627,7 @@ static bool submit_runtime_tbsets(void)
                             output_fd, &key_set, error, sizeof(error))) {
             failed = 1;
         }
-        if (!failed && stats->pe_image) {
+        if (!failed && stats->pe_image && !cold) {
             gsize size = 0;
             const void *bytes = pe_submission_config ?
                 g_bytes_get_data(pe_submission_config, &size) : NULL;
