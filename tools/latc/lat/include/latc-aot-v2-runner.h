@@ -41,6 +41,18 @@ bool latc_aot_v2_strict_enabled(void);
 void latc_aot_v2_fork_start(void);
 void latc_aot_v2_fork_end(CPUState *cpu, bool child);
 bool latc_aot_v2_mapping_enabled(void);
+/* The observation hooks do not consult or change the AOT mapping registry. */
+void latc_aot_v2_observe_fork_locked(void);
+void latc_aot_v2_observe_map(uint64_t start, uint64_t len, int prot,
+                            int fd, uint64_t offset, bool file_copy);
+void latc_aot_v2_observe_unmap(uint64_t start, uint64_t len);
+void latc_aot_v2_observe_protect(uint64_t start, uint64_t len, int prot);
+void latc_aot_v2_observe_remap(uint64_t old_start, uint64_t old_len,
+                              uint64_t start, uint64_t len, bool keep_old,
+                              int prot);
+void latc_aot_v2_observe_miss(target_ulong pc, uint32_t cflags);
+void *latc_aot_v2_observe_fast_miss(CPUArchState *env, target_ulong pc,
+                                    uint32_t cflags);
 /* Takes ownership of fd. ELF inspection is deferred while mmap is locked. */
 void latc_aot_v2_note_mmap(int fd, uint64_t guest_start,
                            uint64_t mapping_size, uint64_t file_offset);

@@ -58,6 +58,11 @@
       "reason": "native image exporter interface"
     },
     {
+      "path": "lat/include/latc-aot-v2-coverage.h",
+      "generated": true,
+      "reason": "shared AOT v2 coverage window and thread counter layout"
+    },
+    {
       "path": "lat/include/latc-aot-v2-runner.h",
       "generated": true,
       "reason": "AOT v2 module lookup adapter interface for the disposable LAT runner"

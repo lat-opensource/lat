@@ -8,6 +8,7 @@
 #ifdef CONFIG_LATX_FAST_JMPCACHE
 #include "exec/fasttb.h"
 #endif
+#include "latc-aot-v2-coverage.h"
 #include "latc-aot-v2-runner.h"
 #include "latc-bundle-loader.h"
 #include "latc-build-id.h"
@@ -309,6 +310,13 @@ static _Atomic uint64_t anonymous_dispatch_misses;
 static _Atomic uint64_t unknown_dispatch_misses;
 static _Atomic uint64_t coverage_image_id;
 static _Atomic uint64_t coverage_snapshot_sequence;
+static LatcCoverage *coverage_window;
+static char *coverage_window_path;
+static uint64_t coverage_window_image;
+static uint64_t coverage_fork_cursor;
+static _Atomic uint64_t coverage_mapping_epoch;
+static __thread LatcCoverageProbe coverage_probe;
+static GPrivate coverage_miss_cache = G_PRIVATE_INIT(g_free);
 static _Atomic uint64_t traced_dispatch_misses;
 static _Atomic int dispatch_miss_tracking = -1;
 static _Atomic uint64_t compiler_submissions;
@@ -661,21 +669,35 @@ static bool single_env_reserved(const char *entry)
            g_str_has_prefix(entry, "LATX_AOT_V2_SINGLE_GEN_COLD=");
 }
 
+static bool coverage_env_reserved(const char *entry)
+{
+    return g_str_has_prefix(entry, LATC_COVERAGE_ENV "=") ||
+           g_str_has_prefix(entry, LATC_COVERAGE_PREVIOUS_ENV "=");
+}
+
 char **latc_aot_v2_prepare_exec_env(char **envp)
 {
     bool warm = lat_aot_read_only(), cold = lat_aot_single_generation_cold();
     bool session = !warm && atomic_load_explicit(&session_active, memory_order_acquire);
-    if (!warm && !cold && !session) {
+    if (!warm && !cold && !session && !coverage_window_path) {
         return envp;
     }
     size_t count = 0;
     while (envp && envp[count]) count++;
-    char **prepared = g_new0(char *, count + (warm || cold ? 10 : 5));
+    char **prepared = g_new0(char *, count + (warm || cold ? 10 : 5) +
+                             (coverage_window_path ? 2 : 0));
     size_t used = 0;
     for (size_t i = 0; i < count; i++) {
         if (((warm || cold) && single_env_reserved(envp[i])) ||
+            coverage_env_reserved(envp[i]) ||
             session_env_reserved(envp[i])) continue;
         prepared[used++] = envp[i];
+    }
+    if (coverage_window_path) {
+        prepared[used++] = g_strdup_printf(LATC_COVERAGE_ENV "=%s",
+                                           coverage_window_path);
+        prepared[used++] = g_strdup_printf(LATC_COVERAGE_PREVIOUS_ENV "=%llu",
+            (unsigned long long)coverage_window_image);
     }
     if (warm || cold) {
         prepared[used++] = g_strdup("LATX_AOT_V2=1");
@@ -718,7 +740,8 @@ void latc_aot_v2_release_exec_env(char **original, char **prepared)
     if (!prepared || prepared == original) return;
     for (size_t i = 0; prepared[i]; i++) {
         if (((lat_aot_read_only() || lat_aot_single_generation_cold()) &&
-             single_env_reserved(prepared[i])) || session_env_reserved(prepared[i])) {
+             single_env_reserved(prepared[i])) || session_env_reserved(prepared[i]) ||
+            coverage_env_reserved(prepared[i])) {
             g_free(prepared[i]);
         }
     }
@@ -874,8 +897,167 @@ static bool cached_disable_jrra_stack;
 static bool cached_trace_lookup;
 static bool trusted_cache_identities;
 
+static bool coverage_open(void)
+{
+    return coverage_window_image && latc_coverage_is_open(coverage_window);
+}
+
+static LatcCoverageEvent *coverage_event(LatcCoverageKind kind, uint64_t a,
+                                         uint64_t b, uint64_t c, uint64_t d,
+                                         uint64_t e, uint64_t f)
+{
+    if ((kind >= LATC_COVERAGE_MAP && kind <= LATC_COVERAGE_REMAP) ||
+        kind == LATC_COVERAGE_WRITE) {
+        atomic_fetch_add_explicit(&coverage_mapping_epoch, 1,
+                                  memory_order_relaxed);
+    }
+    return latc_coverage_event(coverage_window, kind, coverage_window_image,
+                               a, b, c, d, e, f);
+}
+
+static void coverage_new_image(uint64_t previous, uint64_t fork_cursor)
+{
+    if (!coverage_window) {
+        return;
+    }
+    coverage_probe.slot = latc_coverage_add_thread(coverage_window, 0,
+                                                     getpid(), qemu_get_thread_id());
+    coverage_probe.window = &coverage_window->window;
+    coverage_window_image = coverage_probe.slot ? coverage_probe.slot->image : 0;
+    if (coverage_window_image) {
+        int64_t now = g_get_monotonic_time();
+        struct stat ns;
+        char self[32];
+        ssize_t n = readlink("/proc/self", self, sizeof(self) - 1);
+        uint64_t proc_pid = 0;
+        if (n > 0) {
+            self[n] = '\0';
+            proc_pid = g_ascii_strtoull(self, NULL, 10);
+        }
+        uint64_t inode = stat("/proc/self/ns/pid", &ns) == 0 ? ns.st_ino : 0;
+        coverage_event(LATC_COVERAGE_IMAGE, previous, fork_cursor, proc_pid,
+                       inode, now, 0);
+    }
+}
+
+void latc_aot_v2_observe_fork_locked(void)
+{
+    if (coverage_window_image) {
+        /* Capture the parent's address space before it can change again. */
+        coverage_fork_cursor = 1 + atomic_load_explicit(
+            &coverage_window->event_count, memory_order_relaxed);
+    }
+}
+
+void latc_aot_v2_observe_map(uint64_t start, uint64_t len, int prot,
+                            int fd, uint64_t offset, bool file_copy)
+{
+    if (coverage_open()) {
+        struct stat st = { 0 };
+        if (fd >= 0 && fstat(fd, &st)) {
+            atomic_fetch_add_explicit(&coverage_window->errors, 1,
+                                      memory_order_relaxed);
+            return;
+        }
+        coverage_event(LATC_COVERAGE_MAP, start, len, offset, st.st_dev,
+                       st.st_ino, (unsigned)prot |
+                       (file_copy ? LATC_COVERAGE_MAP_FILE_COPY : 0));
+    }
+}
+
+void latc_aot_v2_observe_unmap(uint64_t start, uint64_t len)
+{
+    if (coverage_open()) {
+        coverage_event(LATC_COVERAGE_UNMAP, start, len, 0, 0, 0, 0);
+    }
+}
+
+void latc_aot_v2_observe_protect(uint64_t start, uint64_t len, int prot)
+{
+    if (coverage_open()) {
+        coverage_event(LATC_COVERAGE_PROTECT, start, len, (unsigned)prot, 0, 0, 0);
+    }
+}
+
+void latc_aot_v2_observe_remap(uint64_t old_start, uint64_t old_len,
+                              uint64_t start, uint64_t len, bool keep_old,
+                              int prot)
+{
+    if (coverage_open()) {
+        coverage_event(LATC_COVERAGE_REMAP, old_start, old_len, start, len,
+                       keep_old, (unsigned)prot);
+    }
+}
+
+static void coverage_init(void)
+{
+    const char *path = getenv(LATC_COVERAGE_ENV);
+    struct stat st;
+
+    if (!path) {
+        return;
+    }
+#if !defined(CONFIG_LATX_FAST_JMPCACHE) || defined(CONFIG_LATX_GLUE_MASK)
+    fprintf(stderr, "latx: unsupported jump cache for coverage observation\n");
+    exit(EXIT_FAILURE);
+#endif
+    int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 077) ||
+        st.st_size != (off_t)sizeof(*coverage_window)) {
+        fprintf(stderr, "latx: invalid coverage window file: %s\n", path);
+        exit(EXIT_FAILURE);
+    }
+    coverage_window = mmap(NULL, sizeof(*coverage_window), PROT_READ | PROT_WRITE,
+                            MAP_SHARED, fd, 0);
+    close(fd);
+    if (coverage_window == MAP_FAILED ||
+        coverage_window->magic != LATC_COVERAGE_MAGIC ||
+        coverage_window->size != sizeof(*coverage_window)) {
+        fprintf(stderr, "latx: cannot attach coverage window: %s\n", path);
+        exit(EXIT_FAILURE);
+    }
+    coverage_window_path = g_strdup(path);
+    const char *previous = getenv(LATC_COVERAGE_PREVIOUS_ENV);
+    char *end = NULL;
+    uint64_t predecessor = previous ? g_ascii_strtoull(previous, &end, 10) : 0;
+    if (previous && (!predecessor || end == previous || *end ||
+                     predecessor > LATC_COVERAGE_MAX_THREADS)) {
+        fprintf(stderr, "latx: invalid coverage predecessor\n");
+        exit(EXIT_FAILURE);
+    }
+    coverage_new_image(predecessor, 0);
+}
+
+static LatcCoverageThread *coverage_thread(CPUArchState *env)
+{
+    if (!coverage_window_image) {
+        return NULL;
+    }
+    if (!coverage_probe.slot) {
+        coverage_probe.slot = latc_coverage_add_thread(coverage_window,
+            coverage_window_image, getpid(), qemu_get_thread_id());
+        coverage_probe.window = &coverage_window->window;
+    }
+#ifdef CONFIG_LATX_FAST_JMPCACHE
+    env->aot_v2_coverage_probe = coverage_probe.slot ? &coverage_probe : NULL;
+#else
+    (void)env;
+#endif
+    return coverage_probe.slot;
+}
+
+static void coverage_c_hit(CPUArchState *env)
+{
+    LatcCoverageThread *slot = coverage_thread(env);
+    if (slot && coverage_open()) {
+        latc_coverage_increment(&slot->c_hits);
+    }
+}
+
 void latc_aot_v2_consume_environment(void)
 {
+    coverage_init();
     trusted_cache_identities = lat_aot_read_only() &&
         g_strcmp0(getenv("LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES"), "1") == 0;
     cached_disable_jrra_stack = getenv("LATX_AOT_V2_DISABLE_JRRA_STACK") != NULL;
@@ -914,6 +1096,69 @@ static uint32_t aot_v2_semantic_flags(uint32_t cflags)
     (void)cflags;
     return LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL;
 }
+
+typedef struct LatcCoverageMissCacheEntry {
+    LatcCoverageEvent *event;
+    uint64_t epoch;
+} LatcCoverageMissCacheEntry;
+
+#define LATC_COVERAGE_MISS_CACHE_BITS 14
+#define LATC_COVERAGE_MISS_CACHE_SIZE (1U << LATC_COVERAGE_MISS_CACHE_BITS)
+
+static LatcCoverageEvent *coverage_miss_locked(target_ulong pc, uint32_t cflags)
+{
+    LatcCoverageMissCacheEntry *entries = g_private_get(&coverage_miss_cache);
+    if (!entries) {
+        entries = g_new0(LatcCoverageMissCacheEntry,
+                         LATC_COVERAGE_MISS_CACHE_SIZE);
+        g_private_set(&coverage_miss_cache, entries);
+    }
+    uint64_t mixed = (pc ^ (pc >> 17)) * UINT64_C(0x9e3779b97f4a7c15);
+    size_t hash = mixed >> (64 - LATC_COVERAGE_MISS_CACHE_BITS);
+    LatcCoverageMissCacheEntry *entry = &entries[hash];
+    uint64_t epoch = atomic_load_explicit(&coverage_mapping_epoch,
+                                          memory_order_relaxed);
+    LatcCoverageEvent *event = entry->event;
+    if (event && entry->epoch == epoch && event->image == coverage_window_image &&
+        event->data[0] == pc && event->data[3] == cflags) {
+        return event;
+    }
+    event = coverage_event(LATC_COVERAGE_MISS, pc, aot_v2_semantic_flags(cflags),
+                           page_get_flags(pc), cflags, 0, 0);
+    *entry = (LatcCoverageMissCacheEntry){ event, epoch };
+    return event;
+}
+
+void latc_aot_v2_observe_miss(target_ulong pc, uint32_t cflags)
+{
+    if (!coverage_open()) {
+        return;
+    }
+    /* Serialize the classification with successful guest mapping changes. */
+    mmap_lock();
+    if (coverage_open()) {
+        LatcCoverageEvent *event = coverage_miss_locked(pc, cflags);
+        if (event) {
+            event->data[4]++;
+        }
+    }
+    mmap_unlock();
+}
+
+void *latc_aot_v2_observe_fast_miss(CPUArchState *env, target_ulong pc,
+                                    uint32_t cflags)
+{
+    if (!coverage_open() || !coverage_thread(env)) {
+        return NULL;
+    }
+    /* Reuse a counter only within this image, thread and mapping epoch. */
+    mmap_lock();
+    LatcCoverageEvent *event = coverage_open() ?
+        coverage_miss_locked(pc, cflags) : NULL;
+    mmap_unlock();
+    return event ? &event->data[5] : NULL;
+}
+
 static _Atomic uint64_t invalidated_instances;
 static _Atomic uint64_t invalidated_exec_ranges;
 static _Atomic uint64_t revalidated_instances;
@@ -1158,6 +1403,7 @@ void latc_aot_v2_fork_end(CPUState *cpu, bool child)
     atomic_store(&unknown_dispatch_misses, 0);
     atomic_store(&coverage_image_id, 0);
     atomic_store(&coverage_snapshot_sequence, 0);
+    coverage_new_image(coverage_window_image, coverage_fork_cursor);
     atomic_store(&revalidation_changed_code, 0);
     atomic_store(&traced_dispatch_misses, 0);
     for (LatAotV2ModuleStats *stats = atomic_load(&module_stats); stats;
@@ -1173,6 +1419,7 @@ void latc_aot_v2_fork_end(CPUState *cpu, bool child)
 #ifdef CONFIG_LATX_FAST_JMPCACHE
     if (cpu) {
         latx_aot_v2_fast_jmp_cache_set_context(cpu, NULL);
+        ((CPUArchState *)cpu->env_ptr)->aot_v2_coverage_probe = NULL;
         latx_fast_jmp_cache_clear_all(cpu);
     }
 #else
@@ -3872,6 +4119,10 @@ bool latc_aot_v2_invalidate_range(CPUState *cpu, uint64_t guest_start,
                                   memory_order_release);
     }
     if (deactivated) {
+        if (reason == LATC_AOT_V2_INVALIDATE_CODE_WRITE && coverage_open()) {
+            coverage_event(LATC_COVERAGE_WRITE, guest_start, mapping_size,
+                           deactivated, 0, 0, 0);
+        }
         atomic_fetch_add_explicit(&registry_generation, 1,
                                   memory_order_release);
         atomic_fetch_add(&invalidated_instances, deactivated);
@@ -6509,7 +6760,11 @@ bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
          runtime_instance->runtime_module->legacy_fast_cache);
     if (legacy_fast_cache) {
         uint32_t jump_hash = tb_jmp_cache_hash_func(guest_pc);
-        FastTB *jump_cache = ((CPUArchState *)cpu->env_ptr)->tb_jmp_cache_ptr;
+        CPUArchState *env = (CPUArchState *)cpu->env_ptr;
+        FastTB *jump_cache = env->tb_jmp_cache_ptr;
+        LatxAotV2FastTB *aot_cache = env->aot_v2_jmp_cache_ptr;
+        qatomic_set(&aot_cache[jump_hash].ordinary_coverage_counter,
+                    coverage_probe.slot ? &coverage_probe.slot->legacy_hits : NULL);
         qatomic_set(&jump_cache[jump_hash].ptr, result->host_address);
         qatomic_set(&jump_cache[jump_hash].pc, guest_pc);
     }
@@ -6653,6 +6908,7 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
         atomic_fetch_add(&runtime->stats->aot_lookups, 1);
     }
     atomic_fetch_add(&direct_targets, 1);
+    coverage_c_hit(env);
     return true;
 }
 

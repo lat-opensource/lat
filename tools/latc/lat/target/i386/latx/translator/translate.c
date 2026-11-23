@@ -10,6 +10,7 @@
 #include "lat-eflags-link.h"
 #include <string.h>
 #include "latx-options.h"
+#include "latc-aot-v2-coverage.h"
 #include "lat-translation-config.h"
 #include "fpu/softfloat.h"
 #include "profile.h"
@@ -2968,15 +2969,40 @@ static void generate_indirect_goto(void *code_buf)
     la_maskeqz(epi_addr, epi_addr, jmp_entry);
     la_or(next_tb, next_tb, epi_addr);
 #else
+    IR2_OPND aot_v2_cache_addr = ra_alloc_itemp();
+    IR2_OPND aot_v2_entry = ra_alloc_itemp();
     la_alsl_d(next_tb, next_tb, jmp_cache_addr, 3);
     la_ld_d(jmp_entry, next_tb, 0);
     la_bne(jmp_entry, next_x86_addr, label_aot_v2_lookup);
+#ifdef TARGET_X86_64
+    IR2_OPND label_ordinary_jump = ra_alloc_label();
+    la_ld_d(aot_v2_entry, env_ir2_opnd,
+            offsetof(CPUX86State, aot_v2_coverage_probe));
+    la_beq(aot_v2_entry, zero_ir2_opnd, label_ordinary_jump);
+    la_ld_d(jmp_entry, aot_v2_entry, offsetof(LatcCoverageProbe, window));
+    la_ld_d(jmp_entry, jmp_entry, 0);
+    la_dbar(0);
+    la_addi_d(jmp_entry, jmp_entry, -LATC_COVERAGE_OPEN);
+    la_bne(jmp_entry, zero_ir2_opnd, label_ordinary_jump);
+    /* Convert the ordinary cache's byte offset (16 bytes per entry) to
+     * the corresponding side entry (64 bytes per entry). */
+    la_sub_d(aot_v2_entry, next_tb, jmp_cache_addr);
+    la_slli_d(aot_v2_entry, aot_v2_entry, 2);
+    la_ld_d(aot_v2_cache_addr, env_ir2_opnd,
+            lsenv_offset_of_aot_v2_jmp_cache_ptr(lsenv));
+    la_add_d(aot_v2_entry, aot_v2_entry, aot_v2_cache_addr);
+    la_ld_d(aot_v2_entry, aot_v2_entry,
+            offsetof(LatxAotV2FastTB, ordinary_coverage_counter));
+    la_beq(aot_v2_entry, zero_ir2_opnd, label_ordinary_jump);
+    la_ld_d(jmp_entry, aot_v2_entry, 0);
+    la_addi_d(jmp_entry, jmp_entry, 1);
+    la_st_d(jmp_entry, aot_v2_entry, 0);
+    la_label(label_ordinary_jump);
+#endif
     la_ld_d(next_tb, next_tb, 8);
     la_jirl(zero_ir2_opnd, next_tb, 0);
 
     la_label(label_aot_v2_lookup);
-    IR2_OPND aot_v2_cache_addr = ra_alloc_itemp();
-    IR2_OPND aot_v2_entry = ra_alloc_itemp();
     la_ld_d(aot_v2_cache_addr, env_ir2_opnd,
             lsenv_offset_of_aot_v2_jmp_cache_ptr(lsenv));
     la_beq(aot_v2_cache_addr, zero_ir2_opnd, label_miss);
@@ -3010,6 +3036,24 @@ static void generate_indirect_goto(void *code_buf)
     la_label(label_aot_v2_context_ready);
     la_ld_d(next_tb, aot_v2_entry,
             offsetof(LatxAotV2FastTB, ptr));
+
+    /* Match the C window check without calling a helper or changing the
+     * dispatch target. The slot is private to this CPU's host thread. */
+    IR2_OPND label_aot_v2_jump = ra_alloc_label();
+    la_ld_d(aot_v2_entry, env_ir2_opnd,
+            offsetof(CPUX86State, aot_v2_coverage_probe));
+    la_beq(aot_v2_entry, zero_ir2_opnd, label_aot_v2_jump);
+    la_ld_d(aot_v2_cache_addr, aot_v2_entry,
+            offsetof(LatcCoverageProbe, window));
+    la_ld_d(aot_v2_cache_addr, aot_v2_cache_addr, 0);
+    la_dbar(0);
+    la_addi_d(aot_v2_cache_addr, aot_v2_cache_addr, -LATC_COVERAGE_OPEN);
+    la_bne(aot_v2_cache_addr, zero_ir2_opnd, label_aot_v2_jump);
+    la_ld_d(aot_v2_entry, aot_v2_entry, offsetof(LatcCoverageProbe, slot));
+    la_ld_d(jmp_entry, aot_v2_entry, offsetof(LatcCoverageThread, fast_hits));
+    la_addi_d(jmp_entry, jmp_entry, 1);
+    la_st_d(jmp_entry, aot_v2_entry, offsetof(LatcCoverageThread, fast_hits));
+    la_label(label_aot_v2_jump);
     la_jirl(zero_ir2_opnd, next_tb, 0);
     ra_free_temp(aot_v2_entry);
     ra_free_temp(aot_v2_cache_addr);

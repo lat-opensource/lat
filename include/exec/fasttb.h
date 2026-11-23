@@ -16,7 +16,8 @@ typedef struct LatxAotV2FastTB {
     uint64_t generation;
     const uint64_t *guest_slots_end;
     uint64_t guest_slot_count;
-    uint64_t reserved;
+    /* Counter for the corresponding entry in the ordinary jump cache. */
+    void *ordinary_coverage_counter;
 } LatxAotV2FastTB;
 
 _Static_assert(sizeof(LatxAotV2FastTB) == 64,

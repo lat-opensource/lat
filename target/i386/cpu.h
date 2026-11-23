@@ -1424,6 +1424,7 @@ typedef struct CPUX86State {
     void *tb_jmp_cache_ptr; /* struct TranslationBlock ** */
     void *aot_v2_jmp_cache_ptr;
     const void *aot_v2_current_context;
+    const struct LatcCoverageProbe *aot_v2_coverage_probe;
     struct __sys {
         int codemode;
     } sys;

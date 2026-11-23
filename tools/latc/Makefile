@@ -451,6 +451,8 @@ $(BUILD)/tests/test-native-migration-v12 \
 	$(BUILD)/tests/test-aot-v2-module-pack
 	$(BUILD)/tests/test-module-coverage $(abspath $(BUILD)/latc)
 	$(BUILD)/tests/test-tb-key-set
+	timeout 20 $(BUILD)/tests/test-aot-v2-coverage-window
+	python3 tests/test-aot-v2-coverage-ledger.py scripts/audit-aot-v2-coverage.py
 	$(BUILD)/tests/test-key-journal
 	$(BUILD)/tests/test-guest-fd-table
 	$(BUILD)/tests/test-journal-store
@@ -603,6 +605,12 @@ test: $(BUILD)/tests/test-tb-key-set
 test: $(BUILD)/tests/test-key-journal
 test: $(BUILD)/tests/test-journal-store
 test: $(BUILD)/tests/test-guest-fd-table
+test: $(BUILD)/tests/test-aot-v2-coverage-window
+
+$(BUILD)/tests/test-aot-v2-coverage-window: tests/test-aot-v2-coverage-window.c \
+		../../include/latc-aot-v2-coverage.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -pthread -o $@ $<
 
 $(BUILD)/tests/test-guest-fd-table: tests/test-guest-fd-table.c \
 		aot-v2/common/guest-fd-table.c aot-v2/include/guest-fd-table.h

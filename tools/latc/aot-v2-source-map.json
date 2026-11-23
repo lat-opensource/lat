@@ -16,6 +16,7 @@
     {"source": "linux-user/latc-bundle-loader.c", "target": "tools/latc/lat/linux-user/latc-bundle-loader.c"},
     {"source": "target/i386/latx/sbt/latc_native_export.c", "target": "tools/latc/lat/target/i386/latx/sbt/latc_native_export.c"},
     {"source": "target/i386/latx/sbt/latc_native_export.h", "target": "tools/latc/lat/target/i386/latx/sbt/latc_native_export.h"},
+    {"source": "include/latc-aot-v2-coverage.h", "target": "tools/latc/lat/include/latc-aot-v2-coverage.h"},
     {"source": "include/latc-aot-v2-runner.h", "target": "tools/latc/lat/include/latc-aot-v2-runner.h"},
     {"source": "linux-user/latc-aot-v2-runner.c", "target": "tools/latc/lat/linux-user/latc-aot-v2-runner.c"},
     {"source": "linux-user/main.c", "target": "tools/latc/lat/linux-user/main.c"},

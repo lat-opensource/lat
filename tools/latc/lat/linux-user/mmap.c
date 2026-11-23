@@ -304,6 +304,7 @@ static int target_mprotect_internal(abi_ulong start, abi_ulong len,
     page_set_flags_tb_reload(start, start + len, page_flags, true);
 
 #if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    latc_aot_v2_observe_protect(start, len, target_prot);
     if (aot_invalidate) {
         latc_aot_v2_invalidate_range(thread_cpu, start, len,
                                      LATC_AOT_V2_INVALIDATE_PROTECTION);
@@ -856,6 +857,9 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
 #if defined(CONFIG_LATX) && defined(TARGET_X86_64)
     int aot_v2_fd = -1;
     int aot_v2_pe_fd = -1;
+    const int coverage_fd = fd;
+    abi_ulong coverage_len;
+    bool coverage_file_copy = false;
     uint64_t aot_v2_offset = offset;
     uint64_t aot_v2_size = len;
     if (fd >= 0 && !(flags & MAP_ANONYMOUS) &&
@@ -906,6 +910,10 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
         errno = ENOMEM;
         goto fail;
     }
+
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    coverage_len = len;
+#endif
 
 #ifdef MAP_FIXED_NOREPLACE
     /* Check guest mappings before replacing the pre-reserved host range. */
@@ -1096,6 +1104,9 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
                                   -1, 0, 0);
             if (retaddr == -1)
                 goto fail;
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+            coverage_file_copy = true;
+#endif
 
             abi_ulong tmp_start = start;
             abi_ulong tmp_end = end;
@@ -1257,6 +1268,9 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
 
  the_end:
 #if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    latc_aot_v2_observe_map(start, coverage_len, target_prot,
+                           flags & MAP_ANONYMOUS ? -1 : coverage_fd,
+                           aot_v2_offset, coverage_file_copy);
     if (flags & MAP_FIXED) {
         latc_aot_v2_invalidate_range(thread_cpu, start, len,
                                      LATC_AOT_V2_INVALIDATE_MAP_FIXED);
@@ -1464,6 +1478,9 @@ int target_munmap(abi_ulong start, abi_ulong len, int rlimit_as_account)
         }
 #endif
         page_set_flags(start, start + len, 0);
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+        latc_aot_v2_observe_unmap(start, len);
+#endif
 #ifdef TARGET_I386
         guest_vma_name_reset(start, len);
 #endif
@@ -1830,6 +1847,8 @@ mremap_done:
                        prot | PAGE_VALID | PAGE_RESET);
 
 #if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+        latc_aot_v2_observe_remap(old_addr, source_size, new_addr, new_size,
+                                  keep_old, prot);
         latc_aot_v2_note_mremap(thread_cpu, old_addr, source_size,
                                 new_addr, new_size, keep_old);
 #endif

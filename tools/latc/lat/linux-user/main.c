@@ -240,6 +240,9 @@ void fork_start(void)
     start_exclusive();
     mmap_fork_start();
     latc_aot_v2_fork_start();
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    latc_aot_v2_observe_fork_locked();
+#endif
     sigact_fork_start();
     path_fork_start();
     fd_trans_fork_start();
@@ -1804,7 +1807,8 @@ int main(int argc, char **argv, char **envp)
         "LATX_AOT_V2_SESSION_ID", "LATX_AOT_V2_PARTICIPANT_ID",
         "LATX_AOT_V2_SESSION_HEARTBEAT_MS", "LATX_AOT_V2_TRACE_SESSION",
         "LATX_AOT_V2_DEFER_WORKERS", "LATX_AOT_V2_SINGLE_GEN_READ_ONLY",
-        "LATX_AOT_V2_SINGLE_GEN_COLD", NULL,
+        "LATX_AOT_V2_SINGLE_GEN_COLD", "LATX_AOT_V2_COVERAGE_FILE",
+        "LATX_AOT_V2_COVERAGE_PREVIOUS", NULL,
     };
     for (i = 0; lat_internal_environment[i]; i++) {
         (void)envlist_unsetenv(envlist, lat_internal_environment[i]);

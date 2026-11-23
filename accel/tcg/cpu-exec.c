@@ -998,6 +998,11 @@ retry_guest_lookup:
     if (last_tb && tb && !aot_v2) {
         tb_add_jump(last_tb, tb_exit, tb);
     }
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    if (aot_target && !aot_v2 && tb) {
+        latc_aot_v2_observe_miss(pc, cflags);
+    }
+#endif
     return tb;
 }
 

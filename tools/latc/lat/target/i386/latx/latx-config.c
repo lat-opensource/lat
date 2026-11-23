@@ -18,6 +18,9 @@
 #include "translate.h"
 #include "latx-config.h"
 #include "lat-aot-v2.h"
+#ifdef TARGET_X86_64
+#include "latc-aot-v2-runner.h"
+#endif
 #include "syscall-tunnel.h"
 #include "imm-cache.h"
 #if defined(CONFIG_LATX_KZT)
@@ -498,6 +501,11 @@ void latx_fast_jmp_cache_add(CPUState *cs, int h, struct TranslationBlock *tb)
     X86CPU *cpu = X86_CPU(cs);
     CPUX86State *env = &cpu->env;
     FastTB *fast_jmp_cache = (FastTB *)env->tb_jmp_cache_ptr;
+#ifdef TARGET_X86_64
+    LatxAotV2FastTB *aot_cache = env->aot_v2_jmp_cache_ptr;
+    qatomic_set(&aot_cache[h].ordinary_coverage_counter,
+                latc_aot_v2_observe_fast_miss(env, tb->pc, tb_cflags(tb)));
+#endif
     qatomic_set(&fast_jmp_cache[h].ptr, tb->tc.ptr);
     qatomic_set(&fast_jmp_cache[h].pc, tb->pc);
 }
@@ -573,6 +581,7 @@ bool latx_fast_jmp_cache_init(void *env)
     x86env->tb_jmp_cache_ptr = fast_jmp_cache;
     x86env->aot_v2_jmp_cache_ptr = cache->aot_v2_entries;
     x86env->aot_v2_current_context = NULL;
+    x86env->aot_v2_coverage_probe = NULL;
 
     return true;
 }
