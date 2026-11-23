@@ -26,6 +26,7 @@ typedef struct {
     /* File-relative offset of the CIE record and its FDE pointer encoding. */
     uint64_t cie_off;
     uint8_t fde_encoding;
+    bool signal_frame;
 } CieInfo;
 
 typedef struct {
@@ -180,14 +181,13 @@ static const CieInfo *find_cie(const CieVec *cies, uint64_t cie_off)
 }
 
 /*
- * Parse the CIE augmentation string only far enough to learn the FDE pointer
- * encoding ('R'). Other augmentation fields are skipped because call-frame
- * instructions are not needed for CFG function range recovery.
+ * Read the FDE pointer encoding ('R') and signal frame marker ('S').
  */
 static void parse_cie_record(const uint8_t *buf, size_t size, uint64_t rec_off,
                              uint64_t content_off, uint64_t end,
                              CieVec *cies)
 {
+    bool signal_frame = false;
     size_t p = (size_t)content_off + 4;
     if (p >= end) {
         return;
@@ -212,8 +212,16 @@ static void parse_cie_record(const uint8_t *buf, size_t size, uint64_t rec_off,
     uint8_t fde_encoding = DW_EH_PE_absptr;
     if (aug[0] == 'z') {
         uint64_t aug_data_len = read_uleb(buf, size, &p);
+        if (p > end || aug_data_len > end - p) {
+            return;
+        }
         size_t aug_data_end = p + (size_t)aug_data_len;
-        for (const char *c = aug + 1; *c && p < aug_data_end; c++) {
+        for (const char *c = aug + 1; *c; c++) {
+            if (*c == 'S') {
+                signal_frame = true;
+                continue;
+            }
+            if (p >= aug_data_end) break;
             if (*c == 'R') {
                 fde_encoding = buf[p++];
             } else if (*c == 'L') {
@@ -229,12 +237,40 @@ static void parse_cie_record(const uint8_t *buf, size_t size, uint64_t rec_off,
     cie_push(cies, (CieInfo){
         .cie_off = rec_off,
         .fde_encoding = fde_encoding,
+        .signal_frame = signal_frame,
     });
 }
 
 static void synth_name(char *buf, size_t size, uint64_t addr)
 {
     snprintf(buf, size, "sub_%016" PRIx64, addr);
+}
+
+static void load_signal_restorer(const ElfFile *elf, FuncVec *funcs,
+                                 uint64_t start, uint64_t range,
+                                 unsigned shndx)
+{
+    /* The x86-64 Linux restorer FDE can start at entry - 1 for unwinders
+     * that look up return_address - 1. That byte may be inside padding. */
+    static const uint8_t rt_sigreturn[] = {
+        0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05,
+    };
+    uint64_t offset;
+    if (elf->eh->e_machine != EM_X86_64 ||
+        range < 1 + sizeof(rt_sigreturn) ||
+        !elf_function_file_offset(elf, start + 1, sizeof(rt_sigreturn),
+                                  shndx, &offset) ||
+        memcmp(elf->data + offset, rt_sigreturn, sizeof(rt_sigreturn))) {
+        return;
+    }
+    char name[40];
+    synth_name(name, sizeof(name), start + 1);
+    func_push(funcs, (FuncSym){
+        .name = xstrdup(name),
+        .addr = start + 1,
+        .size = sizeof(rt_sigreturn),
+        .shndx = shndx,
+    });
 }
 
 static void dedup_functions(FuncVec *funcs)
@@ -605,6 +641,10 @@ static void load_functions_from_eh_frame(const ElfFile *elf, FuncVec *funcs)
                             .size = range,
                             .shndx = shndx,
                         });
+                        if (cie->signal_frame) {
+                            load_signal_restorer(elf, funcs, start, range,
+                                                 shndx);
+                        }
                     }
                 }
             }
