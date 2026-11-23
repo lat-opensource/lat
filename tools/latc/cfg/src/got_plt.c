@@ -1,6 +1,13 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include "got_plt.h"
+
+/* The imported runner ELF header lacks the GNU symbol type. */
+#ifndef STT_GNU_IFUNC
+#define STT_GNU_IFUNC 10
+#endif
 
 #include "common.h"
 
@@ -62,9 +69,12 @@ static int cmp_plt(const void *a, const void *b)
 static const Elf64_Shdr *find_section_by_name(const GotPltElf *elf,
                                               const char *name)
 {
+    const Elf64_Shdr *strings = &elf->sh[elf->eh->e_shstrndx];
+    size_t len = strlen(name) + 1;
     for (unsigned i = 0; i < elf->eh->e_shnum; i++) {
-        const char *secname = elf->shstr + elf->sh[i].sh_name;
-        if (strcmp(secname, name) == 0) {
+        uint32_t offset = elf->sh[i].sh_name;
+        if (range_ok(strings->sh_size, offset, len) &&
+            !memcmp(elf->shstr + offset, name, len)) {
             return &elf->sh[i];
         }
     }
@@ -100,7 +110,7 @@ static char *find_symbol_name_at(const GotPltElf *elf, uint64_t addr)
                 continue;
             }
             const char *name = strtab + sym->st_name;
-            if (!*name) {
+            if (!*name || !memchr(name, 0, strsec->sh_size - sym->st_name)) {
                 continue;
             }
 
@@ -200,7 +210,7 @@ void gotplt_load_symbols(const GotPltElf *elf, GotPltSymVec *got)
                 continue;
             }
             const char *name = strtab + sym->st_name;
-            if (!*name) {
+            if (!*name || !memchr(name, 0, strsec->sh_size - sym->st_name)) {
                 continue;
             }
 
@@ -227,7 +237,8 @@ void gotplt_load_symbols(const GotPltElf *elf, GotPltSymVec *got)
 void gotplt_load_plt_entries(const GotPltElf *elf, GotPltEntryVec *plt)
 {
     const Elf64_Shdr *sec = find_section_by_name(elf, ".plt");
-    if (!sec || !range_ok(elf->size, sec->sh_offset, sec->sh_size)) {
+    if (!sec || !(sec->sh_flags & SHF_EXECINSTR) ||
+        !range_ok(elf->size, sec->sh_offset, sec->sh_size)) {
         return;
     }
 

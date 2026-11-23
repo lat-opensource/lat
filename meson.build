@@ -631,6 +631,7 @@ if 'CONFIG_LATX' in config_host
       'tools/latc/cfg/src/common.c',
       'tools/latc/cfg/src/elf_image.c',
       'tools/latc/cfg/src/function_symbols.c',
+      'tools/latc/cfg/src/got_plt.c',
       'tools/latc/cfg/src/ijmp_resolve.c',
       'tools/latc/cfg/src/cfg_decoder.c',
       'tools/latc/cfg/src/cfg_return_proof.c',

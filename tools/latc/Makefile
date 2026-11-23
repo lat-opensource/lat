@@ -28,6 +28,7 @@ CFG_SRC := \
 	cfg/src/common.c \
 	cfg/src/elf_image.c \
 	cfg/src/function_symbols.c \
+	cfg/src/got_plt.c \
 	cfg/src/ijmp_resolve.c \
 	cfg/src/cfg_decoder.c \
 	cfg/src/cfg_return_proof.c \
@@ -465,6 +466,7 @@ $(BUILD)/tests/test-native-migration-v12 \
 	fi
 	$(BUILD)/tests/test-elf-pointer
 	python3 tests/test-relro-entry.py $(BUILD)/latc
+	python3 tests/test-noreturn-gap.py $(BUILD)/latc
 	@if test -n "$(CFI_ENTRY_GUEST)"; then \
 	  python3 tests/test-cfi-static.py $(BUILD)/latc "$(CFI_ENTRY_GUEST)"; \
 	fi

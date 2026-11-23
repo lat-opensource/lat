@@ -31,6 +31,7 @@ static void compare_cfg(const CfgProgram *a, const CfgProgram *b)
         SAME(tbs[i].start); SAME(tbs[i].end); SAME(tbs[i].terminator_pc);
         SAME(tbs[i].first_edge); SAME(tbs[i].edge_count); SAME(tbs[i].terminator);
         SAME(tbs[i].selected); SAME(tbs[i].observed); SAME(tbs[i].semantic_flags);
+        SAME(tbs[i].noreturn_call);
     }
     for (size_t i = 0; i < a->edge_count; i++) {
         SAME(edges[i].from); SAME(edges[i].to); SAME(edges[i].kind);

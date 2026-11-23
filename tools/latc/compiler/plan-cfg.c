@@ -15,9 +15,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* Version 1: fixed little-endian header, then tables in this order. */
+/* Version 2: fixed little-endian header, then tables in this order. */
 enum {
-    CFG_VERSION = 1, CFG_HEADER_BYTES = 304,
+    CFG_VERSION = 2, CFG_HEADER_BYTES = 304,
     CFG_FUNCTION_BYTES = 48, CFG_TB_BYTES = 48, CFG_EDGE_BYTES = 24,
     CFG_RANGE_BYTES = 16, CFG_INBOUND_BYTES = 16,
     CFG_OPTIONS = 16, CFG_PAYLOAD_BYTES = 24, CFG_COUNTS = 32,
@@ -164,7 +164,8 @@ static int write_tables(FILE *file, GChecksum *sha, const CfgProgram *cfg)
         put64(data + 24, tb->first_edge);
         put64(data + 32, tb->edge_count);
         put32(data + 40, tb->semantic_flags);
-        put32(data + 44, tb->terminator | (tb->selected << 8) | (tb->observed << 9));
+        put32(data + 44, tb->terminator | (tb->selected << 8) |
+              (tb->observed << 9) | (tb->noreturn_call << 10));
         if (write_record(file, sha, data, CFG_TB_BYTES)) return -1;
     }
     for (size_t i = 0; i < cfg->edge_count; i++) {
@@ -302,12 +303,14 @@ static bool read_tables(const uint8_t *data, const uint64_t count[COUNT_FIELDS],
         uint32_t semantic = get32(data + 40), state = get32(data + 44);
         if (!bounded_span(first, n, count[EDGES]) || start >= end ||
             terminal < start || terminal >= end || (state & 0xff) > CFG_TB_STOP ||
-            (state & ~0x3ffu) ||
+            (state & ~0x7ffu) ||
+            ((state & 0x400) && (state & 0xff) != CFG_TB_CALL) ||
             (semantic & ~(CFG_TB_CODE64 | CFG_TB_PARALLEL | CFG_TB_BOUNDED))) return false;
         cfg->tbs[i] = (CfgTb) {
             .start = start, .end = end, .terminator_pc = terminal,
             .terminator = state & 0xff, .semantic_flags = semantic,
             .selected = !!(state & 0x100), .observed = !!(state & 0x200),
+            .noreturn_call = !!(state & 0x400),
             .first_edge = first, .edge_count = n,
         };
     }

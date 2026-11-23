@@ -12,6 +12,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <glib.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +28,7 @@ typedef struct {
     InsnVec insns;
     AddrVec insn_addrs;
     uint8_t *insn_bitmap;
+    uint64_t noreturn_gap;
 } DecodedFunction;
 typedef struct {
     bool found;
@@ -290,11 +292,46 @@ static bool insn_can_fall_through(InsnKind kind)
            kind == INSN_SYSCALL;
 }
 
+typedef struct {
+    GotPltSymVec symbols;
+    GotPltEntryVec entries;
+    bool loaded;
+} PltLookup;
+
+static bool is_stack_failure_call(const ElfFile *elf, PltLookup *lookup,
+                                  const Insn *call)
+{
+    if (call->kind != INSN_CALL || !call->has_target) return false;
+    if (!lookup->loaded) {
+        GotPltElf view = elf_gotplt_view(elf);
+        gotplt_load_plt_entries(&view, &lookup->entries);
+        if (lookup->entries.n) gotplt_load_symbols(&view, &lookup->symbols);
+        lookup->loaded = true;
+    }
+    const GotPltEntry *entry = gotplt_lookup_plt(&lookup->entries, call->target);
+    const GotPltSym *sym = entry ?
+        gotplt_lookup_symbol(&lookup->symbols, entry->got_offset) : NULL;
+    return sym && sym->kind == GOTPLT_SYM_EXTERNAL &&
+           !strcmp(sym->name, "__stack_chk_fail");
+}
+
+static bool starts_long_alignment_gap(const uint8_t *buf, size_t size,
+                                      uint64_t address)
+{
+    /* Restrict the correction to a padded separation, not short gaps or
+     * a possible continuation at the first decoded instruction. */
+    if (size <= 15 || (buf[0] != 0x0f && buf[0] != 0x66)) return false;
+    Insn first = cfg_decode_insn(buf, size, address, 0);
+    return first.len > 1 && !((address + first.len) & 15) &&
+           cfg_insn_is_nop(buf, first.len);
+}
+
 static int collect_program_insns_and_direct_targets(const ElfFile *elf,
                                                     FuncVec *funcs,
                                                     DecodedFunction *decoded,
                                                     AddrVec *insn_addrs,
-                                                    AddrVec *targets)
+                                                    AddrVec *targets,
+                                                    PltLookup *lookup)
 {
     for (size_t i = 0; i < funcs->n; i++) {
         FuncSym *fn = &funcs->v[i];
@@ -338,6 +375,11 @@ static int collect_program_insns_and_direct_targets(const ElfFile *elf,
                 last->addr + last->len == fn->addr + fn->size &&
                 insn_can_fall_through(last->kind)) {
                 size_t extended_size = (size_t)(next->addr - fn->addr);
+                if (starts_long_alignment_gap(buf + size, extended_size - size,
+                                              fn->addr + size) &&
+                    is_stack_failure_call(elf, lookup, last)) {
+                    function->noreturn_gap = fn->addr + fn->size;
+                }
                 uint8_t *extended_bitmap = realloc(function->insn_bitmap,
                                                    extended_size);
                 if (!extended_bitmap) {
@@ -491,6 +533,7 @@ static int analyze_function(const ElfFile *elf, const FuncVec *funcs,
                 .start = chunk_start,
                 .end = last->addr + last->len,
                 .terminator_pc = last->addr,
+                .noreturn_call = last->kind == INSN_CALL && decoded->noreturn_gap == last->addr + last->len,
                 .semantic_flags = CFG_TB_CODE64,
                 .terminator = term_from_insn(last->kind),
                 .first_edge = out->edge_count,
@@ -505,7 +548,7 @@ static int analyze_function(const ElfFile *elf, const FuncVec *funcs,
             switch (last->kind) {
         case INSN_CALL:
             if (last->has_target) EDGE(CFG_EDGE_CALL, last->target, CFG_EDGE_STATIC);
-            if (next < fn->addr + fn->size)
+            if (next < fn->addr + fn->size && !tb.noreturn_call)
                 EDGE(CFG_EDGE_CALL_RETURN, next, CFG_EDGE_STATIC);
             break;
         case INSN_ICALL:
@@ -646,7 +689,7 @@ static int discover_bounded_pic_roots(const ElfFile *elf,
                                       const IjmpSection *sections,
                                       size_t section_count,
                                       const AddrVec *program_insns, CfgProgram *out,
-                                      size_t *tb_cap)
+                                      size_t *tb_cap, AddrVec *proven_roots)
 {
     AddrVec roots = {0}, existing = {0};
     ElfPointerIndex *pointers = elf_pointer_index_new(elf);
@@ -767,12 +810,94 @@ static int discover_bounded_pic_roots(const ElfFile *elf,
             goto done;
         }
     }
+    if (proven_roots) {
+        *proven_roots = roots;
+        roots = (AddrVec){0};
+    }
     rc = 0;
 done:
     elf_pointer_index_free(pointers);
     free(roots.v);
     free(existing.v);
     return rc;
+}
+
+/* A terminal stack-failure call does not make the alignment gap executable.
+ * Keep a decoded gap TB when an independent root or control-flow edge reaches
+ * it, including code that calls or branches to other TBs in the same gap. */
+static void mark_gap_tb(GHashTable *gaps, bool *unrooted, GArray *queue,
+                        uint64_t pc)
+{
+    uintptr_t slot = (uintptr_t)g_hash_table_lookup(gaps, &pc);
+    if (slot && unrooted[slot - 1]) {
+        size_t i = slot - 1;
+        unrooted[i] = false;
+        g_array_append_val(queue, i);
+    }
+}
+
+static void follow_gap_edges(const CfgProgram *p, size_t i, GHashTable *gaps,
+                             bool *unrooted, GArray *queue)
+{
+    const CfgTb *tb = &p->tbs[i];
+    for (size_t j = 0; j < tb->edge_count; j++) {
+        const CfgProgramEdge *edge = &p->edges[tb->first_edge + j];
+        if (edge->resolution == CFG_EDGE_STATIC) {
+            mark_gap_tb(gaps, unrooted, queue, edge->to);
+        }
+    }
+}
+
+static void prune_noreturn_gaps(CfgProgram *p, const AddrVec *candidates,
+                               const AddrVec *proven_roots)
+{
+    if (!candidates->n) return;
+    GHashTable *gaps = g_hash_table_new(g_int64_hash, g_int64_equal);
+    bool *unrooted = g_new0(bool, p->tb_count);
+    GArray *queue = g_array_new(false, false, sizeof(size_t));
+    for (size_t j = 0; j < candidates->n; j++) {
+        size_t i = candidates->v[j];
+        g_hash_table_insert(gaps, &p->tbs[i].start, (gpointer)(uintptr_t)(i + 1));
+        unrooted[i] = true;
+    }
+    for (size_t i = 0; i < p->tb_count; i++) {
+        if (!unrooted[i]) {
+            mark_gap_tb(gaps, unrooted, queue, p->tbs[i].start);
+            follow_gap_edges(p, i, gaps, unrooted, queue);
+        }
+    }
+    for (size_t i = 0; i < proven_roots->n; i++) {
+        mark_gap_tb(gaps, unrooted, queue, proven_roots->v[i]);
+    }
+    for (size_t j = 0; j < queue->len; j++) {
+        follow_gap_edges(p, g_array_index(queue, size_t, j), gaps, unrooted, queue);
+    }
+    g_array_free(queue, true);
+    g_hash_table_destroy(gaps);
+
+    size_t out = 0, edges = 0, fn_at = 0, dropped = 0;
+    for (size_t i = 0; i < p->tb_count; i++) {
+        while (fn_at < p->function_count && p->functions[fn_at].first_tb <= i) {
+            p->functions[fn_at++].first_tb -= dropped;
+        }
+        if (unrooted[i]) {
+            p->functions[fn_at - 1].tb_count--;
+            dropped++;
+            continue;
+        }
+        CfgTb tb = p->tbs[i];
+        if (tb.edge_count) {
+            memmove(&p->edges[edges], &p->edges[tb.first_edge],
+                    tb.edge_count * sizeof(*p->edges));
+        }
+        tb.first_edge = edges;
+        edges += tb.edge_count;
+        p->tbs[out++] = tb;
+    }
+    while (fn_at < p->function_count) p->functions[fn_at++].first_tb -= dropped;
+    p->tb_count = out;
+    p->edge_count = edges;
+    g_free(unrooted);
 }
 
 static int load_exec_ranges(const ElfFile *elf, CfgProgram *program)
@@ -867,6 +992,8 @@ int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
     ElfFile elf = {0};
     FuncVec funcs = {0};
     AddrVec program_insns = {0}, direct_targets = {0};
+    AddrVec gap_candidates = {0}, proven_roots = {0};
+    PltLookup plt = {0};
     DecodedFunction *decoded = NULL;
     IjmpSection *sections = NULL;
     const char *source = NULL;
@@ -888,7 +1015,7 @@ int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
     decoded = calloc(funcs.n, sizeof(*decoded));
     if (!decoded && funcs.n) goto out;
     if (collect_program_insns_and_direct_targets(
-            &elf, &funcs, decoded, &program_insns, &direct_targets)) goto out;
+            &elf, &funcs, decoded, &program_insns, &direct_targets, &plt)) goto out;
     decode_us = cfg_phase_elapsed(&phase);
     if (collect_inbound(&elf, &funcs, decoded, program)) {
         goto out;
@@ -913,6 +1040,15 @@ int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
                                   program, &tb_cap, &edge_cap, &fn);
         if (ar < 0) { free(fn.name); goto out; }
         if (ar > 0) { free(fn.name); continue; }
+        if (decoded[i].noreturn_gap) {
+            for (size_t j = fn.first_tb; j < fn.first_tb + fn.tb_count; j++) {
+                if (program->tbs[j].start >= decoded[i].noreturn_gap &&
+                    !addr_push(&gap_candidates, j)) {
+                    free(fn.name);
+                    goto out;
+                }
+            }
+        }
         if (fn.status == CFG_FUNCTION_OPEN) program->open_function_count++;
         if (fn.status == CFG_FUNCTION_ERROR) program->error_function_count++;
         if (!push_function(program, &function_cap, fn)) { free(fn.name); goto out; }
@@ -920,9 +1056,11 @@ int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
     functions_us = cfg_phase_elapsed(&phase);
     if ((!options || options->resolve_jump_tables) &&
         discover_bounded_pic_roots(&elf, sections, section_count, &program_insns,
-                                   program, &tb_cap)) {
+                                   program, &tb_cap,
+                                   gap_candidates.n ? &proven_roots : NULL)) {
         goto out;
     }
+    prune_noreturn_gaps(program, &gap_candidates, &proven_roots);
     roots_us = cfg_phase_elapsed(&phase);
     rc = 0;
 out:
@@ -936,6 +1074,10 @@ out:
     free(decoded);
     free(program_insns.v);
     free(direct_targets.v);
+    free(gap_candidates.v);
+    free(proven_roots.v);
+    gotplt_free_symbols(&plt.symbols);
+    free(plt.entries.v);
     free(sections);
     funcs_free(&funcs);
     elf_free(&elf);

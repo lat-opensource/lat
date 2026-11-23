@@ -548,6 +548,12 @@ bool cfg_insn_valid(const uint8_t *buf, size_t size)
                           decoder->insn) && decoder->insn->size == size;
 }
 
+bool cfg_insn_is_nop(const uint8_t *buf, size_t size)
+{
+    return cfg_insn_valid(buf, size) &&
+           get_capability_decoder()->insn->id == X86_INS_NOP;
+}
+
 /* No current LAT build implements AVX-512. Only positively decoded forms are
  * excluded; an unknown encoding remains a translation/validation error. */
 bool cfg_insn_requires_avx512(const uint8_t *buf, size_t size)

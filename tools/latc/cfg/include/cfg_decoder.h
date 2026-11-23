@@ -44,6 +44,7 @@ Insn cfg_decode_insn(const uint8_t *buf, size_t size, uint64_t base,
 const char *cfg_insn_kind_name(InsnKind kind);
 bool cfg_is_legacy_prefix(uint8_t b);
 bool cfg_insn_valid(const uint8_t *buf, size_t size);
+bool cfg_insn_is_nop(const uint8_t *buf, size_t size);
 bool cfg_insn_requires_avx512(const uint8_t *buf, size_t size);
 
 /* Architectural encoding order: AX,CX,DX,BX,SP,BP,SI,DI,R8..R15. All

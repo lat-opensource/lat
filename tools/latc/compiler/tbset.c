@@ -712,6 +712,7 @@ struct LatcTbClosure {
     IjmpSection *sections;
     size_t section_count;
     GHashTable *seen;
+    GHashTable *noreturn_calls;
     GArray *pending;
     guint next_node;
     uint64_t targets[IJMP_MAX_TARGETS + 2];
@@ -725,6 +726,7 @@ void latc_tb_closure_free(LatcTbClosure *closure)
     if (closure) {
         g_array_free(closure->pending, TRUE);
         g_hash_table_destroy(closure->seen);
+        g_clear_pointer(&closure->noreturn_calls, g_hash_table_destroy);
         free(closure->sections);
         elf_free(&closure->elf);
         g_free(closure);
@@ -748,6 +750,15 @@ LatcTbClosure *latc_tb_closure_new(const char *path, const CfgProgram *program,
     closure->pending = g_array_new(FALSE, FALSE, sizeof(uint64_t));
     for (size_t i = 0; i < program->tb_count; i++) {
         const CfgTb *tb = &program->tbs[i];
+        if (tb->noreturn_call) {
+            if (!closure->noreturn_calls) {
+                closure->noreturn_calls = g_hash_table_new_full(
+                    g_int64_hash, g_int64_equal, g_free, NULL);
+            }
+            uint64_t *call = g_new(uint64_t, 1);
+            *call = tb->terminator_pc;
+            g_hash_table_add(closure->noreturn_calls, call);
+        }
         if (tb->selected && (tb->semantic_flags & CFG_TB_PARALLEL) &&
             !g_hash_table_contains(closure->seen, &tb->start)) {
             if (closure->pending->len == G_MAXUINT) {
@@ -800,7 +811,9 @@ static void closure_scan_node(LatcTbClosure *closure, uint64_t pc)
     if (insn.has_target) {
         targets[count++] = insn.target;
     }
-    if (insn.kind == INSN_NORMAL || insn.kind == INSN_CALL ||
+    bool returning_call = insn.kind == INSN_CALL && (!closure->noreturn_calls ||
+        !g_hash_table_contains(closure->noreturn_calls, &insn.addr));
+    if (insn.kind == INSN_NORMAL || returning_call ||
         insn.kind == INSN_ICALL || insn.kind == INSN_JCC ||
         insn.kind == INSN_SYSCALL) {
         targets[count++] = pc + cursor;

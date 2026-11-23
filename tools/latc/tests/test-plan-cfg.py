@@ -77,17 +77,19 @@ def main():
         first_edge = first_tb + tbs * 48
         first_inbound = first_edge + edges * 24 + ranges * 16
         mutations = {
-            'version': (8, '<I', 2), 'build': (208, '<B', ord('x')),
+            'version': (8, '<I', 1), 'build': (208, '<B', ord('x')),
             'source': (112, '<B', payload[112] ^ 1), 'tbset': (144, '<B', payload[144] ^ 1),
             'config': (176, '<B', payload[176] ^ 1), 'options': (16, '<I', 0),
             'count': (32 + 8, '<Q', (1 << 64) - 1),
             'function-index': (304 + 16, '<Q', tbs + 1),
             'tb-index': (first_tb + 24, '<Q', edges + 1),
+            'noreturn-on-noncall': (first_tb + 44, '<I', 0x400),
             'edge-owner': (first_edge, '<Q', 0),
             'inbound-order': (first_inbound + 8, '<Q', (1 << 64) - 1),
             'name-index': (304 + 32, '<Q', len(payload)),
         }
-        graph_errors = {'function-index', 'tb-index', 'edge-owner', 'inbound-order', 'name-index'}
+        graph_errors = {'function-index', 'tb-index', 'noreturn-on-noncall',
+                        'edge-owner', 'inbound-order', 'name-index'}
         for name, (offset, fmt, value) in mutations.items():
             broken = bytearray(payload)
             struct.pack_into(fmt, broken, offset, value)

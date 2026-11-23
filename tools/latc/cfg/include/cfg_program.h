@@ -62,6 +62,7 @@ typedef struct {
     uint64_t terminator_pc;
     bool selected;
     bool observed;
+    bool noreturn_call;
     uint32_t semantic_flags;
     CfgTbTerm terminator;
     size_t first_edge;
