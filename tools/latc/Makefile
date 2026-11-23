@@ -472,6 +472,7 @@ $(BUILD)/tests/test-native-migration-v12 \
 	$(BUILD)/tests/test-elf-pointer
 	python3 tests/test-relro-entry.py $(BUILD)/latc
 	python3 tests/test-signal-restorer-entry.py $(BUILD)/latc
+	python3 tests/test-ibt-lazy-plt.py $(BUILD)/latc
 	python3 tests/test-noreturn-gap.py $(BUILD)/latc
 	@if test -n "$(CFI_ENTRY_GUEST)"; then \
 	  python3 tests/test-cfi-static.py $(BUILD)/latc "$(CFI_ENTRY_GUEST)"; \

@@ -60,6 +60,9 @@ IjmpSection *elf_build_ijmp_sections(const ElfFile *elf, size_t *count_out);
 typedef struct ElfPointerIndex ElfPointerIndex;
 /* NULL means unsupported/ambiguous loader metadata, not an empty index. */
 ElfPointerIndex *elf_pointer_index_new(const ElfFile *elf);
+/* File-backed IBT lazy PLT entries, proven by their loader-owned slots. */
+size_t elf_collect_ibt_lazy_plt(const ElfPointerIndex *index, uint64_t **roots);
+
 void elf_pointer_index_free(ElfPointerIndex *index);
 bool elf_read_immutable_pointer(const void *index, uint64_t slot,
                                  uint64_t *target);

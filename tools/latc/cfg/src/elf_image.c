@@ -224,6 +224,7 @@ IjmpSection *elf_build_ijmp_sections(const ElfFile *elf, size_t *count_out)
 typedef struct {
     Elf64_Rela relocation;
     unsigned width;
+    uint32_t plt_ordinal;
 } PointerRelocation;
 
 struct ElfPointerIndex {
@@ -291,11 +292,12 @@ static int compare_pointer_relocation(const void *a, const void *b)
 }
 
 static bool index_rela_table(ElfPointerIndex *index, uint64_t address,
-                              uint64_t size)
+                              uint64_t size, bool is_plt)
 {
     if (!size) return true;
     uint64_t offset;
     if (size % sizeof(Elf64_Rela) ||
+        (is_plt && size / sizeof(Elf64_Rela) > UINT32_MAX) ||
         !pointer_mapping(index, address, size, &offset)) return false;
     bool section_match = false;
     const ElfFile *elf = index->elf;
@@ -313,7 +315,12 @@ static bool index_rela_table(ElfPointerIndex *index, uint64_t address,
         unsigned width = relocation_width(ELF64_R_TYPE(rela.r_info));
         if (width == UINT32_MAX || (width && rela.r_offset > UINT64_MAX - (width - 1)))
             return false;
-        if (width) index->relocations[index->count++] = (PointerRelocation){rela, width};
+        if (width) {
+            index->relocations[index->count++] = (PointerRelocation){
+                .relocation = rela, .width = width,
+                .plt_ordinal = is_plt ? off / sizeof(Elf64_Rela) : UINT32_MAX,
+            };
+        }
     }
     return true;
 }
@@ -391,8 +398,8 @@ ElfPointerIndex *elf_pointer_index_new(const ElfFile *elf)
                       values[PLTRELSZ] / sizeof(Elf64_Rela);
     if (capacity > SIZE_MAX / sizeof(*index->relocations)) goto unsupported;
     index->relocations = xmalloc((capacity ? capacity : 1) * sizeof(*index->relocations));
-    if (!index_rela_table(index, values[RELA], values[RELASZ]) ||
-        !index_rela_table(index, values[JMPREL], values[PLTRELSZ])) goto unsupported;
+    if (!index_rela_table(index, values[RELA], values[RELASZ], false) ||
+        !index_rela_table(index, values[JMPREL], values[PLTRELSZ], true)) goto unsupported;
     qsort(index->relocations, index->count, sizeof(*index->relocations),
            compare_pointer_relocation);
     return index;
@@ -454,6 +461,82 @@ static size_t first_possible_relocation(const ElfPointerIndex *index,
     }
     return lo;
 }
+
+static const uint8_t *mapped_plt_code(const ElfPointerIndex *index,
+                                      const Elf64_Shdr *section)
+{
+    uint64_t offset;
+    if (!section || section->sh_type != SHT_PROGBITS ||
+        (section->sh_flags & (SHF_ALLOC | SHF_EXECINSTR | SHF_WRITE)) !=
+        (SHF_ALLOC | SHF_EXECINSTR) ||
+        section->sh_size % 16 || (section->sh_entsize && section->sh_entsize != 16)) {
+        return NULL;
+    }
+    const Elf64_Phdr *mapping = pointer_mapping(index, section->sh_addr,
+                                                section->sh_size, &offset);
+    return mapping && (mapping->p_flags & (PF_X | PF_W)) == PF_X &&
+           offset == section->sh_offset ? index->elf->data + offset : NULL;
+}
+
+static bool read_lazy_plt_slot(const ElfPointerIndex *index, uint64_t slot,
+                               uint64_t *target, uint32_t *ordinal)
+{
+    uint64_t offset;
+    if ((slot & 7) || slot > UINT64_MAX - 7 ||
+        overlaps(slot, 8, index->dynamic_address, index->dynamic_size) ||
+        (index->has_pltgot && overlaps(slot, 8, index->pltgot, 24))) return false;
+    const Elf64_Phdr *mapping = pointer_mapping(index, slot, 8, &offset);
+    if (!mapping || (mapping->p_flags & (PF_W | PF_X)) != PF_W) return false;
+    const PointerRelocation *jump = NULL;
+    for (size_t i = first_possible_relocation(index, slot); i < index->count; i++) {
+        const PointerRelocation *r = &index->relocations[i];
+        if (r->relocation.r_offset > slot + 7) break;
+        if (!overlaps(slot, 8, r->relocation.r_offset, r->width)) continue;
+        if (jump || r->relocation.r_offset != slot || r->plt_ordinal == UINT32_MAX ||
+            ELF64_R_TYPE(r->relocation.r_info) != R_X86_64_JUMP_SLOT) return false;
+        jump = r;
+    }
+    if (!jump) return false;
+    *target = rd64(index->elf->data + offset);
+    *ordinal = jump->plt_ordinal;
+    return true;
+}
+
+size_t elf_collect_ibt_lazy_plt(const ElfPointerIndex *index, uint64_t **roots)
+{
+    *roots = NULL;
+    if (!index || index->elf->eh->e_machine != EM_X86_64) return 0;
+    const ElfFile *elf = index->elf;
+    const Elf64_Shdr *plt = elf_find_section_by_name(elf, ".plt", NULL);
+    const Elf64_Shdr *sec = elf_find_section_by_name(elf, ".plt.sec", NULL);
+    const uint8_t *calls = mapped_plt_code(index, sec);
+    const uint8_t *lazy = mapped_plt_code(index, plt);
+    if (!calls || !lazy) return 0;
+
+    static const uint8_t endbr64[] = {0xf3, 0x0f, 0x1e, 0xfa};
+    size_t count = 0;
+    *roots = xmalloc(sec->sh_size / 16 * sizeof(**roots));
+    for (uint64_t off = 0; off < sec->sh_size; off += 16) {
+        const uint8_t *call = calls + off;
+        if (memcmp(call, endbr64, sizeof(endbr64)) ||
+            call[4] != 0xff || call[5] != 0x25) continue;
+        uint64_t slot = sec->sh_addr + off + 10 + rd_i32(call + 6);
+        uint64_t target;
+        uint32_t ordinal;
+        if (!read_lazy_plt_slot(index, slot, &target, &ordinal) ||
+            !contains(plt->sh_addr, plt->sh_size, target, 16)) continue;
+        uint64_t entry = target - plt->sh_addr;
+        if (entry < 16 || entry % 16) continue;
+        const uint8_t *code = lazy + entry;
+        /* The stub must push this slot's relocation index and jump to PLT0. */
+        if (memcmp(code, endbr64, sizeof(endbr64)) ||
+            code[4] != 0x68 || rd32(code + 5) != ordinal || code[9] != 0xe9 ||
+            target + 14 + rd_i32(code + 10) != plt->sh_addr) continue;
+        (*roots)[count++] = target;
+    }
+    return count;
+}
+
 
 bool elf_read_immutable_byte(const void *data, uint64_t address, uint8_t *value)
 {

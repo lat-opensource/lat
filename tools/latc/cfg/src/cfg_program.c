@@ -693,6 +693,7 @@ static int discover_bounded_pic_roots(const ElfFile *elf,
 {
     AddrVec roots = {0}, existing = {0};
     ElfPointerIndex *pointers = elf_pointer_index_new(elf);
+    roots.cap = roots.n = elf_collect_ibt_lazy_plt(pointers, &roots.v);
     ReturnCode return_code = {elf, pointers};
     CfgReturnContext returns = {.read_code = return_proof_code, .data = &return_code,
                                 .instruction_budget = 512, .call_depth = 4};
