@@ -467,6 +467,8 @@ static aot_segment *find_seg(target_ulong target_seg_begin,
 static inline int create_aot_tb(aot_tb *curr_aot_tb, TranslationBlock *tb, 
         aot_segment *curr_seg, aot_segment *p_segments)
 {
+    /* Standalone TBs have no TU search data; the output record is not zeroed. */
+    curr_aot_tb->tu_search_addr_offset = 0;
 #ifdef CONFIG_LATX_TU
     curr_aot_tb->tu_id = tb->s_data->tu_id;
     curr_aot_tb->offset_in_tu = tb->s_data->offset_in_tu;

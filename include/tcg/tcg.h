@@ -708,7 +708,12 @@ struct TCGContext {
        It does not take into account fixed registers */
     TCGTemp *reg_to_temp[TCG_TARGET_NB_REGS];
 
+#ifdef CONFIG_LATX
+    /* LATX helper expansions can generate more than 64 KiB in one TB. */
+    uint32_t gen_insn_end_off[TCG_MAX_INSNS];
+#else
     uint16_t gen_insn_end_off[TCG_MAX_INSNS];
+#endif
     target_ulong gen_insn_data[TCG_MAX_INSNS][TARGET_INSN_START_WORDS];
 
     /* Exit to translator on overflow. */

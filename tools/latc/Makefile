@@ -37,6 +37,7 @@ CFG_OBJ := $(CFG_SRC:%.c=$(BUILD)/%.o)
 CAPSTONE_OBJ := $(CAPSTONE_SRC:%.c=$(BUILD)/capstone/%.o)
 FORMAT_OBJ := $(BUILD)/format/bundle.o
 
+.PHONY: test-aot-v2-long-host-tb
 .PHONY: all clean test test-native test-native-shell test-native-long-tb \
 	 test-native-config-replay test-native-tu-config test-native-config-plan test-native-constants \
 	 test-native-tu-extract \
@@ -275,6 +276,10 @@ $(BUILD)/tests/x86-entry-regs42: tests/x86-entry-regs42.S
 	$(CC) -nostdlib -static -no-pie -Wl,--build-id=none -o $@ $<
 
 $(BUILD)/tests/x86-long-tb-exit42: tests/x86-long-tb-exit42.S
+	@mkdir -p $(dir $@)
+	$(X86_CC) -nostdlib -static -no-pie -Wl,--build-id=none -o $@ $<
+
+$(BUILD)/tests/x86-long-host-tb-exit42: tests/x86-long-host-tb-exit42.S
 	@mkdir -p $(dir $@)
 	$(X86_CC) -nostdlib -static -no-pie -Wl,--build-id=none -o $@ $<
 
@@ -1469,6 +1474,12 @@ test-native-long-tb: all $(BUILD)/tests/x86-long-tb-exit42
 	  { echo "usage: make test-native-long-tb RUNNER=/path/to/runner"; exit 2; }
 	sh tests/test-native-long-tb.sh $(BUILD)/latc $(RUNNER) \
 	  $(BUILD)/tests/x86-long-tb-exit42 $(BUILD)/native-long-tb
+
+test-aot-v2-long-host-tb: all $(BUILD)/tests/x86-long-host-tb-exit42
+	@test -n "$(RUNNER)" -a -n "$(AOT_V2_RUNTIME_DIR)" || \
+	  { echo "usage: make $@ RUNNER=/path/to/runner AOT_V2_RUNTIME_DIR=/path/to/lib"; exit 2; }
+	sh tests/test-aot-v2-long-host-tb.sh $(BUILD)/latc $(RUNNER) \
+	  $(AOT_V2_RUNTIME_DIR) $(BUILD)/tests/x86-long-host-tb-exit42 $(BUILD)/aot-v2-long-host-tb
 
 test-aot-native: all
 	@test -n "$(RUNNER)" -a -n "$(X86_GUEST)" || \
