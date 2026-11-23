@@ -304,6 +304,11 @@ static _Atomic uint64_t pe_source_hash_reuses;
 static _Atomic uint64_t pe_source_identity_hits;
 static _Atomic uint64_t native_module_identity_hits;
 static _Atomic uint64_t pe_source_header_rejects;
+static _Atomic uint64_t unattributed_file_dispatch_misses;
+static _Atomic uint64_t anonymous_dispatch_misses;
+static _Atomic uint64_t unknown_dispatch_misses;
+static _Atomic uint64_t coverage_image_id;
+static _Atomic uint64_t coverage_snapshot_sequence;
 static _Atomic uint64_t traced_dispatch_misses;
 static _Atomic int dispatch_miss_tracking = -1;
 static _Atomic uint64_t compiler_submissions;
@@ -913,6 +918,7 @@ static _Atomic uint64_t invalidated_instances;
 static _Atomic uint64_t invalidated_exec_ranges;
 static _Atomic uint64_t revalidated_instances;
 static _Atomic uint64_t revalidation_failures;
+static _Atomic uint64_t revalidation_changed_code;
 
 static void schedule_runtime_tbset_submission(void);
 static _Atomic int submission_channel = -1;
@@ -1143,6 +1149,25 @@ void latc_aot_v2_fork_end(CPUState *cpu, bool child)
     atomic_store_explicit(&pe_source_identity_hits, 0, memory_order_relaxed);
     atomic_store_explicit(&native_module_identity_hits, 0, memory_order_relaxed);
     atomic_store_explicit(&pe_source_header_rejects, 0, memory_order_relaxed);
+    /* Mappings are inherited, but the child's coverage starts at fork. */
+    atomic_store(&direct_targets, 0);
+    atomic_store(&file_dispatch_misses, 0);
+    atomic_store(&nonfile_dispatch_misses, 0);
+    atomic_store(&unattributed_file_dispatch_misses, 0);
+    atomic_store(&anonymous_dispatch_misses, 0);
+    atomic_store(&unknown_dispatch_misses, 0);
+    atomic_store(&coverage_image_id, 0);
+    atomic_store(&coverage_snapshot_sequence, 0);
+    atomic_store(&revalidation_changed_code, 0);
+    atomic_store(&traced_dispatch_misses, 0);
+    for (LatAotV2ModuleStats *stats = atomic_load(&module_stats); stats;
+         stats = stats->next) {
+        atomic_store(&stats->aot_lookups, 0);
+        atomic_store(&stats->jit_fallbacks, 0);
+    }
+    for (unsigned i = 0; i < G_N_ELEMENTS(invalidation_reasons); i++) {
+        atomic_store(&invalidation_reasons[i], 0);
+    }
     submission_thread_started = false;
     memset(&key_retry, 0, sizeof(key_retry));
 #ifdef CONFIG_LATX_FAST_JMPCACHE
@@ -1405,6 +1430,33 @@ static void write_stats_snapshot(void)
     g_free(path);
 }
 
+void latc_aot_v2_report_coverage(bool before_exec)
+{
+    if (!getenv("LATX_AOT_V2_REPORT")) return;
+    uint64_t image = atomic_load(&coverage_image_id);
+    if (!image) {
+        uint64_t now = g_get_monotonic_time();
+        if (atomic_compare_exchange_strong(&coverage_image_id, &image, now)) {
+            image = now;
+        }
+    }
+    uint64_t sequence = atomic_fetch_add(&coverage_snapshot_sequence, 1) + 1;
+    /* Exec success never returns; a later snapshot supersedes a failed exec. */
+    fprintf(stderr, "latx: AOT v2 coverage pid=%ld image=%" PRIu64
+            " sequence=%" PRIu64 " event=%s hits=%" PRIu64
+            " file_misses=%" PRIu64 " unattributed_file_misses=%" PRIu64
+            " anonymous_misses=%" PRIu64 " unknown_misses=%" PRIu64
+            " invalidation_protection=%" PRIu64 " invalidation_code_write=%" PRIu64
+            " revalidation_changed_code=%" PRIu64 "\n",
+            (long)getpid(), image, sequence, before_exec ? "exec-attempt" : "exit",
+            atomic_load(&direct_targets), atomic_load(&file_dispatch_misses),
+            atomic_load(&unattributed_file_dispatch_misses),
+            atomic_load(&anonymous_dispatch_misses), atomic_load(&unknown_dispatch_misses),
+            atomic_load(&invalidation_reasons[LATC_AOT_V2_INVALIDATE_PROTECTION]),
+            atomic_load(&invalidation_reasons[LATC_AOT_V2_INVALIDATE_CODE_WRITE]),
+            atomic_load(&revalidation_changed_code));
+}
+
 void latc_aot_v2_report_stats(void)
 {
     static _Atomic bool reported;
@@ -1437,6 +1489,7 @@ void latc_aot_v2_report_stats(void)
         fprintf(stderr, "latx: AOT v2 bitmap stats pid=%d new_keys=%llu\n", getpid(),
                 (unsigned long long)atomic_load_explicit(&bitmap_commits, memory_order_relaxed));
     }
+    latc_aot_v2_report_coverage(false);
     LatAotRegistryCountsV2 registry_counts = {0};
     if (registry_initialized) {
         pthread_mutex_lock(&elf_tracker_lock);
@@ -2130,30 +2183,42 @@ static void note_dispatch_miss(LatAotV2ModuleStats *stats,
             live_pe_stats = NULL;
         }
     }
-    bool is_pe = live_pe_stats != NULL;
-    if (is_pe) {
+    if (live_pe_stats) {
         atomic_fetch_add(&pe_dispatch_misses, 1);
         trace_generated_file_tb_with_stats(live_pe_stats, guest_pc, cflags);
-    } else if ((stats = non_pe_module_stats_for_pc(guest_pc))) {
-        atomic_fetch_add(&stats->jit_fallbacks, 1);
-        atomic_fetch_add(&file_dispatch_misses, 1);
-        uint64_t source_base = atomic_load_explicit(
-            &stats->source_base, memory_order_acquire);
-        uint64_t rva = guest_pc - source_base;
-        uint32_t semantic_flags = aot_v2_semantic_flags(cflags);
-        uint64_t trace_index = atomic_fetch_add(&traced_dispatch_misses, 1);
-        if (trace_index < 1024 && getenv("LATX_AOT_V2_TRACE_MISSES")) {
-            char source[65];
-            digest_hex(stats->source_sha256, source);
-            fprintf(stderr,
-                    "latx: AOT v2 file miss source=%s rva=0x%llx "
-                    "flags=0x%x guest_pc=0x%llx\n",
-                    source, (unsigned long long)rva,
-                    semantic_flags,
-                    (unsigned long long)guest_pc);
-        }
-    } else {
+        return;
+    }
+    stats = non_pe_module_stats_for_pc(guest_pc);
+    int page = page_get_flags(guest_pc);
+    if ((page & (PAGE_VALID | PAGE_EXEC)) != (PAGE_VALID | PAGE_EXEC)) {
         atomic_fetch_add(&nonfile_dispatch_misses, 1);
+        atomic_fetch_add(&unknown_dispatch_misses, 1);
+        return;
+    }
+    if (page & PAGE_ANON) {
+        atomic_fetch_add(&nonfile_dispatch_misses, 1);
+        atomic_fetch_add(&anonymous_dispatch_misses, 1);
+        return;
+    }
+    atomic_fetch_add(&file_dispatch_misses, 1);
+    if (!stats) {
+        atomic_fetch_add(&unattributed_file_dispatch_misses, 1);
+        return;
+    }
+    atomic_fetch_add(&stats->jit_fallbacks, 1);
+    uint64_t source_base = atomic_load_explicit(&stats->source_base,
+                                                memory_order_acquire);
+    uint64_t rva = guest_pc - source_base;
+    uint32_t semantic_flags = aot_v2_semantic_flags(cflags);
+    uint64_t trace_index = atomic_fetch_add(&traced_dispatch_misses, 1);
+    if (trace_index < 1024 && getenv("LATX_AOT_V2_TRACE_MISSES")) {
+        char source[65];
+        digest_hex(stats->source_sha256, source);
+        fprintf(stderr,
+                "latx: AOT v2 file miss source=%s rva=0x%llx "
+                "flags=0x%x guest_pc=0x%llx\n",
+                source, (unsigned long long)rva, semantic_flags,
+                (unsigned long long)guest_pc);
     }
 }
 
@@ -4680,7 +4745,8 @@ static int register_discovered_module(const LatGuestElfInfoV2 *info,
     return registered ? 1 : 0;
 }
 
-static int mapped_exec_bytes_match(int fd, const LatGuestElfInfoV2 *info)
+static bool mapped_exec_bytes_match(int fd, const LatGuestElfInfoV2 *info,
+                                    bool *changed)
 {
     Elf64_Ehdr header;
     if (pread(fd, &header, sizeof(header), 0) != sizeof(header) ||
@@ -4730,8 +4796,12 @@ static int mapped_exec_bytes_match(int fd, const LatGuestElfInfoV2 *info)
                 (info->initial_exec_reservation && (flags & PAGE_ANON)) ||
                 pread(fd, file_bytes, count, phdr->p_offset + done) !=
                     (ssize_t)count ||
-                !read_mapped_guest_bytes(addr, guest_bytes, count) ||
-                memcmp(guest_bytes, file_bytes, count)) {
+                !read_mapped_guest_bytes(addr, guest_bytes, count)) {
+                matches = 0;
+                break;
+            }
+            if (memcmp(guest_bytes, file_bytes, count)) {
+                if (changed) *changed = true;
                 matches = 0;
                 break;
             }
@@ -4758,7 +4828,7 @@ static int verify_initial_exec_reservation(int fd,
             source->guest_start != info->exec_ranges[0].begin) {
             continue;
         }
-        if (!mapped_exec_bytes_match(fd, info)) {
+        if (!mapped_exec_bytes_match(fd, info, NULL)) {
             break;
         }
         /* Keep the code source when the loader replaces the reservation tail. */
@@ -5397,6 +5467,7 @@ bool latc_aot_v2_revalidate_range(uint64_t guest_start,
         }
         LatGuestElfInfoV2 info;
         char error[256] = {0};
+        bool changed = false;
         if (lat_guest_elf_inspect_mapping_v2(
                 source->fd, source->guest_start, source->mapping_size,
                 source->file_offset, TARGET_PAGE_SIZE, &info,
@@ -5405,7 +5476,10 @@ bool latc_aot_v2_revalidate_range(uint64_t guest_start,
             continue;
         }
         info.initial_exec_reservation |= source->reservation_origin;
-        if (!mapped_exec_bytes_match(source->fd, &info)) {
+        if (!mapped_exec_bytes_match(source->fd, &info, &changed)) {
+            if (changed) {
+                atomic_fetch_add(&revalidation_changed_code, 1);
+            }
             atomic_fetch_add(&revalidation_failures, 1);
             continue;
         }
@@ -6423,9 +6497,6 @@ bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
         latc_aot_v2_note_jit_key(guest_pc, cflags);
         return false;
     }
-    if (stats) {
-        atomic_fetch_add(&stats->aot_lookups, 1);
-    }
 #ifdef CONFIG_LATX_FAST_JMPCACHE
     /* PIE and DSO targets keep using the generation-checked AOT v2 cache. */
     bool legacy_fast_cache =
@@ -6439,7 +6510,6 @@ bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
         qatomic_set(&jump_cache[jump_hash].pc, guest_pc);
     }
 #endif
-    atomic_fetch_add(&direct_targets, 1);
     return true;
 }
 
@@ -6574,6 +6644,12 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
             target->guest_slot_count);
     }
 #endif
+    /* Count successful C dispatches on both the registry and cached paths. */
+    LatAotV2RuntimeInstance *runtime = (void *)instance;
+    if (runtime->stats) {
+        atomic_fetch_add(&runtime->stats->aot_lookups, 1);
+    }
+    atomic_fetch_add(&direct_targets, 1);
     return true;
 }
 

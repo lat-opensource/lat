@@ -604,9 +604,48 @@ static bool return_proof_code(const void *data, uint64_t pc, uint8_t bytes[15],
     return *size != 0;
 }
 
+static bool immutable_transfer_target(const ReturnCode *source, const CfgTb *tb,
+                                      const AddrVec *insns, uint64_t *target)
+{
+    if (tb->terminator != CFG_TB_INDIRECT_CALL &&
+        tb->terminator != CFG_TB_INDIRECT_JUMP) return false;
+
+    uint8_t bytes[15];
+    size_t size;
+    uint64_t pc = tb->terminator_pc;
+    if (tb->end - pc != 6 || !return_proof_code(source, pc, bytes, &size) ||
+        size < 6 || bytes[0] != 0xff ||
+        bytes[1] != (tb->terminator == CFG_TB_INDIRECT_CALL ? 0x15 : 0x25))
+        return false;
+
+    /* Only the prefix-free RIP-relative near transfer is proven here. */
+    uint32_t disp = (uint32_t)bytes[2] | (uint32_t)bytes[3] << 8 |
+                    (uint32_t)bytes[4] << 16 | (uint32_t)bytes[5] << 24;
+    uint64_t slot = tb->end + (int64_t)(int32_t)disp;
+    if (!elf_read_immutable_pointer(source->pointers, slot, target) ||
+        !return_proof_code(source, *target, bytes, &size)) return false;
+
+    Insn first = cfg_decode_insn(bytes, size, *target, 0);
+    if (first.kind == INSN_STOP || !cfg_insn_valid(bytes, first.len))
+        return false;
+
+    /* A relocation is not evidence for an overlapping instruction stream. */
+    size_t at = addr_lower_bound(insns, *target);
+    if (at < insns->n && insns->v[at] == *target) return true;
+    if (at < insns->n && insns->v[at] - *target < first.len) return false;
+    while (at && *target - insns->v[at - 1] < sizeof(bytes)) {
+        uint64_t prev = insns->v[--at];
+        if (!return_proof_code(source, prev, bytes, &size) ||
+            cfg_decode_insn(bytes, size, prev, 0).len > *target - prev)
+            return false;
+    }
+    return true;
+}
+
 static int discover_bounded_pic_roots(const ElfFile *elf,
                                       const IjmpSection *sections,
-                                      size_t section_count, CfgProgram *out,
+                                      size_t section_count,
+                                      const AddrVec *program_insns, CfgProgram *out,
                                       size_t *tb_cap)
 {
     AddrVec roots = {0}, existing = {0};
@@ -626,9 +665,12 @@ static int discover_bounded_pic_roots(const ElfFile *elf,
         .return_context = &returns,
     };
     for (size_t i = 0; i < out->tb_count; i++) {
-        if (!addr_push(&existing, out->tbs[i].start)) {
-            goto done;
-        }
+        const CfgTb *tb = &out->tbs[i];
+        uint64_t target;
+        if (!addr_push(&existing, tb->start) ||
+            (pointers && immutable_transfer_target(&return_code, tb, program_insns,
+                                                    &target) &&
+             !addr_push(&roots, target))) goto done;
     }
     sort_unique(&existing);
     for (unsigned i = 0; i < elf->eh->e_shnum; i++) {
@@ -877,7 +919,7 @@ int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
     }
     functions_us = cfg_phase_elapsed(&phase);
     if ((!options || options->resolve_jump_tables) &&
-        discover_bounded_pic_roots(&elf, sections, section_count,
+        discover_bounded_pic_roots(&elf, sections, section_count, &program_insns,
                                    program, &tb_cap)) {
         goto out;
     }

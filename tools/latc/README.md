@@ -982,6 +982,38 @@ returns. A later runtime submission uses the same union-and-incremental-publish
 path, so dynamically discovered TBs extend the static base instead of replacing
 it.
 
+For an offline single-generation cache, use a separate empty cache with the
+default single-generation daemon. Query the installed runner for its effective
+configuration without executing guest code, then pass that snapshot to the
+precompile client:
+
+```sh
+LATX_AOT=0 LATX_AOT_V2=1 LATX_AOT_V2_AUTOSTART=0 \
+  latx-x86_64 --latc-translation-config-single \
+  --latc-translation-config-out "$work/effective.bin" \
+  -L "$rootfs" "$rootfs/opt/app/app"
+latcd --precompile --socket "$socket" --x86-rootfs "$rootfs" \
+  --translation-config "$work/effective.bin" /opt/app/app
+```
+
+Use the target runner's configuration and matching build of `latc` and `latcd`.
+The client seals the configuration and uses it for both static enumeration and
+submission. It submits no runtime keys. Add each known dynamically loaded DSO
+as a separate guest path using the same snapshot. Publication is per ELF, so
+a failure leaves previously published entries intact, and clients should check
+the precompile exit status before treating the dependency set as complete.
+Large inputs can require a larger daemon `--file-size` limit for transient
+native files even when the published module is smaller.
+
+With `LATX_AOT_V2_REPORT=1`, the runner also reports `AOT v2 coverage`
+snapshots. For a complete process tree, take the last `sequence` for each
+`(pid, image)`, not the sum of all lines. A failed `exec` leaves the same
+image and can be followed by a later snapshot; successful `exec` starts a
+new image. `unattributed_file_misses` is part of `file_misses`, not anonymous
+code. Invalid or non-executable fallback addresses are reported separately
+as unknown. Invalidation counters are not miss counts and cannot be used to
+subtract SMC misses from the file total.
+
 Runtime precompilation is opt-in. Set `LATX_AOT_V2_PRECOMPILE=1` together
 with `LATX_AOT_V2_CACHE_DIR` and `LATX_AOT_V2_LATCD_SOCKET`. When LAT maps an
 x86 ELF that has no compatible cached module, it sends that source FD to the

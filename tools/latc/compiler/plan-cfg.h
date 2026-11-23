@@ -2,6 +2,7 @@
 #define LATC_PLAN_CFG_H
 
 #include "cfg_program.h"
+#include "lat-translation-config.h"
 
 #define LATC_PLAN_CFG_NAME "base.cfg"
 #define LATC_PLAN_CFG_JUMP_TABLES (1u << 0)
@@ -19,6 +20,8 @@ typedef struct LatcPlanCfgInfo {
     uint64_t bytes;
 } LatcPlanCfgInfo;
 
+int latc_read_translation_config(const char *path, LatTranslationConfig *config,
+                                 char *error, size_t error_size);
 int latc_plan_cfg_config_digest(const char *path, uint8_t digest[32],
                                 char *error, size_t error_size);
 int latc_plan_cfg_write(const char *path, const LatcPlanCfgIdentity *identity,

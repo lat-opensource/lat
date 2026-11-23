@@ -192,6 +192,38 @@ def main():
     with serve("recovered", interrupted):
         assert_pair(interrupted)
         assert json.loads((work / "recovered.json").read_text())["compiled"] == 0
+
+    # Clear-cache offline publication must need neither guest execution nor
+    # keys observed at runtime. Use the runner solely to query its effective config.
+    offline = work / "offline"
+    rootfs = work / "rootfs"
+    rootfs.mkdir()
+    shutil.copy2(guest, rootfs / guest.name)
+    effective = work / "effective.bin"
+    run("effective", [runner, "--latc-translation-config-single",
+                       "--latc-translation-config-out", effective,
+                       "-L", rootfs, rootfs / guest.name], env)
+    static = work / "static.tbset"
+    run("static", [latc, "emit-static-tbset", guest, "-o", static,
+                   "--translation-config", effective], env)
+    precompile = [latcd, "--precompile", "--socket", sock, "--x86-rootfs", rootfs,
+                  "--latc", latc, "--jobs", "1", "--translation-config"]
+    invalid = work / "invalid.bin"
+    invalid.write_bytes(effective.read_bytes()[:-1])
+    with serve("offline", offline):
+        run("offline-invalid", precompile + [invalid, "/" + guest.name], env, ok=False)
+        assert not current(offline).exists()
+        out = run("offline-precompile", precompile + [effective, "/" + guest.name], env)
+        assert b"compiled=1\nfailed=0" in out.stdout
+        checked = assert_pair(offline)
+        module, = offline.glob("*.so")
+        missing = run("offline-missing", [latc, "missing-module-tbset", module, static,
+                      "-o", work / "offline-missing.tbset"], env)
+        assert b"missing_tb_keys=0\n" in missing.stdout
+        run("offline-invalid-warm", precompile + [invalid, "/" + guest.name], env, ok=False)
+        assert assert_pair(offline) == checked
+    result = run("offline-warm", [runner, guest], guest_env(offline, LATC_STRICT_FILE_AOT="1"))
+    assert result.stdout == jit and b"module=registered" in result.stderr
     print("test-latcd-single-generation: PASS default v4, offline warm, trusted identities, recovery, and explicit multi")
 
 

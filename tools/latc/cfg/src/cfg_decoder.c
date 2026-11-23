@@ -538,6 +538,16 @@ void cfg_insn_transfer_constants(const uint8_t *buf, size_t size,
     }
 }
 
+bool cfg_insn_valid(const uint8_t *buf, size_t size)
+{
+    if (!size || size > 15) return false;
+    CapabilityDecoder *decoder = get_capability_decoder();
+    uint64_t address = 0;
+    size_t available = size;
+    return cs_disasm_iter(decoder->handle, &buf, &available, &address,
+                          decoder->insn) && decoder->insn->size == size;
+}
+
 /* No current LAT build implements AVX-512. Only positively decoded forms are
  * excluded; an unknown encoding remains a translation/validation error. */
 bool cfg_insn_requires_avx512(const uint8_t *buf, size_t size)

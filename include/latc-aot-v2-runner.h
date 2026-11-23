@@ -59,6 +59,7 @@ bool latc_aot_v2_note_mremap(CPUState *cpu, uint64_t old_start,
                              uint64_t old_size, uint64_t new_start,
                              uint64_t new_size, bool keep_old);
 void latc_aot_v2_report_stats(void);
+void latc_aot_v2_report_coverage(bool before_exec);
 /* Preserve pending JIT keys before exec replaces the current process image. */
 void latc_aot_v2_flush_pending_keys(void);
 void latc_aot_v2_flush_deferred_pending(void);

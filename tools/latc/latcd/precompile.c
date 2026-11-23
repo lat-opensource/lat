@@ -4,6 +4,7 @@
 
 #include "precompile.h"
 #include "latcd-protocol.h"
+#include "lat-translation-config.h"
 
 #include <elf.h>
 #include <errno.h>
@@ -44,6 +45,7 @@ typedef struct ElfDependencies {
 typedef struct AnalyzeContext {
     const char *compiler;
     const char *temporary_dir;
+    const char *config_path;
 } AnalyzeContext;
 
 static int fail(char *error, size_t error_size, const char *format, ...)
@@ -598,7 +600,9 @@ static void analyze_dependency(gpointer data, gpointer user_data)
         dependency->source_sha256);
     const char *arguments[] = {
         context->compiler, "emit-static-tbset",
-        dependency->host_path, "-o", dependency->tbset_path, NULL,
+        dependency->host_path, "-o", dependency->tbset_path,
+        context->config_path ? "--translation-config" : NULL,
+        context->config_path, NULL,
     };
     gchar *standard_output = NULL, *standard_error = NULL;
     gint wait_status = 0;
@@ -711,6 +715,24 @@ static int flush_dependency(const char *socket_path,
     return 0;
 }
 
+static bool stage_effective_config(int fd, const char *path, GError **error)
+{
+    char bytes[LAT_TRANSLATION_CONFIG_HEADER_SIZE +
+        8 * (LAT_CONFIG_FIELD_COUNT + LAT_TRANSLATION_CONFIG_FEATURE_LIMIT)];
+    const int required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    struct stat st;
+    int seals = fcntl(fd, F_GET_SEALS);
+    if (seals < 0 || (seals & required) != required || fstat(fd, &st) ||
+        st.st_size < LAT_TRANSLATION_CONFIG_HEADER_SIZE ||
+        st.st_size > (off_t)sizeof(bytes) ||
+        pread(fd, bytes, st.st_size, 0) != st.st_size) {
+        g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+                            "cannot stage sealed effective configuration");
+        return false;
+    }
+    return g_file_set_contents(path, bytes, st.st_size, error);
+}
+
 static int run_precompile(const char *socket_path, const char *rootfs,
     const char *compiler, const char *guest_path, uint32_t jobs, int config_fd,
     const char *expected_source, uint64_t *published_sequence)
@@ -725,7 +747,7 @@ static int run_precompile(const char *socket_path, const char *rootfs,
         fprintf(stderr, "latcd: %s\n", error);
         return 1;
     }
-    if (configured && (!dependencies->len ||
+    if (expected_source && (!dependencies->len ||
         strcmp(((LatcdPrecompileDependency *)g_ptr_array_index(dependencies, 0))->source_sha256,
                expected_source))) {
         fprintf(stderr, "latcd: precompile source changed after request\n");
@@ -746,14 +768,26 @@ static int run_precompile(const char *socket_path, const char *rootfs,
         g_ptr_array_free(dependencies, TRUE);
         return 1;
     }
+    g_autofree char *config_path = configured ?
+        g_build_filename(temporary, "effective.bin", NULL) : NULL;
+    if (configured && !stage_effective_config(config_fd, config_path, &gerror)) {
+        fprintf(stderr, "latcd: %s\n", gerror->message);
+        g_clear_error(&gerror);
+        rmdir(temporary);
+        g_free(temporary);
+        g_ptr_array_free(dependencies, TRUE);
+        return 1;
+    }
     AnalyzeContext context = { .compiler = compiler,
-                               .temporary_dir = temporary };
+                               .temporary_dir = temporary,
+                               .config_path = config_path };
     GThreadPool *pool = g_thread_pool_new(analyze_dependency, &context,
                                            jobs, FALSE, &gerror);
     if (!pool) {
         fprintf(stderr, "latcd: cannot create analysis workers: %s\n",
                 gerror ? gerror->message : "unknown error");
         g_clear_error(&gerror);
+        if (configured) unlink(config_path);
         rmdir(temporary);
         g_free(temporary);
         g_ptr_array_free(dependencies, TRUE);
@@ -763,6 +797,7 @@ static int run_precompile(const char *socket_path, const char *rootfs,
         g_thread_pool_push(pool, g_ptr_array_index(dependencies, i), NULL);
     }
     g_thread_pool_free(pool, FALSE, TRUE);
+    if (configured) unlink(config_path);
     bool analysis_failed = false;
     uint64_t total_keys = 0;
     for (guint i = 0; i < dependencies->len; i++) {

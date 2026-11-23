@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/resource.h>
@@ -6194,6 +6195,38 @@ static int read_single_request_config(int fd, LatcdEffectiveConfig *effective,
     return decode_single_config(bytes, count, effective, error, error_size);
 }
 
+static int open_effective_precompile_config(const char *path)
+{
+    char bytes[LAT_TRANSLATION_CONFIG_HEADER_SIZE +
+        8 * (LAT_CONFIG_FIELD_COUNT + LAT_TRANSLATION_CONFIG_FEATURE_LIMIT)];
+    char error[256] = {0};
+    int input = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    struct stat st;
+    ssize_t count = -1;
+    if (input >= 0 && !fstat(input, &st) && S_ISREG(st.st_mode) &&
+        st.st_size >= LAT_TRANSLATION_CONFIG_HEADER_SIZE &&
+        st.st_size <= (off_t)sizeof(bytes)) {
+        do {
+            count = pread(input, bytes, st.st_size, 0);
+        } while (count < 0 && errno == EINTR);
+        if (count != st.st_size) count = -1;
+    }
+    if (input >= 0) close(input);
+    int fd = count >= 0 ? memfd_create("lat-precompile-config",
+                                         MFD_CLOEXEC | MFD_ALLOW_SEALING) : -1;
+    LatcdEffectiveConfig effective = {0};
+    if (fd < 0 || write_fd_all(fd, bytes, count, error, sizeof(error)) ||
+        fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) ||
+        read_single_request_config(fd, &effective, error, sizeof(error))) {
+        fprintf(stderr, "latcd: %s\n", error[0] ? error :
+                "cannot read or seal effective precompile configuration");
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    g_bytes_unref(effective.bytes);
+    return fd;
+}
+
 /* Consult only the typed current. Do not use legacy module keys or the pending
  * canonical TBSET to decide whether a completed request has been published.
  * Only a genuinely absent current permits first-generation admission. */
@@ -8339,7 +8372,7 @@ static void usage(const char *name)
             "  %s --flush-source --socket PATH X86_SOURCE\n"
             "  %s --flush-all --socket PATH\n"
             "  %s --precompile --socket PATH --x86-rootfs DIR"
-            " [--latc PATH] [--jobs N] GUEST_ELF\n"
+            " [--latc PATH] [--jobs N] [--translation-config FILE] GUEST_ELF\n"
             "  %s --register-pe-source --cache-dir DIR [--max-input BYTES] PE_FILE\n"
             "  %s --build-id\n",
             name, name, name, name, name, name, name, name);
@@ -8356,6 +8389,7 @@ int main(int argc, char **argv)
     uint32_t precompile_jobs = 0;
     const char *source = NULL;
     const char *tbset = NULL;
+    const char *precompile_config = NULL;
     uint32_t priority = LATCD_PRIORITY_LIBRARY;
     LatcdConfig config = {
         .max_input = LATCD_DEFAULT_MAX_INPUT,
@@ -8444,12 +8478,14 @@ int main(int argc, char **argv)
             precompile_jobs = g_ascii_strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--tbset") && i + 1 < argc)
             tbset = argv[++i];
+        else if (!strcmp(argv[i], "--translation-config") && i + 1 < argc && !precompile_config)
+            precompile_config = argv[++i];
         else if ((submit || flush_source || precompile || register_pe) && !source)
             source = argv[i];
         else { usage(argv[0]); return 2; }
     }
     if (once + serve + submit + flush_source + flush_all + precompile + register_pe != 1 ||
-        (!register_pe && !config.socket_path)) {
+        (!register_pe && !config.socket_path) || (precompile_config && !precompile)) {
         usage(argv[0]);
         return 2;
     }
@@ -8496,9 +8532,18 @@ int main(int argc, char **argv)
             g_free(executable);
         }
         if (!precompile_jobs) precompile_jobs = default_worker_count();
-        int result = latcd_run_precompile(config.socket_path,
+        int result;
+        if (precompile_config) {
+            int fd = open_effective_precompile_config(precompile_config);
+            result = fd < 0 ? 1 : latcd_run_precompile_configured(
+                config.socket_path, config.x86_rootfs, compiler, source,
+                precompile_jobs, fd, NULL, NULL);
+            if (fd >= 0) close(fd);
+        } else {
+            result = latcd_run_precompile(config.socket_path,
                                           config.x86_rootfs, compiler,
                                           source, precompile_jobs);
+        }
         g_free(compiler);
         return result;
     }

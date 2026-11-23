@@ -80,11 +80,15 @@ grep -Eq 'invalidated_instances=1 invalidated_exec_ranges=1 .*invalidation_prote
   "$work/mprotect.err"
 grep -Eq 'revalidated_instances=0 revalidation_failures=[1-9][0-9]* ' \
   "$work/mprotect.err"
+grep -Eq 'AOT v2 coverage .*invalidation_protection=1 .*revalidation_changed_code=[1-9][0-9]*$' \
+  "$work/mprotect.err"
 
 run_mode mprotect-unchanged
 grep -Eq 'invalidated_instances=1 invalidated_exec_ranges=1 .*invalidation_protection=1 ' \
   "$work/mprotect-unchanged.err"
 grep -Eq 'revalidated_instances=1 revalidation_failures=0 ' \
+  "$work/mprotect-unchanged.err"
+grep -Eq 'AOT v2 coverage .*invalidation_protection=1 .*revalidation_changed_code=0$' \
   "$work/mprotect-unchanged.err"
 
 run_mode mprotect-failed

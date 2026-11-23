@@ -5,6 +5,8 @@
 #include "cfg_program.h"
 #include "cfg-timing.h"
 #include "bundle.h"
+#include "plan-cfg.h"
+#include "latc-translation-capabilities.h"
 #include "tbset.h"
 #include "tbplan.h"
 #include "native-image.h"
@@ -33,7 +35,7 @@ static void usage(const char *name)
 {
     fprintf(stderr, "usage:\n"
             "  %s analyze [--json] X86_ELF\n"
-            "  %s emit-static-tbset X86_ELF -o FILE\n"
+            "  %s emit-static-tbset X86_ELF -o FILE [--translation-config FILE]\n"
             "  %s compile X86_IMAGE -o OUTPUT --runner RUNNER [--tbset FILE]"
             " [--tbset-ignore-outside-exec] [--aot FILE] [--ranges-only]\n"
             "  %s inspect [--json] BUNDLE\n", name, name, name, name);
@@ -551,11 +553,27 @@ static int analyze(const char *path, int json)
     return 0;
 }
 
-static int emit_static_tbset(const char *input, const char *output)
+static int emit_static_tbset(const char *input, const char *output,
+                             const char *config_path)
 {
     CfgProgram program;
     CfgAnalyzeOptions options = { .resolve_jump_tables = true };
     char error[256] = {0};
+    if (config_path) {
+        LatTranslationConfig config;
+        if (latc_read_translation_config(config_path, &config, error, sizeof(error))) {
+            fprintf(stderr, "latc: %s\n", error);
+            return 1;
+        }
+        /* AVX-512 is the only ISA exclusion in the static TBSET writer.
+         * It is build-bound; optimization switches do not disable opcodes. */
+        if (!config.compatibility_complete || config.values[LAT_CONFIG_LEGACY_AOT] ||
+            config.values[LAT_CONFIG_PARALLEL] != 1 ||
+            config.values[LAT_CONFIG_AVX512_SUPPORTED] != LATC_TRANSLATOR_AVX512_SUPPORTED) {
+            fprintf(stderr, "latc: incompatible effective configuration for static TBSET\n");
+            return 1;
+        }
+    }
     if (cfg_analyze_elf(input, &options, &program, error, sizeof(error))) {
         fprintf(stderr, "latc: %s\n", error[0] ? error : "analysis failed");
         return 1;
@@ -632,10 +650,13 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "emit-static-tbset") == 0) {
         const char *input = argv[2];
-        const char *output = NULL;
+        const char *output = NULL, *config_path = NULL;
         for (int i = 3; i < argc; i++) {
             if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
                 output = argv[++i];
+            } else if (!strcmp(argv[i], "--translation-config") &&
+                       i + 1 < argc && !config_path) {
+                config_path = argv[++i];
             } else {
                 usage(argv[0]);
                 return 2;
@@ -645,7 +666,7 @@ int main(int argc, char **argv)
             usage(argv[0]);
             return 2;
         }
-        return emit_static_tbset(input, output);
+        return emit_static_tbset(input, output, config_path);
     }
     if (strcmp(argv[1], "compile") == 0) {
         const char *input = argv[2], *output = NULL, *runner = NULL;

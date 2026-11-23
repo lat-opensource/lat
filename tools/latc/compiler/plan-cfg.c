@@ -40,13 +40,13 @@ static int fail(char *error, size_t size, const char *message)
     return -1;
 }
 
-int latc_plan_cfg_config_digest(const char *path, uint8_t digest[32],
-                                char *error, size_t error_size)
+int latc_read_translation_config(const char *path, LatTranslationConfig *config,
+                                 char *error, size_t error_size)
 {
     uint8_t data[LAT_TRANSLATION_CONFIG_HEADER_SIZE +
         8 * (LAT_CONFIG_FIELD_COUNT + LAT_TRANSLATION_CONFIG_FEATURE_LIMIT)];
     struct stat st;
-    LatTranslationConfig config, build;
+    LatTranslationConfig build;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
         st.st_size < LAT_TRANSLATION_CONFIG_HEADER_SIZE ||
@@ -59,10 +59,18 @@ int latc_plan_cfg_config_digest(const char *path, uint8_t digest[32],
     if (lat_translation_config_init(&build, LATC_BUILD_ID, LAT_CONFIG_ABI_X86_64,
                                      1, error, error_size) ||
         lat_translation_config_decode(data, st.st_size, build.build_id,
-                                       &config, error, error_size)) return -1;
-    if (config.guest_abi != LAT_CONFIG_ABI_X86_64 || config.native_replay_domain) {
+                                       config, error, error_size)) return -1;
+    if (config->guest_abi != LAT_CONFIG_ABI_X86_64 || config->native_replay_domain) {
         return fail(error, error_size, "plan configuration requires export-worker snapshot");
     }
+    return 0;
+}
+
+int latc_plan_cfg_config_digest(const char *path, uint8_t digest[32],
+                                char *error, size_t error_size)
+{
+    LatTranslationConfig config;
+    if (latc_read_translation_config(path, &config, error, error_size)) return -1;
     return lat_translation_config_digest(&config, digest, error, error_size);
 }
 static void put32(uint8_t *dst, uint32_t value)

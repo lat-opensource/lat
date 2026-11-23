@@ -464,6 +464,7 @@ $(BUILD)/tests/test-native-migration-v12 \
 	  python3 tests/test-split-cfi-static.py $(BUILD)/latc "$(SPLIT_CFI_GUEST)"; \
 	fi
 	$(BUILD)/tests/test-elf-pointer
+	python3 tests/test-relro-entry.py $(BUILD)/latc
 	@if test -n "$(CFI_ENTRY_GUEST)"; then \
 	  python3 tests/test-cfi-static.py $(BUILD)/latc "$(CFI_ENTRY_GUEST)"; \
 	fi
