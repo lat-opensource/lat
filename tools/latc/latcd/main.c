@@ -202,6 +202,7 @@ typedef struct LatcdJob {
     char *tbset;
     bool tbset_canonical;
     bool static_tbset;
+    bool single_static_requests;
     bool running;
     bool dirty;
     bool batch;
@@ -1243,8 +1244,17 @@ static int snapshot_tbset(int tbset_fd, const char *source_path,
     return 0;
 }
 
+static char *configured_tbset_name(const char *source, const uint8_t config[32],
+                                  bool static_requests)
+{
+    char config_hex[65];
+    digest_hex(config, config_hex);
+    return g_strdup_printf("%s-%s%s.tbset", source, config_hex,
+                           static_requests ? ".static" : "");
+}
+
 static int merge_tbset_configured(const LatcdConfig *config, const uint8_t digest[32],
-                       const LatcdEffectiveConfig *effective,
+                       const LatcdEffectiveConfig *effective, bool static_requests,
                        const char *incoming, char **canonical, bool *changed,
                        char *error, size_t error_size)
 {
@@ -1256,9 +1266,8 @@ static int merge_tbset_configured(const LatcdConfig *config, const uint8_t diges
         g_free(directory);
         return -1;
     }
-    char config_hex[65];
-    if (effective) digest_hex(effective->digest, config_hex);
-    char *name = effective ? g_strdup_printf("%s-%s.tbset", source_hex, config_hex) :
+    char *name = effective ? configured_tbset_name(source_hex, effective->digest,
+                                                   static_requests) :
                              g_strdup_printf("%s.tbset", source_hex);
     char *final = g_build_filename(directory, name, NULL);
     g_free(name);
@@ -1353,7 +1362,7 @@ static int merge_tbset(const LatcdConfig *config, const uint8_t digest[32],
                        const char *incoming, char **canonical, bool *changed,
                        char *error, size_t error_size)
 {
-    return merge_tbset_configured(config, digest, NULL, incoming, canonical, changed,
+    return merge_tbset_configured(config, digest, NULL, false, incoming, canonical, changed,
                                   error, error_size);
 }
 
@@ -1530,7 +1539,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
                         uint32_t compiler_threads, bool competing,
                         const char *source, const char *tbset,
                         bool static_tbset, const char *effective_path,
-                        const char *requests_path,
+                        const char *requests_path, bool single_static_requests,
                         const char *base_native, const char *base_module,
                         const char *output_native,
                         const char *output, const uint8_t digest[32],
@@ -1676,6 +1685,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     if (effective_environment) environment[environment_count++] = effective_environment;
     if (requests_environment) environment[environment_count++] = requests_environment;
+    if (single_static_requests) environment[environment_count++] = "LATC_SINGLE_GEN_STATIC_REQUESTS=1";
     environment[environment_count++] = "LATC_SKIP_FINAL_INSPECT=1";
     environment[environment_count] = NULL;
     int64_t compiler_started = g_get_monotonic_time();
@@ -4044,7 +4054,8 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
     if (fd < 0 || close(fd) || unlink(module)) goto done;
     job->compiler_attempts++;
     if (run_compiler(config, worker_index, job->compiler_threads, job->competing,
-            snapshot, tbset, false, effective_path, request_path, NULL, NULL,
+            snapshot, tbset, false, effective_path, request_path,
+            job->single_static_requests, NULL, NULL,
             NULL, module, source, error, sizeof(error))) {
         status = LATCD_STATUS_COMPILE_FAILED;
         goto done;
@@ -4175,12 +4186,13 @@ static void recover_single_transactions(const LatcdConfig *config, const char *t
             if (unlinkat(cache, candidate.module, 0) || fsync(cache)) continue;
         }
         if (active_visible && !eviction) {
-            char config_hex[65];
-            digest_hex(candidate.config_sha256, config_hex);
             g_autofree char *keys_dir = g_build_filename(config->cache_dir, ".tbsets", NULL);
-            g_autofree char *keys_name = g_strdup_printf("%s-%s.tbset", source, config_hex);
+            g_autofree char *keys_name = configured_tbset_name(source, candidate.config_sha256, false);
             g_autofree char *keys = g_build_filename(keys_dir, keys_name, NULL);
+            g_autofree char *static_name = configured_tbset_name(source, candidate.config_sha256, true);
+            g_autofree char *static_keys = g_build_filename(keys_dir, static_name, NULL);
             if ((unlink(keys) && errno != ENOENT) ||
+                (unlink(static_keys) && errno != ENOENT) ||
                 sync_directory(keys_dir, error, sizeof(error))) continue;
         }
         if (!unlinkat(tmp, name, 0) && !fsync(tmp)) {
@@ -4416,7 +4428,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     bool competing = timing_job && timing_job->competing;
     int compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
-                                       compile_tbset, static_tbset, NULL, NULL,
+                                       compile_tbset, static_tbset, NULL, NULL, false,
                                        base_native, base_module, native,
                                        module, digest, error, sizeof(error));
     if (compiler_result) {
@@ -4449,7 +4461,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         }
         compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
-                                       full_compile_tbset, static_tbset, NULL, NULL,
+                                       full_compile_tbset, static_tbset, NULL, NULL, false,
                                        NULL, NULL, native, module, digest,
                                        error, sizeof(error));
         if (compiler_result) {
@@ -4492,7 +4504,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         }
         compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
-                                       full_compile_tbset, static_tbset, NULL, NULL,
+                                       full_compile_tbset, static_tbset, NULL, NULL, false,
                                        NULL, NULL, native, module, digest,
                                        error, sizeof(error));
         if (compiler_result) {
@@ -6603,6 +6615,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         }
         pthread_mutex_unlock(&service->lock);
     }
+    bool single_static_requests = request->operation == LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS;
     LatcdSourceState *bound = NULL;
     if (effective) {
         pthread_mutex_lock(&service->lock);
@@ -6639,6 +6652,18 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
                       sizeof(response->message));
             goto reject_configured;
         }
+        g_autofree char *other_name = configured_tbset_name(source_key,
+            effective->digest, !single_static_requests);
+        g_autofree char *other = g_build_filename(service->config->cache_dir,
+                                                    ".tbsets", other_name, NULL);
+        /* A cold offline generation must not inherit runtime keys, including
+         * pending keys from before a daemon restart. */
+        if (!lstat(other, &legacy) || errno != ENOENT) {
+            response->status = LATCD_STATUS_INVALID_MODULE;
+            g_strlcpy(response->message, "different request origin for pending single generation",
+                      sizeof(response->message));
+            goto reject_configured;
+        }
     }
     bool tbset_canonical = false;
     bool tbset_changed = false;
@@ -6646,7 +6671,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
     if (tbset && !static_tbset) {
         char *canonical = NULL;
         if (merge_tbset_configured(service->config, response->source_sha256,
-                        effective, tbset,
+                        effective, single_static_requests, tbset,
                         &canonical, &tbset_changed,
                         error, sizeof(error))) {
             response->status = LATCD_STATUS_BAD_REQUEST;
@@ -6864,6 +6889,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
     job->tbset = tbset;
     job->tbset_canonical = tbset_canonical;
     job->static_tbset = static_tbset;
+    job->single_static_requests = single_static_requests;
     if (effective) {
         job->effective = *effective;
         g_bytes_ref(job->effective.bytes);
@@ -8089,6 +8115,7 @@ static int run_service(const LatcdConfig *config)
                 }
             }
         } else if (request.operation == LATCD_OP_SUBMIT_SINGLE_KEYS ||
+                   request.operation == LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS ||
                    request.operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS) {
             response_init(&response, request.request_id);
             configured_submit_request(&service, source, tbset, effective, &request, &response);

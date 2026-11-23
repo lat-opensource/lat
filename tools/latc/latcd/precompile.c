@@ -640,7 +640,7 @@ static int send_request(const char *socket_path, uint32_t operation,
     int client = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     int needed = operation == LATCD_OP_SUBMIT_KEYS ||
                  operation == LATCD_OP_SUBMIT_STATIC_KEYS ||
-                 operation == LATCD_OP_SUBMIT_SINGLE_KEYS ? 2 : 1;
+                 operation == LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS ? 2 : 1;
     if ((needed >= 1 && source < 0) || (needed == 2 && tbset < 0) ||
         client < 0) {
         fail(error, error_size, "cannot open precompile request: %s",
@@ -838,7 +838,8 @@ static int run_precompile(const char *socket_path, const char *rootfs,
             memset(&response, 0, sizeof(response));
             error[0] = '\0';
             request_failed = send_request(socket_path,
-                         configured ? LATCD_OP_SUBMIT_SINGLE_KEYS : LATCD_OP_SUBMIT_STATIC_KEYS,
+                         configured ? LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS :
+                                      LATCD_OP_SUBMIT_STATIC_KEYS,
                          dependency->host_path, dependency->tbset_path,
                          config_fd, priority, &response, error, sizeof(error));
             if (request_failed ||

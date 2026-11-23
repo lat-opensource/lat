@@ -300,7 +300,8 @@ static int test_channel(int sender, int receiver, int source)
 static int test_configured_requests(int sender, int receiver, int source)
 {
     uint32_t ops[] = { LATCD_OP_SUBMIT_SINGLE_KEYS, LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS,
-                       LATCD_OP_PRECOMPILE_SINGLE_SOURCE };
+                       LATCD_OP_PRECOMPILE_SINGLE_SOURCE,
+                       LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS };
     char error[128] = {0};
     int replies[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, replies)) {

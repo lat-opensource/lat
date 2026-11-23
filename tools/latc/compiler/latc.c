@@ -986,6 +986,13 @@ int main(int argc, char **argv)
                     return 1;
                 }
                 memcpy(digest, applied_digest, sizeof(digest));
+                if (g_strcmp0(g_getenv("LATC_SINGLE_GEN_STATIC_REQUESTS"), "1") == 0) {
+                    /* Keep the required-key selection and CFG unchanged, but
+                     * do not pass offline requests to the profile layout. */
+                    for (size_t i = 0; i < program.tb_count; i++) {
+                        program.tbs[i].observed = false;
+                    }
+                }
             }
             gint64 apply_us = latc_cfg_timing_elapsed(apply_start);
             char source[65];

@@ -63,6 +63,7 @@ int latcd_socket_address(const char *path, struct sockaddr_un *address,
 static bool has_config(const LatcdRequestV2 *request)
 {
     return request->operation == LATCD_OP_SUBMIT_SINGLE_KEYS ||
+           request->operation == LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS ||
            request->operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS ||
            request->operation == LATCD_OP_PRECOMPILE_SINGLE_SOURCE;
 }
@@ -71,6 +72,7 @@ static int expected_data_descriptors(const LatcdRequestV2 *request)
 {
     if (request->operation == LATCD_OP_SUBMIT_KEYS) return 2;
     if (request->operation == LATCD_OP_SUBMIT_SINGLE_KEYS) return 2;
+    if (request->operation == LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS) return 2;
     if (request->operation == LATCD_OP_SUBMIT_STATIC_KEYS) return 2;
     if (request->operation == LATCD_OP_FLUSH_SOURCE) return 1;
     if (request->operation == LATCD_OP_FLUSH_ALL) return 0;

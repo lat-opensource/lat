@@ -59,6 +59,8 @@ enum LatcdOperation {
     LATCD_OP_SUBMIT_SINGLE_KEYS = 16,
     LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS = 17,
     LATCD_OP_PRECOMPILE_SINGLE_SOURCE = 18,
+    /* Offline static keys are required for publication, not a runtime profile. */
+    LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS = 19,
 };
 
 enum LatcdStatus {

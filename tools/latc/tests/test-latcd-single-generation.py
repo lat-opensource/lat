@@ -224,6 +224,33 @@ def main():
         assert assert_pair(offline) == checked
     result = run("offline-warm", [runner, guest], guest_env(offline, LATC_STRICT_FILE_AOT="1"))
     assert result.stdout == jit and b"module=registered" in result.stderr
+
+    offline_interrupted = work / "offline-interrupted"
+    failpoint.touch()
+    with serve("offline-interrupted", offline_interrupted,
+               LATCD_TEST_FAIL_AFTER_SINGLE_CURRENT_RENAME=str(failpoint)):
+        run("offline-interrupted", precompile + [effective, "/" + guest.name], env, ok=False)
+        assert current(offline_interrupted).exists()
+        _, = (offline_interrupted / ".tbsets").glob("*.static.tbset")
+    with serve("offline-recovered", offline_interrupted):
+        assert_pair(offline_interrupted)
+        assert json.loads((work / "offline-recovered.json").read_text())["compiled"] == 0
+
+    # Seed the on-disk state that a previous runtime cold request would leave
+    # before publication. An offline retry must not union it into its inputs.
+    mixed = work / "mixed"
+    config = configparser.ConfigParser()
+    config.read_string(checked.decode())
+    config_sha = config["lat-aot-single-generation"]["config_sha256"]
+    with serve("mixed", mixed):
+        pending = mixed / ".tbsets" / f"{digest}-{config_sha}.tbset"
+        pending.parent.mkdir(mode=0o700, exist_ok=True)
+        shutil.copy2(static, pending)
+        rejected = run("offline-mixed", precompile + [effective, "/" + guest.name], env, ok=False)
+        assert b"different request origin" in rejected.stdout + rejected.stderr
+        assert list(pending.parent.iterdir()) == [pending]
+        assert not current(mixed).exists()
+        assert json.loads((work / "mixed.json").read_text())["compiled"] == 0
     print("test-latcd-single-generation: PASS default v4, offline warm, trusted identities, recovery, and explicit multi")
 
 
