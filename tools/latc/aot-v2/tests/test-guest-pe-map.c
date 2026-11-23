@@ -88,8 +88,14 @@ static LatGuestPeInfoV2 inspect(int fd, uint64_t start, uint64_t size,
 {
     LatGuestPeInfoV2 info;
     char error[256];
+    struct stat file_stat;
     int result = lat_guest_pe_inspect_mapping_v2(fd, start, size, offset,
-                                                 &info, error, sizeof(error));
+                                                 &info, &file_stat,
+                                                 error, sizeof(error));
+    if (!result) {
+        result = lat_guest_pe_identify_v2(fd, &file_stat, NULL, &info,
+                                           error, sizeof(error));
+    }
     if (result) {
         fprintf(stderr, "unexpected PE rejection: %s\n", error);
     }
@@ -103,8 +109,10 @@ static void rejects(int fd, uint64_t start, uint64_t size, uint64_t offset)
     memset(&info, 0x5a, sizeof(info));
     LatGuestPeInfoV2 before = info;
     char error[256] = {0};
+    struct stat file_stat;
     assert(lat_guest_pe_inspect_mapping_v2(fd, start, size, offset,
-                                           &info, error, sizeof(error)) == -1);
+                                           &info, &file_stat,
+                                           error, sizeof(error)) == -1);
     assert(error[0]);
     assert(!memcmp(&info, &before, sizeof(info)));
 }
@@ -130,9 +138,13 @@ static void mapped_sources(int fd, uint8_t data[FIXTURE_SIZE])
     assert(partial.exec_ranges[0].end == base1 + 0x20a0);
 
     LatGuestPeInfoV2 image_info;
+    struct stat image_stat;
     char image_error[256];
     assert(!lat_guest_pe_inspect_image_v2(fd, base1, 0x5000, &image_info,
-                                          image_error, sizeof(image_error)));
+                                          &image_stat, image_error,
+                                          sizeof(image_error)));
+    assert(!lat_guest_pe_identify_v2(fd, &image_stat, NULL, &image_info,
+                                       image_error, sizeof(image_error)));
     assert(image_info.guest_base == base1 && image_info.exec_range_count == 2);
     assert(image_info.exec_ranges[0].begin == base1 + 0x2000);
     assert(image_info.exec_ranges[0].end == base1 + 0x2180);
@@ -297,6 +309,52 @@ static void flat_image(int fd, uint8_t data[FIXTURE_SIZE])
     assert(info.exec_ranges[0].end == info.guest_base + 0x2200);
 }
 
+static void file_identity(int fd, uint8_t data[FIXTURE_SIZE])
+{
+    const uint64_t base = UINT64_C(0x140000000);
+    static const uint8_t empty[32];
+    LatGuestPeInfoV2 info;
+    struct stat first, current;
+    char error[256];
+
+    build_pe_fixture(data);
+    store(fd, data, FIXTURE_SIZE);
+    assert(!lat_guest_pe_inspect_image_v2(fd, base, 0x5000, &info, &first,
+                                         error, sizeof(error)));
+    assert(!memcmp(info.source_sha256, empty, sizeof(empty)));
+    assert(!lat_guest_pe_identify_v2(fd, &first, NULL, &info,
+                                    error, sizeof(error)));
+    uint8_t digest[32];
+    memcpy(digest, info.source_sha256, sizeof(digest));
+    assert(memcmp(digest, empty, sizeof(empty)));
+    assert(!lat_guest_pe_identify_v2(fd, &first, digest, &info,
+                                    error, sizeof(error)));
+    assert(!memcmp(digest, info.source_sha256, sizeof(digest)));
+
+    int replacement = temporary_fd();
+    store(replacement, data, FIXTURE_SIZE);
+    assert(!fstat(replacement, &current));
+    assert(!lat_guest_pe_same_file_v2(&first, &current));
+    assert(lat_guest_pe_identify_v2(replacement, &first, digest, &info,
+                                   error, sizeof(error)) == -1);
+    assert(!close(replacement));
+
+    data[0x420] ^= 1;
+    store(fd, data, FIXTURE_SIZE);
+    struct timespec stamps[2] = { { .tv_nsec = UTIME_OMIT }, first.st_mtim };
+    stamps[1].tv_sec -= 10;
+    assert(!futimens(fd, stamps));
+    assert(lat_guest_pe_identify_v2(fd, &first, digest, &info,
+                                  error, sizeof(error)) == -1);
+    assert(!memcmp(digest, info.source_sha256, sizeof(digest)));
+    assert(!lat_guest_pe_inspect_image_v2(fd, base, 0x5000, &info, &current,
+                                         error, sizeof(error)));
+    assert(!lat_guest_pe_same_file_v2(&first, &current));
+    assert(!lat_guest_pe_identify_v2(fd, &current, NULL, &info,
+                                    error, sizeof(error)));
+    assert(memcmp(digest, info.source_sha256, sizeof(digest)));
+}
+
 int main(void)
 {
     uint8_t data[FIXTURE_SIZE];
@@ -307,7 +365,8 @@ int main(void)
     mapped_sources(fd, data);
     malformed_headers(fd, data);
     flat_image(fd, data);
+    file_identity(fd, data);
     assert(!close(fd));
-    puts("test-aot-v2-guest-pe-map: PASS bases=2 exact-ranges invalidation malformed");
+    puts("test-aot-v2-guest-pe-map: PASS bases=2 exact-ranges invalidation malformed file-identity");
     return 0;
 }

@@ -282,6 +282,10 @@ static _Atomic uint64_t nonfile_dispatch_misses;
 static _Atomic uint64_t pe_dispatch_misses;
 static _Atomic uint64_t pe_aot_lookups;
 static _Atomic uint64_t pe_patch_dispatches;
+static _Atomic uint64_t pe_source_hashes;
+static _Atomic uint64_t pe_source_hash_bytes;
+static _Atomic uint64_t pe_source_hash_reuses;
+static _Atomic uint64_t pe_source_header_rejects;
 static _Atomic uint64_t traced_dispatch_misses;
 static _Atomic int dispatch_miss_tracking = -1;
 static _Atomic uint64_t compiler_submissions;
@@ -1108,6 +1112,10 @@ void latc_aot_v2_fork_end(CPUState *cpu, bool child)
     aot_v2_execution_instance = NULL;
     aot_v2_target_cache = NULL;
     signal_recovery_pending = 0;
+    atomic_store_explicit(&pe_source_hashes, 0, memory_order_relaxed);
+    atomic_store_explicit(&pe_source_hash_bytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&pe_source_hash_reuses, 0, memory_order_relaxed);
+    atomic_store_explicit(&pe_source_header_rejects, 0, memory_order_relaxed);
     submission_thread_started = false;
     memset(&key_retry, 0, sizeof(key_retry));
 #ifdef CONFIG_LATX_FAST_JMPCACHE
@@ -1380,6 +1388,16 @@ void latc_aot_v2_report_stats(void)
     submit_runtime_tbsets();
     write_stats_snapshot();
     if (!getenv("LATX_AOT_V2_REPORT")) return;
+    uint64_t pe_hashes = atomic_load_explicit(&pe_source_hashes, memory_order_relaxed);
+    uint64_t pe_reuses = atomic_load_explicit(&pe_source_hash_reuses, memory_order_relaxed);
+    uint64_t pe_rejects = atomic_load_explicit(&pe_source_header_rejects, memory_order_relaxed);
+    if (pe_hashes || pe_reuses || pe_rejects) {
+        fprintf(stderr, "latx: AOT v2 PE identity stats pid=%ld hashes=%" PRIu64
+                " hash_bytes=%" PRIu64 " reused=%" PRIu64 " header_rejected=%" PRIu64 "\n",
+                (long)getpid(), pe_hashes,
+                atomic_load_explicit(&pe_source_hash_bytes, memory_order_relaxed),
+                pe_reuses, pe_rejects);
+    }
     if (key_bitmap_enabled) {
         fprintf(stderr, "latx: AOT v2 bitmap stats pid=%d new_keys=%llu\n", getpid(),
                 (unsigned long long)atomic_load_explicit(&bitmap_commits, memory_order_relaxed));
@@ -3164,6 +3182,30 @@ static bool mapped_pe_header_matches(const LatGuestPeInfoV2 *info)
            ldl_le_p(nt + 80) == info->image_size;
 }
 
+static bool reuse_pe_mapping_digest(const struct stat *file_stat,
+                                    uint64_t guest_start, uint64_t mapping_size,
+                                    uint64_t file_offset, bool image_view,
+                                    uint8_t digest[32])
+{
+    bool found = false;
+
+    /* Only reuse an existing live view, while its source fd pins the inode. */
+    pthread_mutex_lock(&elf_tracker_lock);
+    for (LatAotV2PeSourceMapping *source = pe_source_mappings; source;
+         source = source->next) {
+        if (source->guest_start == guest_start &&
+            source->mapping_size == mapping_size &&
+            source->file_offset == file_offset && source->image_view == image_view &&
+            lat_guest_pe_same_file_v2(&source->file_stat, file_stat)) {
+            memcpy(digest, source->info.source_sha256, 32);
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&elf_tracker_lock);
+    return found;
+}
+
 static void note_pe_image(int fd, uint64_t guest_start,
                           uint64_t mapping_size, uint64_t file_offset,
                           bool image_view)
@@ -3173,19 +3215,34 @@ static void note_pe_image(int fd, uint64_t guest_start,
     char error[256] = {0};
 
     assert(have_mmap_lock());
-    int inspected = fstat(fd, &file_stat);
-    if (!inspected) {
-        inspected = image_view ?
-            lat_guest_pe_inspect_image_v2(fd, guest_start, mapping_size,
-                                          &info, error, sizeof(error)) :
-            lat_guest_pe_inspect_mapping_v2(fd, guest_start, mapping_size,
-                                            file_offset, &info,
-                                            error, sizeof(error));
-    }
+    int inspected = image_view ?
+        lat_guest_pe_inspect_image_v2(fd, guest_start, mapping_size,
+                                     &info, &file_stat, error, sizeof(error)) :
+        lat_guest_pe_inspect_mapping_v2(fd, guest_start, mapping_size,
+                                       file_offset, &info, &file_stat,
+                                       error, sizeof(error));
     if (!inspected && !mapped_pe_header_matches(&info)) {
+        atomic_fetch_add_explicit(&pe_source_header_rejects, 1,
+                                  memory_order_relaxed);
         snprintf(error, sizeof(error), "mapped PE header mismatch");
         errno = ENOEXEC;
         inspected = -1;
+    }
+    if (!inspected) {
+        uint8_t digest[32];
+        bool reused = reuse_pe_mapping_digest(&file_stat, guest_start,
+                                              mapping_size, file_offset,
+                                              image_view, digest);
+        inspected = lat_guest_pe_identify_v2(fd, &file_stat,
+                                              reused ? digest : NULL, &info,
+                                              error, sizeof(error));
+        if (!inspected && reused) {
+            atomic_fetch_add_explicit(&pe_source_hash_reuses, 1, memory_order_relaxed);
+        } else if (!inspected) {
+            atomic_fetch_add_explicit(&pe_source_hashes, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&pe_source_hash_bytes, file_stat.st_size,
+                                      memory_order_relaxed);
+        }
     }
     if (inspected) {
         if (getenv("LATX_AOT_V2_TRACE_PE_CANDIDATES")) {
@@ -4634,16 +4691,9 @@ static int verify_initial_exec_reservation(int fd,
 static bool pe_file_unchanged(const LatAotV2PeSourceMapping *source)
 {
     struct stat current;
-    const struct stat *original = &source->file_stat;
 
     return !fstat(source->fd, &current) &&
-           original->st_dev == current.st_dev &&
-           original->st_ino == current.st_ino &&
-           original->st_size == current.st_size &&
-           original->st_mtim.tv_sec == current.st_mtim.tv_sec &&
-           original->st_mtim.tv_nsec == current.st_mtim.tv_nsec &&
-           original->st_ctim.tv_sec == current.st_ctim.tv_sec &&
-           original->st_ctim.tv_nsec == current.st_ctim.tv_nsec;
+           lat_guest_pe_same_file_v2(&source->file_stat, &current);
 }
 
 static bool pe_ranges_contain_rva(const LatAotGuestRangeV2 *ranges,

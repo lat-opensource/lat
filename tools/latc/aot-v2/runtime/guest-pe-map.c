@@ -46,11 +46,20 @@ static bool read_at(int fd, void *buffer, size_t size, uint64_t offset)
     return true;
 }
 
-static bool digest_file(int fd, const struct stat *before, uint8_t digest[32])
+bool lat_guest_pe_same_file_v2(const struct stat *left, const struct stat *right)
+{
+    return left->st_dev == right->st_dev && left->st_ino == right->st_ino &&
+           left->st_size == right->st_size &&
+           left->st_mtim.tv_sec == right->st_mtim.tv_sec &&
+           left->st_mtim.tv_nsec == right->st_mtim.tv_nsec &&
+           left->st_ctim.tv_sec == right->st_ctim.tv_sec &&
+           left->st_ctim.tv_nsec == right->st_ctim.tv_nsec;
+}
+
+static bool digest_file(int fd, uint64_t size, uint8_t digest[32])
 {
     GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
     uint8_t buffer[64 * 1024];
-    uint64_t size = before->st_size;
     for (uint64_t offset = 0; offset < size;) {
         size_t count = MIN(sizeof(buffer), size - offset);
         if (!read_at(fd, buffer, count, offset)) {
@@ -63,15 +72,23 @@ static bool digest_file(int fd, const struct stat *before, uint8_t digest[32])
     gsize digest_size = 32;
     g_checksum_get_digest(checksum, digest, &digest_size);
     g_checksum_free(checksum);
+    return digest_size == 32;
+}
 
+int lat_guest_pe_identify_v2(int fd, const struct stat *file_stat,
+                             const uint8_t *cached_sha256, LatGuestPeInfoV2 *info,
+                             char *error, size_t error_size)
+{
     struct stat after;
-    return digest_size == 32 && !fstat(fd, &after) &&
-           before->st_dev == after.st_dev && before->st_ino == after.st_ino &&
-           before->st_size == after.st_size &&
-           before->st_mtim.tv_sec == after.st_mtim.tv_sec &&
-           before->st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
-           before->st_ctim.tv_sec == after.st_ctim.tv_sec &&
-           before->st_ctim.tv_nsec == after.st_ctim.tv_nsec;
+    uint8_t digest[32];
+    if (!info || !file_stat || !S_ISREG(file_stat->st_mode) ||
+        file_stat->st_size < 0 ||
+        (!cached_sha256 && !digest_file(fd, file_stat->st_size, digest)) ||
+        fstat(fd, &after) || !lat_guest_pe_same_file_v2(file_stat, &after)) {
+        return invalid(error, error_size, "cannot identify mapped PE image");
+    }
+    memcpy(info->source_sha256, cached_sha256 ? cached_sha256 : digest, sizeof(digest));
+    return 0;
 }
 
 static int consider_image_range(uint64_t file_offset, uint64_t mapping_size,
@@ -106,10 +123,10 @@ static int consider_image_range(uint64_t file_offset, uint64_t mapping_size,
 
 int lat_guest_pe_inspect_mapping_v2(int fd, uint64_t guest_start,
                                     uint64_t mapping_size, uint64_t file_offset,
-                                    LatGuestPeInfoV2 *info,
+                                    LatGuestPeInfoV2 *info, struct stat *file_stat,
                                     char *error, size_t error_size)
 {
-    if (!info || !mapping_size || guest_start > UINT64_MAX - mapping_size ||
+    if (!info || !file_stat || !mapping_size || guest_start > UINT64_MAX - mapping_size ||
         file_offset > UINT64_MAX - mapping_size) {
         return invalid(error, error_size, "invalid mapped PE range");
     }
@@ -173,18 +190,17 @@ int lat_guest_pe_inspect_mapping_v2(int fd, uint64_t guest_start,
     if (!output.exec_range_count) {
         return invalid(error, error_size, "mapping has no PE executable bytes");
     }
-    if (!digest_file(fd, &status, output.source_sha256)) {
-        return invalid(error, error_size, "cannot identify mapped PE image");
-    }
+    *file_stat = status;
     *info = output;
     return 0;
 }
 
 int lat_guest_pe_inspect_image_v2(int fd, uint64_t guest_base,
                                   uint64_t mapping_size, LatGuestPeInfoV2 *info,
+                                  struct stat *file_stat,
                                   char *error, size_t error_size)
 {
-    if (!info || !guest_base || !mapping_size ||
+    if (!info || !file_stat || !guest_base || !mapping_size ||
         guest_base > UINT64_MAX - mapping_size) {
         return invalid(error, error_size, "invalid mapped PE image range");
     }
@@ -227,9 +243,7 @@ int lat_guest_pe_inspect_image_v2(int fd, uint64_t guest_base,
     if (!output.exec_range_count) {
         return invalid(error, error_size, "mapping has no PE executable bytes");
     }
-    if (!digest_file(fd, &status, output.source_sha256)) {
-        return invalid(error, error_size, "cannot identify mapped PE image");
-    }
+    *file_stat = status;
     *info = output;
     return 0;
 }
