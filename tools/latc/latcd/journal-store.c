@@ -103,6 +103,12 @@ static bool lock_store(int fd, int mode)
     return result == 0;
 }
 
+int latcd_journal_prepare_root(const char *cache)
+{
+    int root = root_open(cache, true);
+    return root < 0 ? -1 : close(root);
+}
+
 static bool read_exact(int fd, void *bytes, size_t size)
 {
     size_t done = 0;
@@ -166,6 +172,44 @@ static bool hash_fd(int fd, uint8_t digest[32])
     gsize size = 32;
     if (ok) g_checksum_get_digest(hash, digest, &size);
     g_checksum_free(hash);
+    return ok;
+}
+
+static bool copy_bound_source(int source, const struct stat *before, int directory,
+                              const uint8_t expected[32])
+{
+    int output = openat(directory, "source", O_WRONLY | O_CLOEXEC | O_CREAT |
+                        O_EXCL | O_NOFOLLOW, 0600);
+    if (output < 0) return false;
+    GChecksum *hash = g_checksum_new(G_CHECKSUM_SHA256);
+    uint8_t buffer[65536], digest[32];
+    off_t offset = 0;
+    bool ok = true;
+    while (ok && offset < before->st_size) {
+        ssize_t count = pread(source, buffer, MIN((off_t)sizeof(buffer),
+                              before->st_size - offset), offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) { ok = false; break; }
+        for (ssize_t done = 0; done < count; ) {
+            ssize_t written = write(output, buffer + done, count - done);
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) { ok = false; break; }
+            done += written;
+        }
+        g_checksum_update(hash, buffer, count);
+        offset += count;
+    }
+    gsize size = sizeof(digest);
+    g_checksum_get_digest(hash, digest, &size);
+    g_checksum_free(hash);
+    struct stat after;
+    ok = ok && !memcmp(digest, expected, size) && !fstat(source, &after) &&
+        before->st_size == after.st_size && before->st_mtim.tv_sec == after.st_mtim.tv_sec &&
+        before->st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
+        before->st_ctim.tv_sec == after.st_ctim.tv_sec &&
+        before->st_ctim.tv_nsec == after.st_ctim.tv_nsec &&
+        !fchmod(output, 0400) && !fsync(output);
+    if (close(output)) ok = false;
     return ok;
 }
 
@@ -678,10 +722,11 @@ static int reuse_bitmap(int directory, const char *name, const Registration *exp
                                   &record.identity, true, error, error_size);
 }
 
-static int register_stream(const char *cache, const char *snapshot,
+static int register_stream(const char *cache, const char *snapshot, int source_fd,
     const uint8_t source_sha[32], const uint8_t build[32], const uint8_t codegen[32],
     int config_fd, uint64_t capacity, uint64_t max_bytes,
-    char stream[33], int *directory_fd, int *bitmap_fd, char *error, size_t error_size)
+    char stream[33], int *directory_fd, int *bitmap_fd,
+    LatKeyJournalIdentity *identity, char *error, size_t error_size)
 {
     stream[0] = 0;
     if (directory_fd) *directory_fd = -1;
@@ -709,7 +754,11 @@ static int register_stream(const char *cache, const char *snapshot,
         return fail(error, error_size, "journal source requires x86-64 configuration");
     int root = root_open(cache, true);
     if (root < 0) return fail(error, error_size, "cannot create journal store");
-    if (!lock_store(root, LOCK_EX) || stat(snapshot, &st) ||
+    int source_mode = source_fd < 0 ? -1 : fcntl(source_fd, F_GETFL);
+    bool source_ok = source_fd < 0 ? !stat(snapshot, &st) :
+        source_mode >= 0 && (source_mode & O_ACCMODE) == O_RDONLY &&
+        !fstat(source_fd, &st) && (uint64_t)st.st_size <= LATCD_JOURNAL_MAX_SOURCE_BYTES;
+    if (!lock_store(root, LOCK_EX) || !source_ok ||
         !S_ISREG(st.st_mode) || st.st_size <= 0) {
         close(root);
         return fail(error, error_size, "cannot lock journal store or stat snapshot");
@@ -725,6 +774,7 @@ static int register_stream(const char *cache, const char *snapshot,
             close(existing);
             close(root);
             if (*bitmap_fd < 0) return -1;
+            if (identity) *identity = record.identity;
             memcpy(stream, name, sizeof(name));
             return 0;
         }
@@ -770,8 +820,9 @@ static int register_stream(const char *cache, const char *snapshot,
     int directory = directory_at(parent, temporary, false);
     bool ok = directory >= 0;
     /* Pin the verified snapshot without duplicating the large source bytes. */
-    ok = ok && !linkat(AT_FDCWD, snapshot, directory, "source", 0) &&
-        !fchmodat(directory, "source", 0400, 0) &&
+    ok = ok && (source_fd >= 0 ? copy_bound_source(source_fd, &st, directory, source_sha) :
+        !linkat(AT_FDCWD, snapshot, directory, "source", 0) &&
+        !fchmodat(directory, "source", 0400, 0)) &&
         write_file(directory, "config", config, config_size);
     int bitmap = -1;
     if (ok && bitmap_fd) {
@@ -804,6 +855,7 @@ static int register_stream(const char *cache, const char *snapshot,
     if (parent != root) close(parent);
     close(root);
     if (!ok) return fail(error, error_size, "cannot persist journal registration");
+    if (identity) *identity = record.identity;
     memcpy(stream, name, sizeof(name));
     return 0;
 }
@@ -813,8 +865,8 @@ int latcd_journal_register(const char *cache, const char *snapshot,
     int config_fd, uint64_t capacity, uint64_t max_bytes,
     char stream[33], char *error, size_t error_size)
 {
-    return register_stream(cache, snapshot, source_sha, build, codegen, config_fd,
-                           capacity, max_bytes, stream, NULL, NULL, error, error_size);
+    return register_stream(cache, snapshot, -1, source_sha, build, codegen, config_fd,
+                           capacity, max_bytes, stream, NULL, NULL, NULL, error, error_size);
 }
 
 int latcd_journal_register_capability(const char *cache, const char *snapshot,
@@ -826,8 +878,8 @@ int latcd_journal_register_capability(const char *cache, const char *snapshot,
         errno = EINVAL;
         return fail(error, error_size, "missing journal directory output");
     }
-    return register_stream(cache, snapshot, source_sha, build, codegen, config_fd,
-                           capacity, max_bytes, stream, directory_fd, NULL, error, error_size);
+    return register_stream(cache, snapshot, -1, source_sha, build, codegen, config_fd,
+                           capacity, max_bytes, stream, directory_fd, NULL, NULL, error, error_size);
 }
 
 int latcd_journal_register_bitmap(const char *cache, const char *snapshot,
@@ -836,6 +888,18 @@ int latcd_journal_register_bitmap(const char *cache, const char *snapshot,
     char stream[33], int *bitmap_fd, char *error, size_t error_size)
 {
     if (!bitmap_fd) return fail(error, error_size, "missing journal bitmap output");
-    return register_stream(cache, snapshot, source_sha, build, codegen, config_fd,
-                           span, max_bytes, stream, NULL, bitmap_fd, error, error_size);
+    return register_stream(cache, snapshot, -1, source_sha, build, codegen, config_fd,
+                           span, max_bytes, stream, NULL, bitmap_fd, NULL, error, error_size);
+}
+
+int latcd_journal_register_bitmap_source(const char *cache, int source_fd,
+    const uint8_t source_sha[32], const uint8_t build[32], const uint8_t codegen[32],
+    int config_fd, uint64_t span, uint64_t max_bytes, LatKeyJournalIdentity *identity,
+    char stream[33], int *bitmap_fd, char *error, size_t error_size)
+{
+    if (source_fd < 0 || !bitmap_fd || !identity) {
+        return fail(error, error_size, "invalid local bitmap registration arguments");
+    }
+    return register_stream(cache, NULL, source_fd, source_sha, build, codegen, config_fd,
+                           span, max_bytes, stream, NULL, bitmap_fd, identity, error, error_size);
 }

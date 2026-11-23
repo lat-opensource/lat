@@ -624,6 +624,16 @@ not covered by the frozen cache remain JIT fallbacks. The terminal state is
 recovered from a valid persisted current after daemon restart. Set
 `LATCD_SINGLE_GENERATION=0` to restore the legacy multi-generation behavior.
 
+For an opt-in local bitmap cold run, set `LATX_AOT_V2_KEY_BITMAP=1` along
+with single-generation cold mode and a private cache. Use the same cache
+with `latcd --serve --flush-only`. The runner records eligible PE and ELF
+keys before TB publication, without synchronous daemon submission on exit.
+After the program and its children exit, run `latcd --flush-all` on that
+cache's daemon socket. A live producer lease causes flush to fail rather
+than freeze an incomplete generation. This mode does not support startup
+precompile or the diagnostic collection overrides; ordinary launches keep
+their existing collection mode.
+
 Both policies use same-job base CFG reuse by default when compiling a planned
 module from an explicit TB set. Exact jobs and compatibility deltas linked
 from a native base do not need a reusable CFG artifact. Set

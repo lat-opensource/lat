@@ -6,6 +6,8 @@
 #define LATCD_JOURNAL_MAX_STREAMS 128u
 #define LATCD_JOURNAL_MAX_BITMAPS 512u
 #define LATCD_JOURNAL_CONFIG_LIMIT 4096u
+#define LATCD_JOURNAL_DEFAULT_BYTES (UINT64_C(16) << 30)
+#define LATCD_JOURNAL_MAX_SOURCE_BYTES (UINT64_C(1) << 30)
 
 /* snapshot is a daemon-owned verified copy, never the producer's original.
  * Functions perform I/O; callers must not hold translation/service/cache locks.
@@ -30,6 +32,14 @@ int latcd_journal_register_bitmap(const char *cache, const char *snapshot,
     const uint8_t source_sha[32], const uint8_t build[32], const uint8_t codegen[32],
     int config_fd, uint64_t span, uint64_t max_bytes,
     char stream[33], int *bitmap_fd, char *error, size_t error_size);
+/* Local host producer entry. On first registration, copy and verify the
+ * read-only source inside protected staging; reuse needs no second copy.
+ */
+int latcd_journal_register_bitmap_source(const char *cache, int source_fd,
+    const uint8_t source_sha[32], const uint8_t build[32], const uint8_t codegen[32],
+    int config_fd, uint64_t span, uint64_t max_bytes, LatKeyJournalIdentity *identity,
+    char stream[33], int *bitmap_fd, char *error, size_t error_size);
+int latcd_journal_prepare_root(const char *cache);
 int latcd_journal_recover(const char *cache, const uint8_t build[32],
     const uint8_t codegen[32], uint64_t max_bytes, unsigned *count,
     char *error, size_t error_size);

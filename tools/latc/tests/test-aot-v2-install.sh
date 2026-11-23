@@ -126,6 +126,35 @@ LD_LIBRARY_PATH="$runtime_dir" LATX_AOT=0 LATC_DISABLE_PRETRANSLATE=1 \
   timeout 120 "$runner" -L "$rootfs" "$guest" \
   >"$work/jit.stdout" 2>"$work/jit.stderr"
 
+bitmap=$work/bitmap
+mkdir -m 700 "$bitmap"
+LD_LIBRARY_PATH="$runtime_dir" LATX_AOT=0 LATX_AOT_V2=1 \
+LATX_AOT_V2_AUTOSTART=0 LATX_AOT_V2_SINGLE_GEN_COLD=1 LATX_AOT_V2_KEY_BITMAP=1 \
+LATX_AOT_V2_CACHE_DIR="$bitmap/cache" LATX_AOT_V2_LATCD_SOCKET="$bitmap/absent.sock" \
+LATX_AOT_V2_REPORT=1 LATC_DISABLE_PRETRANSLATE=1 \
+  timeout 120 "$runner" -L "$rootfs" "$guest" \
+  >"$bitmap/guest.stdout" 2>"$bitmap/guest.stderr"
+cmp "$work/jit.stdout" "$bitmap/guest.stdout"
+test ! -e "$bitmap/absent.sock"
+grep -Eq 'bitmap stats .*new_keys=[1-9]' "$bitmap/guest.stderr"
+if grep -Eq 'compiler_submissions=[1-9]' "$bitmap/guest.stderr"; then exit 1; fi
+python3 - "$bitmap/cache" "$guest" <<'PY'
+import hashlib
+from pathlib import Path
+import sys
+
+cache, guest = map(Path, sys.argv[1:])
+source = hashlib.sha256(guest.read_bytes()).digest()
+for bitmap in cache.glob(".journals/*/keys"):
+    data = bitmap.read_bytes()
+    if data[48:80] == source:
+        assert data[:8] == b"LATKBMP\0" and any(data[192:])
+        break
+else:
+    raise AssertionError("runner did not persist any key for the guest executable")
+assert not list(cache.glob("*.current"))
+PY
+
 phase=$work/cold
 mkdir -m 700 "$phase"
 socket=$phase/latcd.sock

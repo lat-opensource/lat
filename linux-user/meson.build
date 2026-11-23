@@ -37,9 +37,11 @@ if 'CONFIG_LATX' in config_host
   linux_user_ss.add(files('../tools/latc/aot-v2/common/single-current.c',
                           '../tools/latc/aot-v2/compiler/module-inspect.c',
                           '../tools/latc/aot-v2/runtime/elf-validate.c'))
+  linux_user_ss.add(when: 'TARGET_X86_64',
+                    if_true: files('../tools/latc/latcd/journal-store.c'))
   linux_user_ss.add(declare_dependency(include_directories: include_directories(
     '../tools/latc/aot-v2/include', '../tools/latc/aot-v2/compiler',
-    '../tools/latc/aot-v2/runtime')))
+    '../tools/latc/aot-v2/runtime', '../tools/latc/latcd')))
 endif
 
 if 'CONFIG_LATX' in config_host

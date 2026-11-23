@@ -13,6 +13,7 @@
 #include "latc-build-id.h"
 #include "latcd-client.h"
 #include "latcd-protocol.h"
+#include "journal-store.h"
 #include "auto-config.h"
 #include "lat-tb-key-set.h"
 #include "lat-single-current.h"
@@ -123,6 +124,7 @@ typedef struct LatAotV2ModuleStats {
     LatGuestElfRangeV2 key_exec_ranges[LAT_GUEST_ELF_MAX_EXEC_RANGES];
     char journal_epoch[33];
     uint64_t journal_id;
+    _Atomic(LatKeyBitmap *) key_bitmap;
     struct LatAotV2ModuleStats *next;
 } LatAotV2ModuleStats;
 
@@ -296,6 +298,8 @@ static bool aot_v2_reject_miss;
 /* Collect keys without loading provisional modules into the live process. */
 static bool aot_v2_collect_only;
 static bool key_journal_enabled;
+static bool key_bitmap_enabled;
+static _Atomic uint64_t bitmap_commits;
 static int key_journal_config_fd = -1;
 static GBytes *pe_submission_config;
 static uint8_t key_journal_config_digest[32];
@@ -510,7 +514,7 @@ static void session_start_heartbeat_thread(void)
 
 static void session_initialize(void)
 {
-    if (lat_aot_read_only() || !latc_aot_v2_mapping_enabled() ||
+    if (key_bitmap_enabled || lat_aot_read_only() || !latc_aot_v2_mapping_enabled() ||
         (lat_aot_single_generation_cold() && !single_cold_config)) return;
     pthread_mutex_lock(&session_state_lock);
     if (atomic_load_explicit(&session_active, memory_order_acquire)) {
@@ -625,6 +629,7 @@ static bool single_env_reserved(const char *entry)
            g_str_has_prefix(entry, "LATX_AOT_V2_CACHE_DIR=") ||
            g_str_has_prefix(entry, "LATX_AOT_V2_LATCD_SOCKET=") ||
            g_str_has_prefix(entry, "LATX_AOT_V2_MODULE=") ||
+           g_str_has_prefix(entry, "LATX_AOT_V2_KEY_BITMAP=") ||
            g_str_has_prefix(entry, "LATX_AOT_V2_SINGLE_GEN_READ_ONLY=") ||
            g_str_has_prefix(entry, "LATX_AOT_V2_SINGLE_GEN_COLD=");
 }
@@ -638,7 +643,7 @@ char **latc_aot_v2_prepare_exec_env(char **envp)
     }
     size_t count = 0;
     while (envp && envp[count]) count++;
-    char **prepared = g_new0(char *, count + (warm || cold ? 9 : 5));
+    char **prepared = g_new0(char *, count + (warm || cold ? 10 : 5));
     size_t used = 0;
     for (size_t i = 0; i < count; i++) {
         if (((warm || cold) && single_env_reserved(envp[i])) ||
@@ -652,6 +657,7 @@ char **latc_aot_v2_prepare_exec_env(char **envp)
                                          "LATX_AOT_V2_SINGLE_GEN_COLD=1");
         if (cold) {
             prepared[used++] = g_strdup_printf("LATX_AOT_V2_LATCD_SOCKET=%s", lat_aot_socket_path());
+            if (key_bitmap_enabled) prepared[used++] = g_strdup("LATX_AOT_V2_KEY_BITMAP=1");
         }
     }
     if (!session) return prepared;
@@ -850,6 +856,8 @@ void latc_aot_v2_consume_environment(void)
     key_journal_enabled = !lat_aot_read_only() &&
                           !lat_aot_single_generation_cold() &&
                           getenv("LATX_AOT_V2_KEY_JOURNAL") != NULL;
+    key_bitmap_enabled = lat_aot_single_generation_cold() &&
+                         g_strcmp0(getenv("LATX_AOT_V2_KEY_BITMAP"), "1") == 0;
     cached_trace_tb_pc = getenv("LATC_TRACE_TB_PC");
     cached_trace_tb_mask = getenv("LATC_TRACE_TB_MASK");
     cached_trace_key = getenv("LATC_TRACE_KEY");
@@ -882,7 +890,7 @@ static _Atomic int submission_channel = -1;
 
 void latc_aot_v2_prepare_submission_channel(void)
 {
-    if (lat_aot_read_only() || !latc_aot_v2_mapping_enabled() ||
+    if (key_bitmap_enabled || lat_aot_read_only() || !latc_aot_v2_mapping_enabled() ||
         (lat_aot_single_generation_cold() && !single_cold_config) ||
         aot_v2_strict || aot_v2_reject_miss ||
         (getenv("LATC_STRICT_FILE_AOT") && !getenv("LATC_STRICT_AOT_COLLECT")) ||
@@ -1372,6 +1380,10 @@ void latc_aot_v2_report_stats(void)
     submit_runtime_tbsets();
     write_stats_snapshot();
     if (!getenv("LATX_AOT_V2_REPORT")) return;
+    if (key_bitmap_enabled) {
+        fprintf(stderr, "latx: AOT v2 bitmap stats pid=%d new_keys=%llu\n", getpid(),
+                (unsigned long long)atomic_load_explicit(&bitmap_commits, memory_order_relaxed));
+    }
     LatAotRegistryCountsV2 registry_counts = {0};
     if (registry_initialized) {
         pthread_mutex_lock(&elf_tracker_lock);
@@ -1958,14 +1970,59 @@ bool latc_aot_v2_key_resume_jrra(target_ulong pc, uint32_t cflags)
     return resume;
 }
 
+static bool key_in_exact_ranges(const LatAotV2ModuleStats *stats, uint64_t rva)
+{
+    for (unsigned i = 0; i < stats->key_exec_range_count; i++) {
+        if (rva >= stats->key_exec_ranges[i].begin &&
+            rva < stats->key_exec_ranges[i].end) return true;
+    }
+    return false;
+}
+
+static LatAotV2ModuleStats *bitmap_candidate(uint64_t pc, uint32_t cflags,
+                                             LatTbKey *key)
+{
+    if (cflags & CF_INVALID) return NULL;
+    LatAotV2ModuleStats *stats = module_stats_for_pc(pc);
+    if (!stats) return NULL;
+    uint64_t base = atomic_load(&stats->source_base);
+    if (pc < base || !key_in_exact_ranges(stats, pc - base) ||
+        (stats->pe_image && read_pe_runtime_jump_pattern(pc, NULL))) return NULL;
+    *key = (LatTbKey){ .guest_rva = pc - base, .flags = aot_v2_semantic_flags(cflags) };
+    return stats;
+}
+
+static void commit_bitmap_key(const LatKeyBitmap *bitmap, const LatTbKey *key)
+{
+    int result = lat_key_bitmap_commit(bitmap, key);
+    if (result < 0) {
+        fprintf(stderr, "latx: invalid local journal key at RVA 0x%llx\n",
+                (unsigned long long)key->guest_rva);
+        _exit(125);
+    }
+    if (result) atomic_fetch_add_explicit(&bitmap_commits, 1, memory_order_relaxed);
+}
+
 void latc_aot_v2_key_gate(CPUState *cpu, target_ulong pc, uint32_t cflags)
 {
-    if (!key_journal_enabled) return;
-    if (atomic_load_explicit(&key_discovery_failed, memory_order_acquire)) {
+    if (!key_journal_enabled && !key_bitmap_enabled) return;
+    if (key_journal_enabled && atomic_load_explicit(&key_discovery_failed, memory_order_acquire)) {
         fprintf(stderr, "latx: journal gate cannot classify a failed file discovery\n");
         _exit(125);
     }
     bool discovery = atomic_load_explicit(&pending_key_discovery, memory_order_acquire);
+    if (key_bitmap_enabled) {
+        LatTbKey key;
+        LatAotV2ModuleStats *stats = bitmap_candidate(pc, cflags, &key);
+        LatKeyBitmap *bitmap = stats ? atomic_load_explicit(&stats->key_bitmap,
+                                             memory_order_acquire) : NULL;
+        if (bitmap) {
+            commit_bitmap_key(bitmap, &key);
+            return;
+        }
+        if (!stats && !discovery) return;
+        goto retry;
+    }
     LatAotV2ModuleStats *stats = module_stats_for_pc(pc);
     bool committed = false;
     if (stats && pc >= atomic_load(&stats->source_base)) {
@@ -1978,6 +2035,7 @@ void latc_aot_v2_key_gate(CPUState *cpu, target_ulong pc, uint32_t cflags)
         pthread_mutex_unlock(&tbset_lock);
     }
     if (!discovery && (!stats || committed)) return;
+retry:
     if (!key_retry.scope_active || key_retry.cpu != cpu || key_retry.pending) {
         fprintf(stderr, "latx: journal gate requires a runtime retry scope pc=0x%llx\n",
                 (unsigned long long)pc);
@@ -2372,7 +2430,7 @@ static void sync_lookup_pe_manifest(target_ulong guest_pc)
 
 void latc_aot_v2_note_jit_key(target_ulong guest_pc, uint32_t cflags)
 {
-    if (!latc_aot_v2_mapping_enabled()) {
+    if (key_bitmap_enabled || !latc_aot_v2_mapping_enabled()) {
         return;
     }
     if (pe_source_for_pc(guest_pc, NULL) &&
@@ -2513,6 +2571,7 @@ static int tbset_entry_compare(gconstpointer left, gconstpointer right)
 
 static bool submit_runtime_tbsets(void)
 {
+    if (key_bitmap_enabled) return true;
     const char *socket = lat_aot_socket_path();
     bool cold = lat_aot_single_generation_cold();
     if (!socket || !*socket || (cold && !single_cold_config)) return true;
@@ -2795,7 +2854,7 @@ static void *runtime_tbset_submission_thread(void *opaque)
 
 static void schedule_runtime_tbset_submission(void)
 {
-    if (lat_aot_read_only()) return;
+    if (key_bitmap_enabled || lat_aot_read_only()) return;
 #ifndef CONFIG_LOONGARCH_NEW_WORLD
     /* Guest fork uses raw clone on the old-world ABI. Keep libc-owning
      * submission work on the guest thread so fork children cannot inherit a
@@ -2840,7 +2899,7 @@ void latc_aot_v2_start_deferred_submission(void)
 static bool precompile_enabled(void)
 {
     const char *value = getenv("LATX_AOT_V2_PRECOMPILE");
-    return !lat_aot_read_only() && value && !strcmp(value, "1") &&
+    return !key_bitmap_enabled && !lat_aot_read_only() && value && !strcmp(value, "1") &&
            (!lat_aot_single_generation_cold() || single_cold_config);
 }
 
@@ -5534,11 +5593,115 @@ static int open_key_journal(LatAotV2ModuleStats *stats, char *error, size_t size
         register_broker_journal(stats, error, size);
 }
 
+typedef struct LatBitmapAttach {
+    LatAotV2ModuleStats *stats;
+    LatKeyBitmap *bitmap;
+    char error[256];
+} LatBitmapAttach;
+
+static void *attach_key_bitmap(void *opaque)
+{
+    LatBitmapAttach *attach = opaque;
+    LatAotV2ModuleStats *stats = attach->stats;
+    if (unshare(CLONE_FILES | CLONE_FS)) {
+        snprintf(attach->error, sizeof(attach->error),
+                 "cannot isolate journal worker descriptors: %s", strerror(errno));
+        return NULL;
+    }
+    uint8_t build[32], codegen[32];
+    const char *build_id = LATC_BUILD_ID;
+    if (strlen(build_id) != 64) {
+        g_strlcpy(attach->error, "invalid journal build identity", sizeof(attach->error));
+        return NULL;
+    }
+    for (unsigned i = 0; i < sizeof(build); i++) {
+        int hi = g_ascii_xdigit_value(build_id[2*i]);
+        int lo = g_ascii_xdigit_value(build_id[2*i+1]);
+        if (hi < 0 || lo < 0) {
+            g_strlcpy(attach->error, "invalid journal build identity", sizeof(attach->error));
+            return NULL;
+        }
+        build[i] = (hi << 4) | lo;
+    }
+    digest_bytes(build_id, 64, codegen);
+    uint64_t span = 0;
+    for (unsigned i = 0; i < stats->key_exec_range_count; i++) {
+        span = MAX(span, stats->key_exec_ranges[i].end);
+    }
+    int config = sealed_config_fd("latc-bitmap-config", single_cold_config,
+                                  attach->error, sizeof(attach->error));
+    if (config < 0) return NULL;
+    LatKeyJournalIdentity identity;
+    char epoch[33];
+    int fd = -1;
+    int result = latcd_journal_register_bitmap_source(lat_aot_cache_path(),
+        stats->source_fd, stats->source_sha256, build, codegen, config, span,
+        LATCD_JOURNAL_DEFAULT_BYTES, &identity, epoch, &fd,
+        attach->error, sizeof(attach->error));
+    close(config);
+    if (result) return NULL;
+    LatKeyBitmap *bitmap = g_new0(LatKeyBitmap, 1);
+    if (memcmp(identity.config_sha256, single_config_digest, 32) ||
+        !latc_aot_v2_record_journal_epoch(epoch)) {
+        g_strlcpy(attach->error, "cannot bind or protect journal bitmap", sizeof(attach->error));
+    } else if (!lat_key_bitmap_map(fd, span, &identity, bitmap,
+                                   attach->error, sizeof(attach->error))) {
+        attach->bitmap = bitmap;
+    }
+    close(fd);
+    if (!attach->bitmap) g_free(bitmap);
+    return NULL;
+}
+
+static void service_bitmap_retry(void)
+{
+    LatTbKey key;
+    LatAotV2ModuleStats *stats = bitmap_candidate(key_retry.pc, key_retry.cflags, &key);
+    if (!stats) return;
+
+    /* Pin the tracked source fd across the worker's private-table copy. */
+    pthread_mutex_lock(&submission_lock);
+    LatKeyBitmap *bitmap = atomic_load_explicit(&stats->key_bitmap, memory_order_acquire);
+    if (!bitmap) {
+        LatBitmapAttach attach = { .stats = stats };
+        pthread_t worker;
+        sigset_t blocked, previous;
+        sigfillset(&blocked);
+        sigdelset(&blocked, SIGSEGV);
+        sigdelset(&blocked, SIGBUS);
+        sigdelset(&blocked, SIGFPE);
+        sigdelset(&blocked, SIGILL);
+        int error = pthread_sigmask(SIG_SETMASK, &blocked, &previous);
+        if (!error) {
+            error = pthread_create(&worker, NULL, attach_key_bitmap, &attach);
+            pthread_sigmask(SIG_SETMASK, &previous, NULL);
+        }
+        if (!error) error = pthread_join(worker, NULL);
+        bitmap = attach.bitmap;
+        if (error || !bitmap) {
+            char source[65];
+            digest_hex(stats->source_sha256, source);
+            fprintf(stderr, "latx: local journal attachment failed at pc=0x%llx source=%s: %s\n",
+                    (unsigned long long)key_retry.pc, source,
+                    error ? strerror(error) : attach.error);
+            _exit(125);
+        }
+        atomic_store_explicit(&stats->key_bitmap, bitmap, memory_order_release);
+    }
+    pthread_mutex_unlock(&submission_lock);
+    commit_bitmap_key(bitmap, &key);
+}
+
 bool latc_aot_v2_key_retry_service(CPUState *cpu)
 {
     if (!key_retry.pending) return false;
     g_assert(!have_mmap_lock() && !cpu->running && !cpu_in_exclusive_context(cpu));
     drain_mappings();
+    if (key_bitmap_enabled) {
+        sync_lookup_pe_manifest(key_retry.pc);
+        service_bitmap_retry();
+        goto resume;
+    }
     char error[256] = {0};
     /* Match fork/relocation ordering and pin source/channel fds through I/O. */
     pthread_mutex_lock(&submission_lock);
@@ -5583,6 +5746,7 @@ bool latc_aot_v2_key_retry_service(CPUState *cpu)
             (unsigned long long)key_retry.pc, error);
         _exit(125);
     }
+resume:
     if (key_retry.atomic_step) cpu->exception_index = -1;
     else {
         cpu->cflags_next_tb = key_retry.outer_cflags;
@@ -5596,6 +5760,23 @@ bool latc_aot_v2_key_retry_service(CPUState *cpu)
 
 int latc_aot_v2_prepare(CPUArchState *env)
 {
+    if (key_bitmap_enabled) {
+        const char *cache = lat_aot_cache_path();
+        if (getenv("LATX_AOT_V2_PRECOMPILE") || getenv("LATC_STRICT_AOT_COLLECT") ||
+            getenv("LATX_AOT_V2_COLLECT_PE_ONLY") || getenv("LATX_AOT_V2_COLLECT_ONLY")) {
+            fprintf(stderr, "latx: local journal cannot be combined with precompile or collection overrides\n");
+            _exit(125);
+        }
+        if (!single_cold_config || !cache || !*cache ||
+            (mkdir(cache, 0700) && errno != EEXIST) || latcd_journal_prepare_root(cache)) {
+            fprintf(stderr, "latx: local journal requires a private cold cache and effective configuration\n");
+            _exit(125);
+        }
+        pthread_mutex_lock(&protected_object_lock);
+        bool initialized = initialize_protected_journal_root_locked();
+        pthread_mutex_unlock(&protected_object_lock);
+        if (!initialized) _exit(125);
+    }
     if (latc_aot_v2_mapping_enabled() && lat_aot_socket_path() &&
         !pe_submission_config) {
         LatTranslationConfig config;
