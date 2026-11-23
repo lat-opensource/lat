@@ -602,6 +602,7 @@ $(BUILD)/tests/test-guest-fd-table: tests/test-guest-fd-table.c \
 	  $(LDLIBS) -pthread -Wl,--wrap=close
 
 $(BUILD)/tests/test-journal-store: aot-v2/tests/test-journal-store.c latcd/main.c \
+aot-v2/tests/pe-fixture.h \
 		$(BUILD)/aot-v2/runtime/pe-image.o \
 		$(BUILD)/aot-v2/runtime/latcd-client.o \
 		$(BUILD)/latcd/journal-store.o $(BUILD)/aot-v2/common/key-journal.o \

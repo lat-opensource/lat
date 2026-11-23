@@ -24,6 +24,11 @@ int latcd_journal_register_capability(const char *cache, const char *snapshot,
 int latcd_journal_recover(const char *cache, const uint8_t build[32],
     const uint8_t codegen[32], uint64_t max_bytes, unsigned *count,
     char *error, size_t error_size);
+/* Read the exact config bound to the verified stream registration. */
+int latcd_journal_read_config(int directory, const char *stream,
+    const uint8_t build[32], const uint8_t codegen[32],
+    uint8_t config[LATCD_JOURNAL_CONFIG_LIMIT], size_t *config_size,
+    uint8_t source_sha[32], char *error, size_t error_size);
 /* Copy committed records into per-stream received.tbset, atomically preserving
  * prior received keys. This is quarantined receipt, NOT compile admission or a
  * protocol accepted/published sequence. Sources and executable RVAs are checked.

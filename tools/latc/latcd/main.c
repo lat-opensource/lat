@@ -6035,30 +6035,16 @@ static void load_single_generation_currents(LatcdService *service)
     closedir(entries);
 }
 
-static int read_single_request_config(int fd, LatcdEffectiveConfig *effective,
-                                      char *error, size_t error_size)
+static int decode_single_config(const void *bytes, size_t size,
+                                LatcdEffectiveConfig *effective,
+                                char *error, size_t error_size)
 {
     uint8_t build[32];
-    uint8_t bytes[LAT_TRANSLATION_CONFIG_HEADER_SIZE +
-        8 * (LAT_CONFIG_FIELD_COUNT + LAT_TRANSLATION_CONFIG_FEATURE_LIMIT)];
-    const int required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
-    int seals = fcntl(fd, F_GET_SEALS);
-    struct stat st;
-    if (seals < 0 || (seals & required) != required || fstat(fd, &st) ||
-        !S_ISREG(st.st_mode) || st.st_size < LAT_TRANSLATION_CONFIG_HEADER_SIZE ||
-        st.st_size > (off_t)sizeof(bytes)) {
-        return fail(error, error_size, "invalid or unsealed single-generation configuration");
-    }
-    ssize_t count;
-    do {
-        count = pread(fd, bytes, st.st_size, 0);
-    } while (count < 0 && errno == EINTR);
-    if (count != st.st_size || strlen(LATC_BUILD_ID) != 64 ||
-        hex_digest(LATC_BUILD_ID, build)) {
-        return fail(error, error_size, "cannot read single-generation configuration identity");
+    if (strlen(LATC_BUILD_ID) != 64 || hex_digest(LATC_BUILD_ID, build)) {
+        return fail(error, error_size, "invalid single-generation build identity");
     }
     LatTranslationConfig parsed;
-    if (lat_translation_config_decode(bytes, count, build, &parsed, error, error_size)) {
+    if (lat_translation_config_decode(bytes, size, build, &parsed, error, error_size)) {
         return -1;
     }
     if (!parsed.compatibility_complete || parsed.native_replay_domain ||
@@ -6069,8 +6055,31 @@ static int read_single_request_config(int fd, LatcdEffectiveConfig *effective,
     if (lat_translation_config_digest(&parsed, effective->digest, error, error_size)) {
         return -1;
     }
-    effective->bytes = g_bytes_new(bytes, count);
+    effective->bytes = g_bytes_new(bytes, size);
     return 0;
+}
+
+static int read_single_request_config(int fd, LatcdEffectiveConfig *effective,
+                                      char *error, size_t error_size)
+{
+    uint8_t bytes[LAT_TRANSLATION_CONFIG_HEADER_SIZE +
+        8 * (LAT_CONFIG_FIELD_COUNT + LAT_TRANSLATION_CONFIG_FEATURE_LIMIT)];
+    const int required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    struct stat st;
+    int seals = fcntl(fd, F_GET_SEALS);
+    if (seals < 0 || (seals & required) != required || fstat(fd, &st) ||
+        !S_ISREG(st.st_mode) || st.st_size < LAT_TRANSLATION_CONFIG_HEADER_SIZE ||
+        st.st_size > (off_t)sizeof(bytes)) {
+        return fail(error, error_size, "invalid or unsealed single-generation configuration");
+    }
+    ssize_t count;
+    do {
+        count = pread(fd, bytes, st.st_size, 0);
+    } while (count < 0 && errno == EINTR);
+    if (count != st.st_size) {
+        return fail(error, error_size, "cannot read single-generation configuration identity");
+    }
+    return decode_single_config(bytes, count, effective, error, error_size);
 }
 
 /* Consult only the typed current. Do not use legacy module keys or the pending
@@ -6258,12 +6267,12 @@ static void service_defer_request_locked(
     uint64_t source_size, uint64_t accepted_sequence,
     int64_t request_arrived_at_us, bool tbset_changed,
     const LatcdRequestV2 *request, const LatcdEffectiveConfig *effective,
-    LatcdResponseV2 *response)
+    bool wait_for_flush, LatcdResponseV2 *response)
 {
     LatcdSourceState *source_state = source_state_locked(service, source_key);
     source_state->runtime_accepted_sequence = accepted_sequence;
 
-    bool ready = true;
+    bool ready = !wait_for_flush;
     if (session_id) {
         LatcdSession *session = session_lookup_locked(service, session_id);
         if (session && !session->closed) {
@@ -6330,6 +6339,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
                                  int tbset_fd, const char *journal_config_path,
                                  const LatcdRequestV2 *request,
                                  const LatcdEffectiveConfig *effective,
+                                 const uint8_t *journal_source,
                                  LatcdResponseV2 *response)
 {
     response_init(response, request->request_id);
@@ -6355,6 +6365,15 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
                         error, sizeof(error))) {
         response->status = LATCD_STATUS_BAD_SOURCE;
         g_strlcpy(response->message, error, sizeof(response->message));
+        g_free(temporary_dir);
+        return -1;
+    }
+    if (journal_source && memcmp(response->source_sha256, journal_source, 32)) {
+        response->status = LATCD_STATUS_BAD_SOURCE;
+        g_strlcpy(response->message, "journal source identity mismatch",
+                  sizeof(response->message));
+        unlink(snapshot);
+        g_free(snapshot);
         g_free(temporary_dir);
         return -1;
     }
@@ -6592,13 +6611,16 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
     }
     bool session_request = request->operation == LATCD_OP_SUBMIT_SESSION_KEYS ||
                            request->operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS;
-    if ((session_request && (!effective || !g_hash_table_contains(service->active, key))) ||
+    bool journal_request = journal_source != NULL;
+    if (((session_request || journal_request) &&
+         (!effective || !g_hash_table_contains(service->active, key))) ||
         (effective && g_hash_table_contains(service->deferred, key))) {
         service_defer_request_locked(
             service, session_request ? request->request_id : 0,
             key, source_key, &identity,
             snapshot, tbset, tbset_canonical, source_size, accepted_sequence,
-            request_arrived_at_us, tbset_changed, request, effective, response);
+            request_arrived_at_us, tbset_changed, request, effective,
+            journal_request, response);
         pthread_mutex_unlock(&service->lock);
         return 0;
     }
@@ -6759,7 +6781,7 @@ static int service_queue_request(LatcdService *service, int source_fd, int tbset
 {
     return service_queue_request_configured(service, source_fd, tbset_fd,
                                             journal_config_path,
-                                            request, NULL, response);
+                                            request, NULL, NULL, response);
 }
 
 static void configured_submit_request(LatcdService *service, int source_fd,
@@ -6771,7 +6793,7 @@ static void configured_submit_request(LatcdService *service, int source_fd,
     response_init(response, request->request_id);
     if (configured_request_identity(service, config_fd, &effective, response)) return;
     service_queue_request_configured(service, source_fd, tbset_fd, NULL, request,
-                                     &effective, response);
+                                     &effective, NULL, response);
     g_bytes_unref(effective.bytes);
 }
 
@@ -6991,7 +7013,7 @@ static int journal_queue_receipts(const LatcdConfig *config,
             bool unchanged = previous &&
                 !strcmp(previous->digest, digest);
             pthread_mutex_unlock(&service->lock);
-            if (skip_unchanged && unchanged) {
+            if (skip_unchanged && unchanged && !service->single_generation) {
                 skipped++;
             } else if (!failures) {
             static _Atomic uint64_t request_sequence;
@@ -7006,8 +7028,30 @@ static int journal_queue_receipts(const LatcdConfig *config,
             LatcdResponseV2 item;
             g_autofree char *journal_config_path = g_build_filename(
                 root_path, name, "config", NULL);
-            int result = service_queue_request(service, source, receipt,
+            int result;
+            if (service->single_generation) {
+                LatcdEffectiveConfig effective = {0};
+                response_init(&item, request.request_id);
+                uint8_t encoded[LATCD_JOURNAL_CONFIG_LIMIT];
+                uint8_t registered_source[32];
+                size_t size;
+                result = latcd_journal_read_config(directory, name, build, codegen,
+                    encoded, &size, registered_source, item.message, sizeof(item.message));
+                if (!result) {
+                    result = decode_single_config(encoded, size, &effective,
+                                                   item.message, sizeof(item.message));
+                }
+                if (!result) {
+                    result = service_queue_request_configured(service, source,
+                        receipt, NULL, &request, &effective, registered_source,
+                        &item);
+                    g_bytes_unref(effective.bytes);
+                    if (!result && !item.accepted_sequence) result = -1;
+                }
+            } else {
+                result = service_queue_request(service, source, receipt,
                                                journal_config_path, &request, &item);
+            }
             accepted = MAX(accepted, item.accepted_sequence);
             published = MAX(published, item.published_sequence);
             if (result) {
@@ -7519,6 +7563,15 @@ static void register_journal(const LatcdConfig *config, int source, int config_f
 {
     *directory_fd = -1;
     response_init(response, request->request_id);
+    if (single_generation_enabled()) {
+        LatcdEffectiveConfig effective = {0};
+        if (read_single_request_config(config_fd, &effective, response->message,
+                                       sizeof(response->message))) {
+            response->status = LATCD_STATUS_BAD_REQUEST;
+            return;
+        }
+        g_bytes_unref(effective.bytes);
+    }
     uint8_t build[32], codegen[32];
     char error[sizeof(response->message)] = {0};
     char *temporary = g_build_filename(config->cache_dir, ".tmp", NULL);
@@ -7704,7 +7757,7 @@ static int run_service(const LatcdConfig *config)
     pthread_mutex_lock(&service.lock);
     write_stats_locked(&service);
     pthread_mutex_unlock(&service.lock);
-    if (recovered_journals) {
+    if (recovered_journals && !service.single_generation) {
         LatcdResponseV2 recovered = {0};
         response_init(&recovered, 1);
         if (journal_queue_receipts(config, &service, journal_build,
@@ -7744,9 +7797,11 @@ static int run_service(const LatcdConfig *config)
     GPtrArray *pending_flushes = g_ptr_array_new();
     while (!stop_requested) {
         finish_flush_requests(&service, pending_flushes, false);
-        admit_journal_receipts_periodically(
-            config, &service, journal_build, journal_codegen,
-            &last_journal_admission, &journal_admission_error);
+        if (!service.single_generation) {
+            admit_journal_receipts_periodically(
+                config, &service, journal_build, journal_codegen,
+                &last_journal_admission, &journal_admission_error);
+        }
         pthread_mutex_lock(&service.lock);
         unsigned closed_sessions = session_sweep_locked(
             &service, g_get_monotonic_time());
@@ -7948,6 +8003,10 @@ static int run_service(const LatcdConfig *config)
                 response.status = LATCD_STATUS_QUEUE_FULL;
                 g_strlcpy(response.message, "too many pending flush requests",
                           sizeof(response.message));
+            } else if (service.single_generation &&
+                       journal_queue_receipts(config, &service, journal_build,
+                                              journal_codegen, true, &response)) {
+                /* Never freeze a generation that missed a committed journal. */
             } else {
                 LatcdFlushRequest *flush = g_new0(LatcdFlushRequest, 1);
                 flush->client_fd = client;

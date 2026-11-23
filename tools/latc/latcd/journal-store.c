@@ -3,6 +3,7 @@
 #endif
 #include "journal-store.h"
 #include "lat-translation-config.h"
+#include "pe-image.h"
 
 #include <dirent.h>
 #include <elf.h>
@@ -158,6 +159,15 @@ static uint64_t stream_storage(uint64_t capacity)
 
 static bool executable_keys(int fd, const LatTbKeySet *keys)
 {
+    if (lat_pe_image_has_magic_fd_v2(fd)) {
+        LatPeImageV2 image;
+        if (lat_pe_image_read_fd_v2(fd, &image, NULL, 0)) return false;
+        for (size_t i = 0; i < keys->count; i++) {
+            if (!lat_pe_image_exec_offset_v2(&image, keys->keys[i].guest_rva,
+                                              NULL, NULL)) return false;
+        }
+        return true;
+    }
     struct stat st;
     Elf64_Ehdr header;
     if (fstat(fd, &st) || !read_exact(fd, &header, sizeof(header)) ||
@@ -264,35 +274,65 @@ out:
     return result;
 }
 
+static int read_stream_config(int directory, const char *name,
+    const uint8_t build[32], const uint8_t codegen[32], Registration *record,
+    uint8_t config[LATCD_JOURNAL_CONFIG_LIMIT], size_t *config_size,
+    char *error, size_t error_size)
+{
+    struct stat st;
+    int fd = readonly_file(directory, "registration", sizeof(*record), true, &st);
+    bool ok = fd >= 0 && st.st_size == sizeof(*record) &&
+              read_exact(fd, record, sizeof(*record));
+    if (fd >= 0) close(fd);
+    char epoch[33];
+    if (ok) hex(record->identity.epoch, 16, epoch);
+    if (!ok || memcmp(record->magic, "LATJREG1", 8) || strcmp(epoch, name) ||
+        memcmp(record->identity.build_sha256, build, 32) ||
+        memcmp(record->identity.codegen_sha256, codegen, 32) ||
+        !record->capacity || record->capacity > LAT_KEY_JOURNAL_MAX_SLOTS) {
+        return fail(error, error_size, "invalid journal registration");
+    }
+    fd = readonly_file(directory, "config", LATCD_JOURNAL_CONFIG_LIMIT, true, &st);
+    ok = fd >= 0 && read_exact(fd, config, st.st_size);
+    if (fd >= 0) close(fd);
+    if (!ok) return fail(error, error_size, "cannot read journal configuration");
+    LatTranslationConfig decoded;
+    uint8_t digest[32];
+    if (lat_translation_config_decode(config, st.st_size, build, &decoded,
+                                       error, error_size) ||
+        lat_translation_config_digest(&decoded, digest, error, error_size)) return -1;
+    if (memcmp(digest, record->identity.config_sha256, sizeof(digest))) {
+        return fail(error, error_size, "journal configuration identity mismatch");
+    }
+    *config_size = st.st_size;
+    return 0;
+}
+
+int latcd_journal_read_config(int directory, const char *stream,
+    const uint8_t build[32], const uint8_t codegen[32],
+    uint8_t config[LATCD_JOURNAL_CONFIG_LIMIT], size_t *config_size,
+    uint8_t source_sha[32], char *error, size_t error_size)
+{
+    Registration record;
+    int result = read_stream_config(directory, stream, build, codegen, &record,
+                                    config, config_size, error, error_size);
+    if (!result) memcpy(source_sha, record.identity.source_sha256, 32);
+    return result;
+}
+
 static int recover_stream(int root, const char *name, const uint8_t build[32],
                            const uint8_t codegen[32], uint64_t max_bytes,
                            uint64_t *bytes, uint64_t *received, char *error, size_t error_size)
 {
     int directory = directory_at(root, name, false);
-    int fd = -1;
     Registration record;
-    struct stat st;
-    bool ok = directory >= 0;
-    if (ok) fd = readonly_file(directory, "registration", sizeof(record), true, &st);
-    ok = ok && fd >= 0 && st.st_size == sizeof(record) && read_exact(fd, &record, sizeof(record));
-    if (fd >= 0) close(fd);
-    char epoch[33];
-    if (ok) hex(record.identity.epoch, 16, epoch);
-    ok = ok && !memcmp(record.magic, "LATJREG1", 8) && !strcmp(epoch, name) &&
-        !memcmp(record.identity.build_sha256, build, 32) &&
-        !memcmp(record.identity.codegen_sha256, codegen, 32) &&
-        record.capacity && record.capacity <= LAT_KEY_JOURNAL_MAX_SLOTS;
     uint8_t config[LATCD_JOURNAL_CONFIG_LIMIT], digest[32];
-    fd = ok ? readonly_file(directory, "config", sizeof(config), true, &st) : -1;
-    ok = ok && fd >= 0 && read_exact(fd, config, st.st_size);
-    if (fd >= 0) close(fd);
-    LatTranslationConfig decoded;
-    ok = ok && !lat_translation_config_decode(config, st.st_size, build, &decoded,
-                                                error, error_size) &&
-        !lat_translation_config_digest(&decoded, digest, error, error_size) &&
-        !memcmp(digest, record.identity.config_sha256, 32);
-    uint64_t size = ok ? sizeof(record) + st.st_size + stream_storage(record.capacity) : 0;
-    fd = ok ? readonly_file(directory, "source", max_bytes, false, &st) : -1;
+    size_t config_size;
+    bool ok = directory >= 0 && !read_stream_config(directory, name, build,
+        codegen, &record, config, &config_size, error, error_size);
+    uint64_t size = ok ? sizeof(record) + config_size + stream_storage(record.capacity) : 0;
+    struct stat st;
+    int fd = ok ? readonly_file(directory, "source", max_bytes, false, &st) : -1;
     ok = ok && fd >= 0 && hash_fd(fd, digest) &&
         !memcmp(digest, record.identity.source_sha256, 32);
     if (ok) size += st.st_size;
@@ -479,6 +519,18 @@ int latcd_journal_append(const char *cache, uint64_t journal_id,
     LatKeyJournal journal;
     if (directory < 0) {
         fail(error, error_size, "cannot open journal epoch directory");
+        goto out;
+    }
+    struct stat source_stat;
+    int snapshot = readonly_file(directory, "source", UINT64_MAX, false,
+                                 &source_stat);
+    LatTbKey key_copy = *key;
+    LatTbKeySet entry_set = { .count = 1, .keys = &key_copy };
+    bool executable = snapshot >= 0 && executable_keys(snapshot, &entry_set);
+    if (snapshot >= 0) close(snapshot);
+    if (!executable) {
+        fail(error, error_size, "journal key is outside executable source ranges");
+        close(directory);
         goto out;
     }
     if (lat_key_journal_open_at(directory, "keys", &selected.identity, true,

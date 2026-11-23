@@ -4,6 +4,7 @@
 #undef main
 #include "lat-translation-config.h"
 #include "latcd-client.h"
+#include "pe-fixture.h"
 #include <sys/mman.h>
 
 static void wait_ok(pid_t child)
@@ -522,6 +523,114 @@ static void check_range_edges(const char *parent, const char *source,
     g_free(root); g_free(cache);
 }
 
+static void check_configured_pe_recovery(const char *parent)
+{
+    g_setenv("LATCD_SINGLE_GENERATION", "1", TRUE);
+    g_autofree char *cache = g_build_filename(parent, "pe-cache", NULL);
+    g_autofree char *socket_path = g_build_filename(parent, "pe-socket", NULL);
+    g_autofree char *path = g_build_filename(parent, "fixture.exe", NULL);
+    uint8_t pe[FIXTURE_SIZE];
+    build_pe_fixture(pe);
+    g_assert_true(g_file_set_contents(path, (const char *)pe, sizeof(pe), NULL));
+    int source = open(path, O_RDONLY | O_CLOEXEC);
+    g_assert_cmpint(source, >=, 0);
+    LatcdConfig config = {
+        .cache_dir = cache, .socket_path = socket_path, .workers = 1,
+        .flush_only = true, .max_input = sizeof(pe), .max_jobs = 8,
+        .max_queue_bytes = 2 * sizeof(pe), .max_negative = 8,
+        .max_cache_bytes = 1048576, .compiler = "/bin/false",
+        .runner = "/bin/false", .runtime_dir = "/usr/lib", .cpu_seconds = 5,
+    };
+    char error[256];
+    LatTranslationConfig captured;
+    g_assert_cmpint(lat_translation_config_init(&captured, LATC_BUILD_ID,
+        LAT_CONFIG_ABI_X86_64, 1, error, sizeof(error)), ==, 0);
+    captured.values[LAT_CONFIG_PARALLEL] = 1;
+    captured.compatibility_complete = true;
+    GBytes *bytes;
+    g_assert_cmpint(lat_translation_config_encode(&captured, &bytes,
+        error, sizeof(error)), ==, 0);
+    int configuration = memfd_create("pe-journal-config", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    g_assert_cmpint(configuration, >=, 0);
+    gsize size;
+    const void *data = g_bytes_get_data(bytes, &size);
+    g_assert_cmpint(write(configuration, data, size), ==, size);
+    g_assert_cmpint(fcntl(configuration, F_ADD_SEALS,
+        F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL), ==, 0);
+    pid_t daemon = start_service(&config);
+    LatcdResponseV2 registered = request(&config, source, configuration, 4);
+    g_assert_cmpint(registered.status, ==, LATCD_STATUS_OK);
+    g_assert_cmpuint(strlen(registered.message), ==, 32);
+    uint64_t epoch = 0;
+    for (size_t i = 0; i < 8; i++) {
+        int high = g_ascii_xdigit_value(registered.message[2 * i]);
+        int low = g_ascii_xdigit_value(registered.message[2 * i + 1]);
+        epoch |= (uint64_t)((high << 4) | low) << (8 * i);
+    }
+    const uint64_t bad[] = {0x3000, 0x2180, 0x4200};
+    for (size_t i = 0; i < G_N_ELEMENTS(bad); i++) {
+        g_assert_cmpint(latcd_client_append_journal(socket_path, source,
+            configuration, registered.source_sha256, epoch, bad[i],
+            error, sizeof(error)), ==, -1);
+    }
+    int ready[2];
+    g_assert_cmpint(pipe(ready), ==, 0);
+    pid_t producer = fork();
+    g_assert_cmpint(producer, >=, 0);
+    if (!producer) {
+        close(ready[0]);
+        const uint64_t good[] = {0x2000, 0x217f, 0x41ff};
+        for (size_t i = 0; i < G_N_ELEMENTS(good); i++) {
+            g_assert_cmpint(latcd_client_append_journal(socket_path, source,
+                configuration, registered.source_sha256, epoch, good[i],
+                error, sizeof(error)), ==, 0);
+        }
+        g_assert_cmpint(write(ready[1], "C", 1), ==, 1);
+        for (;;) pause();
+    }
+    close(ready[1]);
+    char committed;
+    g_assert_cmpint(read(ready[0], &committed, 1), ==, 1);
+    close(ready[0]);
+    g_assert_cmpint(committed, ==, 'C');
+    g_assert_cmpint(kill(producer, SIGKILL), ==, 0);
+    g_assert_cmpint(kill(daemon, SIGKILL), ==, 0);
+    int status;
+    g_assert_cmpint(waitpid(producer, &status, 0), ==, producer);
+    g_assert_cmpint(WTERMSIG(status), ==, SIGKILL);
+    g_assert_cmpint(waitpid(daemon, &status, 0), ==, daemon);
+    g_assert_cmpint(WTERMSIG(status), ==, SIGKILL);
+    g_assert_cmpint(unlink(socket_path), ==, 0);
+    close(source);
+    g_assert_cmpint(unlink(path), ==, 0);
+    daemon = start_service(&config);
+    char source_hex[65], config_hex[65];
+    uint8_t digest[32];
+    digest_hex(registered.source_sha256, source_hex);
+    g_assert_cmpint(lat_translation_config_digest(&captured, digest,
+        error, sizeof(error)), ==, 0);
+    digest_hex(digest, config_hex);
+    g_autofree char *canonical = g_strdup_printf("%s/.tbsets/%s-%s.tbset",
+                                                 cache, source_hex, config_hex);
+    g_assert_false(g_file_test(canonical, G_FILE_TEST_EXISTS));
+    LatcdResponseV2 flush = operation(&config, -1, -1, 0, LATCD_OP_FLUSH_ALL);
+    g_assert_cmpint(flush.status, ==, LATCD_STATUS_COMPILE_FAILED);
+    g_assert_cmpuint(flush.accepted_sequence, >, 0);
+    LatTbKeySet set;
+    g_assert_cmpint(lat_tb_key_set_read_file(canonical, registered.source_sha256,
+        &set, error, sizeof(error)), ==, 0);
+    g_assert_cmpuint(set.count, ==, 3);
+    g_assert_true(lat_tb_key_set_contains(&set, 0x2000, 3));
+    g_assert_true(lat_tb_key_set_contains(&set, 0x217f, 3));
+    g_assert_true(lat_tb_key_set_contains(&set, 0x41ff, 3));
+    lat_tb_key_set_destroy(&set);
+    g_assert_cmpint(kill(daemon, SIGTERM), ==, 0);
+    wait_ok(daemon);
+    remove_tree(cache);
+    close(configuration);
+    g_bytes_unref(bytes);
+}
+
 int main(void)
 {
     g_setenv("LATCD_SINGLE_GENERATION", "0", TRUE);
@@ -696,6 +805,7 @@ int main(void)
     remove_tree(temporary);
     g_free(temporary);
     remove_tree(cache);
+    check_configured_pe_recovery(directory);
     g_assert_cmpint(rmdir(directory), ==, 0);
     close(configuration); g_bytes_unref(bytes);
     g_free(socket_path); g_free(source_path); g_free(cache); g_free(directory);
