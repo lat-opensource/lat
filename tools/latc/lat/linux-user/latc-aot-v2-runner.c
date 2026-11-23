@@ -1441,17 +1441,21 @@ void latc_aot_v2_report_coverage(bool before_exec)
         }
     }
     uint64_t sequence = atomic_fetch_add(&coverage_snapshot_sequence, 1) + 1;
+    uint64_t pe_misses = atomic_load(&pe_dispatch_misses);
     /* Exec success never returns; a later snapshot supersedes a failed exec. */
     fprintf(stderr, "latx: AOT v2 coverage pid=%ld image=%" PRIu64
             " sequence=%" PRIu64 " event=%s hits=%" PRIu64
             " file_misses=%" PRIu64 " unattributed_file_misses=%" PRIu64
             " anonymous_misses=%" PRIu64 " unknown_misses=%" PRIu64
+            " pe_hits=%" PRIu64 " pe_misses=%" PRIu64
             " invalidation_protection=%" PRIu64 " invalidation_code_write=%" PRIu64
             " revalidation_changed_code=%" PRIu64 "\n",
             (long)getpid(), image, sequence, before_exec ? "exec-attempt" : "exit",
-            atomic_load(&direct_targets), atomic_load(&file_dispatch_misses),
+            atomic_load(&direct_targets),
+            atomic_load(&file_dispatch_misses) + pe_misses,
             atomic_load(&unattributed_file_dispatch_misses),
             atomic_load(&anonymous_dispatch_misses), atomic_load(&unknown_dispatch_misses),
+            atomic_load(&pe_aot_lookups), pe_misses,
             atomic_load(&invalidation_reasons[LATC_AOT_V2_INVALIDATE_PROTECTION]),
             atomic_load(&invalidation_reasons[LATC_AOT_V2_INVALIDATE_CODE_WRITE]),
             atomic_load(&revalidation_changed_code));
@@ -6645,7 +6649,6 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
     }
 #endif
     /* Count successful C dispatches on both the registry and cached paths. */
-    LatAotV2RuntimeInstance *runtime = (void *)instance;
     if (runtime->stats) {
         atomic_fetch_add(&runtime->stats->aot_lookups, 1);
     }
