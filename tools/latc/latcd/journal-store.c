@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -26,6 +27,12 @@ typedef struct Registration {
 } Registration;
 
 _Static_assert(sizeof(Registration) == 160, "registration layout");
+
+typedef struct JournalInventory {
+    unsigned slots;
+    unsigned bitmaps;
+    uint64_t bytes;
+} JournalInventory;
 
 static int fail(char *error, size_t size, const char *format, ...)
 {
@@ -75,15 +82,25 @@ static int root_open(const char *cache, bool create)
 {
     int parent = open(cache, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (parent < 0) return -1;
-    int fd = directory_at(parent, ".journals", create);
-    if (fd >= 0 && create && fsync(parent)) {
-        close(fd);
-        fd = -1;
+    int fd = directory_at(parent, ".journals", false);
+    if (fd < 0 && create && errno == ENOENT) {
+        fd = directory_at(parent, ".journals", true);
+        if (fd >= 0 && fsync(parent)) {
+            close(fd);
+            fd = -1;
+        }
     }
     int saved = errno;
     close(parent);
     errno = saved;
     return fd;
+}
+
+static bool lock_store(int fd, int mode)
+{
+    int result;
+    do { result = flock(fd, mode); } while (result && errno == EINTR);
+    return result == 0;
 }
 
 static bool read_exact(int fd, void *bytes, size_t size)
@@ -360,26 +377,33 @@ int latcd_journal_read_config(int directory, const char *stream,
 
 static int recover_stream(int root, const char *name, const uint8_t build[32],
                            const uint8_t codegen[32], uint64_t max_bytes,
-                           uint64_t *bytes, uint64_t *received, char *error, size_t error_size)
+                           JournalInventory *inventory, bool metadata_only,
+                           uint64_t *received, char *error, size_t error_size)
 {
+    if (error && error_size) error[0] = 0;
     int directory = directory_at(root, name, false);
     Registration record;
     uint8_t config[LATCD_JOURNAL_CONFIG_LIMIT], digest[32];
     size_t config_size;
     bool ok = directory >= 0 && !read_stream_config(directory, name, build,
         codegen, &record, config, &config_size, error, error_size);
+    bool bitmap = ok && bitmap_registration(&record);
+    if (ok) {
+        ok = bitmap ? inventory->bitmaps < LATCD_JOURNAL_MAX_BITMAPS :
+                      inventory->slots < LATCD_JOURNAL_MAX_STREAMS;
+    }
     uint64_t size = ok ? sizeof(record) + config_size + stream_storage(&record) : 0;
     struct stat st;
     int fd = ok ? readonly_file(directory, "source", max_bytes, false, &st) : -1;
-    ok = ok && fd >= 0 && hash_fd(fd, digest) &&
-        !memcmp(digest, record.identity.source_sha256, 32);
+    ok = ok && fd >= 0 && (metadata_only ||
+        (hash_fd(fd, digest) && !memcmp(digest, record.identity.source_sha256, 32)));
     if (ok) size += st.st_size;
-    ok = ok && size <= max_bytes && *bytes <= max_bytes - size;
+    ok = ok && size <= max_bytes && inventory->bytes <= max_bytes - size;
     LatKeyJournal journal = { .fd = -1 };
     int bitmap_fd = -1;
-    if (ok && bitmap_registration(&record)) {
+    if (ok && bitmap) {
         bitmap_fd = lat_key_bitmap_open_at(directory, "keys", record.capacity,
-                                           &record.identity, error, error_size);
+                                           &record.identity, false, error, error_size);
         ok = bitmap_fd >= 0;
     } else if (ok) {
         ok = !lat_key_journal_open_at(directory, "keys", &record.identity,
@@ -389,7 +413,7 @@ static int recover_stream(int root, const char *name, const uint8_t build[32],
     if (ok && received) {
         ok = !receipt_collect(directory, &record, fd, &journal, bitmap_fd,
                               received, error, error_size);
-    } else if (ok) {
+    } else if (ok && !metadata_only) {
         LatTbKeySet previous;
         ok = !receipt_read(directory, &record, fd, &previous, error, error_size);
         if (ok) lat_tb_key_set_destroy(&previous);
@@ -398,28 +422,42 @@ static int recover_stream(int root, const char *name, const uint8_t build[32],
     lat_key_journal_close(&journal);
     if (fd >= 0) close(fd);
     if (directory >= 0) close(directory);
-    if (!ok || size > max_bytes || *bytes > max_bytes - size)
+    if (!ok) {
+        if (error && error_size && *error) return -1;
         return fail(error, error_size, "invalid or over-quota journal stream %s", name);
-    *bytes += size;
+    }
+    inventory->bytes += size;
+    if (bitmap) inventory->bitmaps++;
+    else inventory->slots++;
     return 0;
 }
 
 static int scan(int root, const uint8_t build[32], const uint8_t codegen[32],
-                 uint64_t max_bytes, unsigned *count, uint64_t *bytes,
+                 uint64_t max_bytes, JournalInventory *inventory, bool metadata_only,
                  uint64_t *received, char *error, size_t error_size)
 {
     int copy = openat(root, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
     DIR *directory = copy >= 0 ? fdopendir(copy) : NULL;
     if (!directory) { if (copy >= 0) close(copy); return -1; }
-    *count = 0; *bytes = 0;
+    *inventory = (JournalInventory){0};
     int result = 0;
     struct dirent *entry;
     errno = 0;
     while ((entry = readdir(directory))) {
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        if (!stream_name(entry->d_name) || ++*count > LATCD_JOURNAL_MAX_STREAMS ||
+        if (!strcmp(entry->d_name, ".staging")) {
+            int staging = directory_at(root, entry->d_name, false);
+            if (staging < 0) { result = -1; break; }
+            close(staging);
+            errno = 0;
+            continue;
+        }
+        if (!stream_name(entry->d_name) ||
             recover_stream(root, entry->d_name, build, codegen, max_bytes,
-                            bytes, received, error, error_size)) { result = -1; break; }
+                            inventory, metadata_only, received, error, error_size)) {
+            result = -1;
+            break;
+        }
         errno = 0;
     }
     if (!entry && errno) result = -1;
@@ -437,8 +475,11 @@ int latcd_journal_recover(const char *cache, const uint8_t build[32],
         if (errno == ENOENT) return 0;
         return fail(error, error_size, "cannot open journal store");
     }
-    uint64_t bytes;
-    int result = scan(root, build, codegen, max_bytes, count, &bytes, NULL, error, error_size);
+    JournalInventory inventory = {0};
+    int result = lock_store(root, LOCK_SH) ?
+        scan(root, build, codegen, max_bytes, &inventory, false, NULL, error, error_size) :
+        fail(error, error_size, "cannot lock journal store for recovery");
+    *count = inventory.slots + inventory.bitmaps;
     close(root);
     return result;
 }
@@ -451,8 +492,11 @@ int latcd_journal_collect(const char *cache, const uint8_t build[32],
     *received_keys = 0;
     int root = root_open(cache, false);
     if (root < 0) return errno == ENOENT ? 0 : fail(error, error_size, "cannot open journal store");
-    uint64_t bytes;
-    int result = scan(root, build, codegen, max_bytes, count, &bytes, received_keys, error, error_size);
+    JournalInventory inventory = {0};
+    int result = lock_store(root, LOCK_EX) ?
+        scan(root, build, codegen, max_bytes, &inventory, false, received_keys, error, error_size) :
+        fail(error, error_size, "cannot lock journal store for collection");
+    *count = inventory.slots + inventory.bitmaps;
     close(root);
     return result;
 }
@@ -593,6 +637,47 @@ out:
     return result;
 }
 
+static void set_bitmap_epoch(Registration *record)
+{
+    GChecksum *hash = g_checksum_new(G_CHECKSUM_SHA256);
+    uint8_t digest[32];
+    gsize size = sizeof(digest);
+    g_checksum_update(hash, record->magic, sizeof(record->magic));
+    g_checksum_update(hash, record->identity.source_sha256, 32);
+    g_checksum_update(hash, record->identity.build_sha256, 32);
+    g_checksum_update(hash, record->identity.codegen_sha256, 32);
+    g_checksum_update(hash, record->identity.config_sha256, 32);
+    g_checksum_get_digest(hash, digest, &size);
+    g_checksum_free(hash);
+    memcpy(record->identity.epoch, digest, sizeof(record->identity.epoch));
+}
+
+static int reuse_bitmap(int directory, const char *name, const Registration *expected,
+                         uint64_t source_size, uint64_t max_bytes,
+                         char *error, size_t error_size)
+{
+    Registration record;
+    uint8_t config[LATCD_JOURNAL_CONFIG_LIMIT];
+    size_t config_size;
+    if (read_stream_config(directory, name, expected->identity.build_sha256,
+            expected->identity.codegen_sha256, &record, config, &config_size,
+            error, error_size)) return -1;
+    if (memcmp(&record, expected, sizeof(record))) {
+        return fail(error, error_size, "bitmap registration identity/span mismatch");
+    }
+    uint64_t overhead = sizeof(record) + config_size + stream_storage(&record);
+    struct stat st;
+    int source = readonly_file(directory, "source", source_size, false, &st);
+    if (source < 0 || (uint64_t)st.st_size != source_size ||
+        source_size > max_bytes || overhead > max_bytes - source_size) {
+        if (source >= 0) close(source);
+        return fail(error, error_size, "invalid or over-quota shared bitmap source");
+    }
+    close(source);
+    return lat_key_bitmap_open_at(directory, "keys", record.capacity,
+                                  &record.identity, true, error, error_size);
+}
+
 static int register_stream(const char *cache, const char *snapshot,
     const uint8_t source_sha[32], const uint8_t build[32], const uint8_t codegen[32],
     int config_fd, uint64_t capacity, uint64_t max_bytes,
@@ -624,29 +709,65 @@ static int register_stream(const char *cache, const char *snapshot,
         return fail(error, error_size, "journal source requires x86-64 configuration");
     int root = root_open(cache, true);
     if (root < 0) return fail(error, error_size, "cannot create journal store");
-    unsigned count;
-    uint64_t bytes;
-    if (scan(root, build, codegen, max_bytes, &count, &bytes, NULL, error, error_size) ||
-        count >= LATCD_JOURNAL_MAX_STREAMS || stat(snapshot, &st) || st.st_size < 0) {
+    if (!lock_store(root, LOCK_EX) || stat(snapshot, &st) ||
+        !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(root);
+        return fail(error, error_size, "cannot lock journal store or stat snapshot");
+    }
+    char name[33];
+    if (bitmap_fd) {
+        set_bitmap_epoch(&record);
+        hex(record.identity.epoch, 16, name);
+        int existing = directory_at(root, name, false);
+        if (existing >= 0) {
+            *bitmap_fd = reuse_bitmap(existing, name, &record, st.st_size,
+                                      max_bytes, error, error_size);
+            close(existing);
+            close(root);
+            if (*bitmap_fd < 0) return -1;
+            memcpy(stream, name, sizeof(name));
+            return 0;
+        }
+        if (errno != ENOENT) {
+            close(root);
+            return fail(error, error_size, "cannot open existing bitmap stream");
+        }
+    }
+    JournalInventory inventory;
+    if (scan(root, build, codegen, max_bytes, &inventory, bitmap_fd != NULL,
+             NULL, error, error_size) ||
+        (bitmap_fd ? inventory.bitmaps >= LATCD_JOURNAL_MAX_BITMAPS :
+                     inventory.slots >= LATCD_JOURNAL_MAX_STREAMS)) {
         close(root);
         return fail(error, error_size, "journal store invalid or full");
     }
     uint64_t needed = sizeof(record) + config_size + stream_storage(&record);
     if ((uint64_t)st.st_size > max_bytes || needed > max_bytes - st.st_size ||
-        bytes > max_bytes - st.st_size - needed) {
+        inventory.bytes > max_bytes - st.st_size - needed) {
         close(root);
         return fail(error, error_size, "journal byte quota exceeded");
     }
+    uint8_t nonce[16];
     ssize_t random;
-    do { random = getrandom(record.identity.epoch, 16, 0); } while (random < 0 && errno == EINTR);
-    if (random != 16) { close(root); return fail(error, error_size, "cannot allocate journal epoch"); }
-    char name[33];
-    hex(record.identity.epoch, 16, name);
-    /* Incomplete directories are not registered: recovery fails visibly rather
-     * than discarding possibly acknowledged data. No restart GC is attempted.
-     */
-    if (mkdirat(root, name, 0700)) { close(root); return fail(error, error_size, "cannot create journal stream"); }
-    int directory = directory_at(root, name, false);
+    do { random = getrandom(nonce, sizeof(nonce), 0); } while (random < 0 && errno == EINTR);
+    if (random != sizeof(nonce)) { close(root); return fail(error, error_size, "cannot allocate journal epoch"); }
+    char temporary[33];
+    hex(nonce, sizeof(nonce), temporary);
+    int parent = root;
+    if (bitmap_fd) {
+        /* A killed registrar must not leave an incomplete visible stream. */
+        parent = directory_at(root, ".staging", true);
+        if (parent < 0) { close(root); return fail(error, error_size, "cannot open journal staging area"); }
+    } else {
+        memcpy(record.identity.epoch, nonce, sizeof(nonce));
+        memcpy(name, temporary, sizeof(name));
+    }
+    if (mkdirat(parent, temporary, 0700)) {
+        if (parent != root) close(parent);
+        close(root);
+        return fail(error, error_size, "cannot create journal stream");
+    }
+    int directory = directory_at(parent, temporary, false);
     bool ok = directory >= 0;
     /* Pin the verified snapshot without duplicating the large source bytes. */
     ok = ok && !linkat(AT_FDCWD, snapshot, directory, "source", 0) &&
@@ -667,8 +788,11 @@ static int register_stream(const char *cache, const char *snapshot,
         }
     }
     ok = ok && write_file(directory, "registration", &record, sizeof(record)) &&
-        !fsync(directory) && !fsync(root);
-    if (!ok && directory >= 0) {
+        !fsync(directory);
+    bool published = bitmap_fd && ok && !renameat(parent, temporary, root, name);
+    ok = ok && (!bitmap_fd || published) && !fsync(root) &&
+         (parent == root || !fsync(parent));
+    if (!ok && !published && directory >= 0) {
         unlinkat(directory, "registration", 0); unlinkat(directory, "keys", 0);
         unlinkat(directory, "config", 0); unlinkat(directory, "source", 0);
     }
@@ -676,7 +800,8 @@ static int register_stream(const char *cache, const char *snapshot,
     else if (directory >= 0) close(directory);
     if (ok && bitmap_fd) *bitmap_fd = bitmap;
     else if (bitmap >= 0) close(bitmap);
-    if (!ok) unlinkat(root, name, AT_REMOVEDIR);
+    if (!ok && !published) unlinkat(parent, temporary, AT_REMOVEDIR);
+    if (parent != root) close(parent);
     close(root);
     if (!ok) return fail(error, error_size, "cannot persist journal registration");
     memcpy(stream, name, sizeof(name));

@@ -9,6 +9,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -621,7 +622,8 @@ int lat_key_bitmap_create_at(int directory_fd, const char *name, uint64_t span,
         .capacity = span, .slot_size = sizeof(uint64_t), .identity = *identity,
     };
     if (allocation || fchmod(fd, 0600) ||
-        !full_io(fd, &header, sizeof(header), 0, true) || fsync(fd)) {
+        !full_io(fd, &header, sizeof(header), 0, true) || fsync(fd) ||
+        flock(fd, LOCK_SH | LOCK_NB)) {
         int saved = allocation ? allocation : errno;
         close(fd);
         unlinkat(directory_fd, name, 0);
@@ -631,16 +633,22 @@ int lat_key_bitmap_create_at(int directory_fd, const char *name, uint64_t span,
 }
 
 int lat_key_bitmap_open_at(int directory_fd, const char *name, uint64_t span,
-    const LatKeyJournalIdentity *identity, char *error, size_t error_size)
+    const LatKeyJournalIdentity *identity, bool writable, char *error, size_t error_size)
 {
     if (!valid_name(name) || !private_directory(directory_fd)) {
         return fail(EINVAL, error, error_size, "invalid journal bitmap directory/name");
     }
-    int fd = openat(directory_fd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int fd = openat(directory_fd, name, (writable ? O_RDWR : O_RDONLY) |
+                    O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return fail(errno, error, error_size, "cannot open journal bitmap");
     if (!valid_bitmap_fd(fd, span, identity)) {
         close(fd);
         return fail(EINVAL, error, error_size, "invalid journal bitmap format/owner/identity");
+    }
+    if (writable && flock(fd, LOCK_SH | LOCK_NB)) {
+        int saved = errno;
+        close(fd);
+        return fail(saved, error, error_size, "cannot take journal bitmap writer lease");
     }
     return fd;
 }
@@ -648,8 +656,13 @@ int lat_key_bitmap_open_at(int directory_fd, const char *name, uint64_t span,
 int lat_key_bitmap_map(int fd, uint64_t span, const LatKeyJournalIdentity *identity,
     LatKeyBitmap *bitmap, char *error, size_t error_size)
 {
-    if (!bitmap || !valid_bitmap_fd(fd, span, identity)) {
+    int mode = fcntl(fd, F_GETFL);
+    if (!bitmap || mode < 0 || (mode & O_ACCMODE) != O_RDWR ||
+        !valid_bitmap_fd(fd, span, identity)) {
         return fail(EINVAL, error, error_size, "invalid journal bitmap mapping");
+    }
+    if (flock(fd, LOCK_SH | LOCK_NB)) {
+        return fail(errno, error, error_size, "cannot take journal bitmap mapping lease");
     }
     void *mapping = mmap(NULL, lat_key_bitmap_size(span), PROT_READ | PROT_WRITE,
                          MAP_SHARED, fd, 0);
@@ -680,7 +693,7 @@ int lat_key_bitmap_commit(const LatKeyBitmap *bitmap, const LatTbKey *key)
     return !(__atomic_fetch_or(word, mask, __ATOMIC_RELEASE) & mask);
 }
 
-int lat_key_bitmap_collect(int fd, uint64_t span, const LatKeyJournalIdentity *identity,
+static int bitmap_visit(int fd, uint64_t span, const LatKeyJournalIdentity *identity,
     LatKeyBitmapVisitor visit, void *opaque, char *error, size_t error_size)
 {
     if (!visit || !valid_bitmap_fd(fd, span, identity)) {
@@ -713,4 +726,23 @@ int lat_key_bitmap_collect(int fd, uint64_t span, const LatKeyJournalIdentity *i
         return fail(EIO, error, error_size, "journal bitmap changed during collection");
     }
     return 0;
+}
+
+int lat_key_bitmap_collect(int fd, uint64_t span, const LatKeyJournalIdentity *identity,
+    LatKeyBitmapVisitor visit, void *opaque, char *error, size_t error_size)
+{
+    int mode = fcntl(fd, F_GETFL);
+    if (mode < 0 || (mode & O_ACCMODE) != O_RDONLY) {
+        return fail(EINVAL, error, error_size, "journal bitmap requires a read-only view");
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB)) {
+        return fail(errno, error, error_size, "journal bitmap still has live producers");
+    }
+    int result = bitmap_visit(fd, span, identity, visit, opaque, error, error_size);
+    int saved = errno;
+    if (flock(fd, LOCK_UN) && !result) {
+        return fail(errno, error, error_size, "cannot unlock journal bitmap reader");
+    }
+    errno = saved;
+    return result;
 }

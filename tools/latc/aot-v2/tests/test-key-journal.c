@@ -153,17 +153,20 @@ static void check_bitmap(void)
     assert(lat_key_bitmap_map(fd, span + 1, &identity, &writer, error, sizeof(error)) < 0);
     assert(!lat_key_bitmap_map(fd, span, &identity, &writer, error, sizeof(error)));
     assert(!close(fd));
-    int gate[2];
+    int gate[2], done[2];
     assert(!pipe(gate));
+    assert(!pipe(done));
     pid_t child = fork();
     assert(child >= 0);
     uint64_t parity = child ? 0 : 1;
     char go = 'G';
     if (child) {
+        close(done[1]);
         close(gate[0]);
         assert(write(gate[1], &go, 1) == 1);
         close(gate[1]);
     } else {
+        close(done[0]);
         close(gate[1]);
         assert(read(gate[0], &go, 1) == 1);
         close(gate[0]);
@@ -173,19 +176,29 @@ static void check_bitmap(void)
         assert(lat_key_bitmap_commit(&writer, &key) == 1);
         assert(lat_key_bitmap_commit(&writer, &key) == 0);
     }
-    if (!child) _exit(0);
-    int status;
-    assert(waitpid(child, &status, 0) == child);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    if (!child) {
+        assert(write(done[1], &go, 1) == 1);
+        close(done[1]);
+        for (;;) pause();
+    }
+    assert(read(done[0], &go, 1) == 1);
+    close(done[0]);
     LatTbKey invalid = { .guest_rva = span, .flags = 3 };
     assert(lat_key_bitmap_commit(&writer, &invalid) < 0);
     invalid = (LatTbKey){ .flags = 1 };
     assert(lat_key_bitmap_commit(&writer, &invalid) < 0);
     lat_key_bitmap_close(&writer);
     fd = lat_key_bitmap_open_at(named_directory, "bitmap", span, &identity,
-                                error, sizeof(error));
+                                false, error, sizeof(error));
     assert(fd >= 0);
     uint64_t next = 0;
+    assert(lat_key_bitmap_collect(fd, span, &identity, check_bitmap_key, &next,
+                                  error, sizeof(error)) < 0);
+    assert(errno == EWOULDBLOCK && !next);
+    assert(!kill(child, SIGKILL));
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
     assert(!lat_key_bitmap_collect(fd, span, &identity, check_bitmap_key, &next,
                                    error, sizeof(error)));
     assert(next == span);

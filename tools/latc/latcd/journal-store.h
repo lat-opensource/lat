@@ -4,6 +4,7 @@
 #include "lat-key-journal.h"
 
 #define LATCD_JOURNAL_MAX_STREAMS 128u
+#define LATCD_JOURNAL_MAX_BITMAPS 512u
 #define LATCD_JOURNAL_CONFIG_LIMIT 4096u
 
 /* snapshot is a daemon-owned verified copy, never the producer's original.
@@ -21,8 +22,9 @@ int latcd_journal_register_capability(const char *cache, const char *snapshot,
     const uint8_t source_sha[32], const uint8_t build[32], const uint8_t codegen[32],
     int config_fd, uint64_t capacity, uint64_t max_bytes,
     char stream[33], int *directory_fd, char *error, size_t error_size);
-/* Prepare a private named bitmap and return its validated writable fd. Only a
- * trusted host caller may map and close it. Quiesce producers before collect.
+/* Prepare or reuse an identity-bound bitmap and return its leased writer fd.
+ * Only a trusted host caller may map and close it. A live fd or mapping prevents
+ * collection of that bitmap. The verified snapshot may be unlinked on success.
  */
 int latcd_journal_register_bitmap(const char *cache, const char *snapshot,
     const uint8_t source_sha[32], const uint8_t build[32], const uint8_t codegen[32],

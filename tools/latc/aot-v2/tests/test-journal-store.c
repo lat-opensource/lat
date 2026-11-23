@@ -523,6 +523,41 @@ static void check_range_edges(const char *parent, const char *source,
     g_free(root); g_free(cache);
 }
 
+static void check_bitmap_inventory(const char *parent, const char *source,
+                                   const LatKeyJournalIdentity *identity, int config)
+{
+    g_autofree char *cache = g_build_filename(parent, "bitmap-inventory", NULL);
+    g_autofree char *snapshot = g_build_filename(parent, "bitmap-snapshot", NULL);
+    g_autofree char *input = NULL;
+    gsize length;
+    g_assert_true(g_file_get_contents(source, &input, &length, NULL));
+    input = g_realloc(input, length + sizeof(uint32_t));
+    g_assert_cmpint(mkdir(cache, 0700), ==, 0);
+    const uint64_t max_bytes = 16 * 1048576;
+    char error[256], name[33];
+    for (uint32_t i = 0; i < 174; i++) {
+        memcpy(input + length, &i, sizeof(i));
+        g_assert_true(g_file_set_contents(snapshot, input, length + sizeof(i), NULL));
+        g_autofree char *hex = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+            (uint8_t *)input, length + sizeof(i));
+        uint8_t digest[32];
+        g_assert_cmpint(hex_digest(hex, digest), ==, 0);
+        int fd;
+        g_assert_cmpint(latcd_journal_register_bitmap(cache, snapshot, digest,
+            identity->build_sha256, identity->codegen_sha256, config, 320, max_bytes,
+            name, &fd, error, sizeof(error)), ==, 0);
+        g_assert_cmpint(close(fd), ==, 0);
+        g_assert_cmpint(unlink(snapshot), ==, 0);
+    }
+    g_autofree char *orphan = g_build_filename(cache, ".journals", ".staging", "abandoned", NULL);
+    g_assert_cmpint(mkdir(orphan, 0700), ==, 0);
+    unsigned count;
+    g_assert_cmpint(latcd_journal_recover(cache, identity->build_sha256,
+        identity->codegen_sha256, max_bytes, &count, error, sizeof(error)), ==, 0);
+    g_assert_cmpuint(count, ==, 174);
+    remove_tree(cache);
+}
+
 static void check_configured_pe_recovery(const char *parent, bool bitmap)
 {
     g_setenv("LATCD_SINGLE_GENERATION", "1", TRUE);
@@ -582,6 +617,21 @@ static void check_configured_pe_recovery(const char *parent, bool bitmap)
             bound.build_sha256, bound.codegen_sha256, configuration, span, config.max_cache_bytes,
             registered.message, &fd, error, sizeof(error)), ==, 0);
         g_assert_true(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+        char repeated[33];
+        int repeated_fd;
+        g_assert_cmpint(latcd_journal_register_bitmap(cache, snapshot, bound.source_sha256,
+            bound.build_sha256, bound.codegen_sha256, configuration, span, config.max_cache_bytes,
+            repeated, &repeated_fd, error, sizeof(error)), ==, 0);
+        g_assert_cmpstr(registered.message, ==, repeated);
+        struct stat a, b;
+        g_assert_cmpint(fstat(fd, &a), ==, 0);
+        g_assert_cmpint(fstat(repeated_fd, &b), ==, 0);
+        g_assert_cmpuint(a.st_ino, ==, b.st_ino);
+        g_assert_cmpint(close(repeated_fd), ==, 0);
+        g_assert_cmpint(latcd_journal_register_bitmap(cache, snapshot, bound.source_sha256,
+            bound.build_sha256, bound.codegen_sha256, configuration, span + 1, config.max_cache_bytes,
+            repeated, &repeated_fd, error, sizeof(error)), ==, -1);
+        g_assert_cmpint(repeated_fd, ==, -1);
         g_assert_cmpint(unlink(snapshot), ==, 0);
         g_free(snapshot);
         g_assert_cmpint(strlen(registered.message), ==, 32);
@@ -642,12 +692,19 @@ static void check_configured_pe_recovery(const char *parent, bool bitmap)
     g_assert_cmpint(read(ready[0], &committed, 1), ==, 1);
     close(ready[0]);
     g_assert_cmpint(committed, ==, 'C');
+    lat_key_bitmap_close(&mapping);
+    if (bitmap) {
+        daemon = start_service(&config);
+        LatcdResponseV2 premature = operation(&config, -1, -1, 0, LATCD_OP_FLUSH_ALL);
+        g_assert_cmpint(premature.status, ==, LATCD_STATUS_BAD_REQUEST);
+        g_assert_cmpuint(premature.accepted_sequence, ==, 0);
+        g_assert_nonnull(strstr(premature.message, "live producers"));
+    }
     g_assert_cmpint(kill(producer, SIGKILL), ==, 0);
     int status;
     g_assert_cmpint(waitpid(producer, &status, 0), ==, producer);
     g_assert_true(WIFSIGNALED(status));
     g_assert_cmpint(WTERMSIG(status), ==, SIGKILL);
-    lat_key_bitmap_close(&mapping);
     if (!bitmap) {
         g_assert_cmpint(kill(daemon, SIGKILL), ==, 0);
         g_assert_cmpint(waitpid(daemon, &status, 0), ==, daemon);
@@ -657,7 +714,7 @@ static void check_configured_pe_recovery(const char *parent, bool bitmap)
     }
     close(source);
     g_assert_cmpint(unlink(path), ==, 0);
-    daemon = start_service(&config);
+    if (!bitmap) daemon = start_service(&config);
     char source_hex[65], config_hex[65];
     uint8_t digest[32];
     digest_hex(registered.source_sha256, source_hex);
@@ -834,6 +891,7 @@ int main(void)
     char *retained_source = g_build_filename(stream, "source", NULL);
     check_range_edges(directory, retained_source, &identity, configuration);
     check_limits(directory, retained_source, &identity, configuration, size);
+    check_bitmap_inventory(directory, retained_source, &identity, configuration);
     g_free(retained_source);
     check_content_binding(cache, stream_fd, build, codegen, "source", 0);
     /* Byte64 is a legal value field, not a malformed configuration header. */
