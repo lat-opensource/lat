@@ -14,6 +14,25 @@ static void set32(uint8_t *data, uint32_t value)
     memcpy(data, &value, sizeof(value));
 }
 
+static void check_encoded_match(const LatTranslationConfig *config,
+                                const uint8_t *data, size_t size)
+{
+    uint8_t *unaligned = g_malloc(size + 2);
+    uint8_t *candidate = unaligned + 1;
+    memcpy(candidate, data, size);
+    assert(lat_translation_config_matches_encoded(config, candidate, size));
+    assert(!lat_translation_config_matches_encoded(config, NULL, size));
+    assert(!lat_translation_config_matches_encoded(NULL, candidate, size));
+    assert(!lat_translation_config_matches_encoded(config, candidate, size - 1));
+    assert(!lat_translation_config_matches_encoded(config, candidate, size + 1));
+    for (size_t i = 0; i < size; i++) {
+        candidate[i] ^= 1;
+        assert(!lat_translation_config_matches_encoded(config, candidate, size));
+        candidate[i] ^= 1;
+    }
+    g_free(unaligned);
+}
+
 int main(void)
 {
     char error[128];
@@ -38,6 +57,7 @@ int main(void)
     assert(!lat_translation_config_encode(&config, &bytes, error, sizeof(error)));
     size_t size;
     const uint8_t *data = g_bytes_get_data(bytes, &size);
+    check_encoded_match(&config, data, size);
     assert(size == 64 + 8 * (LAT_CONFIG_FIELD_COUNT + 36));
     assert(!memcmp(data, "LATCFG1", 8));
     assert(data[8] == 1 && data[9] == 0 && data[12] == (size & 255));

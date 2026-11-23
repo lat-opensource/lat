@@ -5105,16 +5105,8 @@ static bool pe_module_config_matches(const LatAotV2RuntimeModule *module,
     }
     LatTranslationConfig actual;
     latx_translation_config_capture(cpu->env_ptr, cflags, &actual);
-    GBytes *bytes;
-    if (lat_translation_config_encode(&actual, &bytes, NULL, 0)) {
-        return false;
-    }
-    gsize size;
-    const void *encoded = g_bytes_get_data(bytes, &size);
-    bool matches = size == expected->encoded_size &&
-                   !memcmp(encoded, expected->encoded, size);
-    g_bytes_unref(bytes);
-    return matches;
+    return lat_translation_config_matches_encoded(&actual, expected->encoded,
+                                                   expected->encoded_size);
 }
 
 static int reject_pe_registration(const LatAotV2PeSourceMapping *source,

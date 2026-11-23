@@ -94,6 +94,8 @@ int lat_translation_config_init(LatTranslationConfig *config,
     char *error, size_t error_size);
 int lat_translation_config_encode(const LatTranslationConfig *config,
     GBytes **bytes, char *error, size_t error_size);
+bool lat_translation_config_matches_encoded(const LatTranslationConfig *config,
+    const void *data, size_t size);
 int lat_translation_config_decode(const void *data, size_t size,
     const uint8_t expected_build[32], LatTranslationConfig *config,
     char *error, size_t error_size);

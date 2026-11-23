@@ -81,21 +81,24 @@ bool latx_translation_config_native_replay_digest(uint8_t digest[32])
 void latx_translation_config_capture(CPUX86State *env, uint32_t cflags,
                                     LatTranslationConfig *output)
 {
-    LatTranslationConfig snapshot;
-    char error[128];
-
-    if (lat_translation_config_init(&snapshot, LATC_BUILD_ID,
+    /* Keep only immutable build metadata; recapture all effective values. */
+    static __thread LatTranslationConfig capture_template;
+    if (!capture_template.version) {
+        char error[128];
+        if (lat_translation_config_init(&capture_template, LATC_BUILD_ID,
 #ifdef TARGET_X86_64
-                                    LAT_CONFIG_ABI_X86_64,
+                                        LAT_CONFIG_ABI_X86_64,
 #else
-                                    LAT_CONFIG_ABI_I386,
+                                        LAT_CONFIG_ABI_I386,
 #endif
-                                    FEATURE_WORDS, error, sizeof(error))) {
-        g_error("cannot initialize translation configuration: %s", error);
+                                        FEATURE_WORDS, error, sizeof(error))) {
+            g_error("cannot initialize translation configuration: %s", error);
+        }
     }
+    *output = capture_template;
 
     /* Export parsed integers, never raw environment text or its provenance. */
-#define VALUE(id, value) snapshot.values[LAT_CONFIG_##id] = (int64_t)(value)
+#define VALUE(id, value) output->values[LAT_CONFIG_##id] = (int64_t)(value)
     VALUE(ANONYM, option_anonym);
     VALUE(AVX512_SUPPORTED, LATC_TRANSLATOR_AVX512_SUPPORTED);
 #ifdef CONFIG_LATX_AVX_OPT
@@ -156,8 +159,7 @@ void latx_translation_config_capture(CPUX86State *env, uint32_t cflags,
     VALUE(X86_CPUID_XLEVEL, env->cpuid_xlevel);
     VALUE(X86_CPUID_XLEVEL2, env->cpuid_xlevel2);
 #undef VALUE
-    memcpy(snapshot.features, env->features, sizeof(env->features));
-    *output = snapshot;
+    memcpy(output->features, env->features, sizeof(env->features));
 }
 
 bool latx_single_generation_config(CPUX86State *env, uint32_t cflags,

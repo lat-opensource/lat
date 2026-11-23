@@ -103,15 +103,14 @@ static uint64_t get64(const uint8_t *data)
     return GUINT64_FROM_LE(value);
 }
 
-int lat_translation_config_encode(const LatTranslationConfig *config,
-    GBytes **bytes, char *error, size_t error_size)
+static size_t encoded_size(const LatTranslationConfig *config)
 {
-    if (!bytes) return fail(error, error_size, "missing configuration bytes output");
-    *bytes = NULL;
-    if (validate(config, error, error_size)) return -1;
-    size_t size = LAT_TRANSLATION_CONFIG_HEADER_SIZE +
+    return LAT_TRANSLATION_CONFIG_HEADER_SIZE +
         8 * (LAT_CONFIG_FIELD_COUNT + config->feature_count);
-    uint8_t *data = g_malloc0(size);
+}
+
+static void encode(const LatTranslationConfig *config, uint8_t *data, size_t size)
+{
     memcpy(data, magic, sizeof(magic));
     put32(data + 8, config->version);
     put32(data + 12, size);
@@ -128,8 +127,31 @@ int lat_translation_config_encode(const LatTranslationConfig *config,
     for (size_t i = 0; i < config->feature_count; i++, offset += 8) {
         put64(data + offset, config->features[i]);
     }
+}
+
+int lat_translation_config_encode(const LatTranslationConfig *config,
+    GBytes **bytes, char *error, size_t error_size)
+{
+    if (!bytes) return fail(error, error_size, "missing configuration bytes output");
+    *bytes = NULL;
+    if (validate(config, error, error_size)) return -1;
+    size_t size = encoded_size(config);
+    uint8_t *data = g_malloc(size);
+    encode(config, data, size);
     *bytes = g_bytes_new_take(data, size);
     return 0;
+}
+
+bool lat_translation_config_matches_encoded(const LatTranslationConfig *config,
+    const void *data, size_t size)
+{
+    if (validate(config, NULL, 0) || !data || size != encoded_size(config)) {
+        return false;
+    }
+    uint8_t actual[LAT_TRANSLATION_CONFIG_HEADER_SIZE +
+        8 * (LAT_CONFIG_FIELD_COUNT + LAT_TRANSLATION_CONFIG_FEATURE_LIMIT)];
+    encode(config, actual, size);
+    return memcmp(actual, data, size) == 0;
 }
 
 int lat_translation_config_decode(const void *input, size_t size,
