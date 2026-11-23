@@ -12,10 +12,11 @@ guest=$4
 work=$5
 mkdir -p "$work/tmp"
 export TMPDIR=$work/tmp LD_LIBRARY_PATH=$runtime
+scripts=$(CDPATH= cd -- "$(dirname "$0")/../scripts" && pwd)
 "$latc" emit-static-tbset "$guest" -o "$work/requested.tbset"
 LATC_TBSET_SELECTION=exact-static LATC_NATIVE_OUTPUT="$work/long.native" \
-    "$latc" compile-module "$guest" -o "$work/long.so" --runner "$runner" \
-    --runtime-dir "$runtime" --tbset "$work/requested.tbset" --static-tbset
+    "$scripts/compile-aot-v2-module.sh" --static-tbset "$latc" "$runner" \
+    "$guest" "$runtime" "$work/long.so" "$work/requested.tbset"
 "$latc" inspect-native --json "$work/long.native" >"$work/native.json"
 python3 - "$work/native.json" <<'PY'
 import json

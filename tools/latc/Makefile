@@ -1475,10 +1475,10 @@ test-native-long-tb: all $(BUILD)/tests/x86-long-tb-exit42
 	sh tests/test-native-long-tb.sh $(BUILD)/latc $(RUNNER) \
 	  $(BUILD)/tests/x86-long-tb-exit42 $(BUILD)/native-long-tb
 
-test-aot-v2-long-host-tb: all $(BUILD)/tests/x86-long-host-tb-exit42
-	@test -n "$(RUNNER)" -a -n "$(AOT_V2_RUNTIME_DIR)" || \
-	  { echo "usage: make $@ RUNNER=/path/to/runner AOT_V2_RUNTIME_DIR=/path/to/lib"; exit 2; }
-	sh tests/test-aot-v2-long-host-tb.sh $(BUILD)/latc $(RUNNER) \
+test-aot-v2-long-host-tb: $(BUILD)/tests/x86-long-host-tb-exit42
+	@test -n "$(AOT_V2_LATC)" -a -n "$(AOT_V2_RUNNER)" -a -n "$(AOT_V2_RUNTIME_DIR)" || \
+	  { echo "usage: make $@ AOT_V2_LATC=/path/to/latc AOT_V2_RUNNER=/path/to/runner AOT_V2_RUNTIME_DIR=/path/to/lib"; exit 2; }
+	sh tests/test-aot-v2-long-host-tb.sh $(AOT_V2_LATC) $(AOT_V2_RUNNER) \
 	  $(AOT_V2_RUNTIME_DIR) $(BUILD)/tests/x86-long-host-tb-exit42 $(BUILD)/aot-v2-long-host-tb
 
 test-aot-native: all
