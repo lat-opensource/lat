@@ -523,7 +523,7 @@ static void check_range_edges(const char *parent, const char *source,
     g_free(root); g_free(cache);
 }
 
-static void check_configured_pe_recovery(const char *parent)
+static void check_configured_pe_recovery(const char *parent, bool bitmap)
 {
     g_setenv("LATCD_SINGLE_GENERATION", "1", TRUE);
     g_autofree char *cache = g_build_filename(parent, "pe-cache", NULL);
@@ -558,9 +558,53 @@ static void check_configured_pe_recovery(const char *parent)
     g_assert_cmpint(fcntl(configuration, F_ADD_SEALS,
         F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL), ==, 0);
     pid_t daemon = start_service(&config);
-    LatcdResponseV2 registered = request(&config, source, configuration, 4);
-    g_assert_cmpint(registered.status, ==, LATCD_STATUS_OK);
-    g_assert_cmpuint(strlen(registered.message), ==, 32);
+    LatcdResponseV2 registered;
+    LatKeyJournalIdentity bound = {0};
+    LatKeyBitmap mapping = {0};
+    const uint64_t span = 0x4201;
+    if (bitmap) {
+        char *snapshot = NULL;
+        g_autofree char *tmp = g_build_filename(cache, ".tmp", NULL);
+        response_init(&registered, 17);
+        g_assert_cmpint(snapshot_source(source, tmp, config.max_input,
+            &snapshot, registered.source_sha256, NULL, error, sizeof(error)), ==, 0);
+        memcpy(bound.source_sha256, registered.source_sha256, 32);
+        g_assert_cmpint(journal_build_id(bound.build_sha256), ==, 0);
+        expected_codegen_id(bound.codegen_sha256);
+        g_assert_cmpint(lat_translation_config_digest(&captured,
+            bound.config_sha256, error, sizeof(error)), ==, 0);
+        int fd;
+        g_assert_cmpint(latcd_journal_register_bitmap(cache, snapshot, bound.source_sha256,
+            bound.build_sha256, bound.codegen_sha256, configuration, span, 1,
+            registered.message, &fd, error, sizeof(error)), ==, -1);
+        g_assert_cmpint(fd, ==, -1);
+        g_assert_cmpint(latcd_journal_register_bitmap(cache, snapshot, bound.source_sha256,
+            bound.build_sha256, bound.codegen_sha256, configuration, span, config.max_cache_bytes,
+            registered.message, &fd, error, sizeof(error)), ==, 0);
+        g_assert_true(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+        g_assert_cmpint(unlink(snapshot), ==, 0);
+        g_free(snapshot);
+        g_assert_cmpint(strlen(registered.message), ==, 32);
+        for (size_t i = 0; i < sizeof(bound.epoch); i++) {
+            bound.epoch[i] = (g_ascii_xdigit_value(registered.message[2 * i]) << 4) |
+                             g_ascii_xdigit_value(registered.message[2 * i + 1]);
+        }
+        g_assert_cmpint(lat_key_bitmap_map(fd, span, &bound, &mapping,
+            error, sizeof(error)), ==, 0);
+        g_assert_cmpint(close(fd), ==, 0);
+        g_assert_cmpint(kill(daemon, SIGKILL), ==, 0);
+        int status;
+        g_assert_cmpint(waitpid(daemon, &status, 0), ==, daemon);
+        g_assert_true(WIFSIGNALED(status));
+        g_assert_cmpint(WTERMSIG(status), ==, SIGKILL);
+        g_assert_cmpint(unlink(socket_path), ==, 0);
+        LatTbKey first = { .guest_rva = 0x2000, .flags = 3 };
+        g_assert_cmpint(lat_key_bitmap_commit(&mapping, &first), ==, 1);
+    } else {
+        registered = request(&config, source, configuration, 4);
+        g_assert_cmpint(registered.status, ==, LATCD_STATUS_OK);
+        g_assert_cmpuint(strlen(registered.message), ==, 32);
+    }
     uint64_t epoch = 0;
     for (size_t i = 0; i < 8; i++) {
         int high = g_ascii_xdigit_value(registered.message[2 * i]);
@@ -568,7 +612,7 @@ static void check_configured_pe_recovery(const char *parent)
         epoch |= (uint64_t)((high << 4) | low) << (8 * i);
     }
     const uint64_t bad[] = {0x3000, 0x2180, 0x4200};
-    for (size_t i = 0; i < G_N_ELEMENTS(bad); i++) {
+    for (size_t i = 0; !bitmap && i < G_N_ELEMENTS(bad); i++) {
         g_assert_cmpint(latcd_client_append_journal(socket_path, source,
             configuration, registered.source_sha256, epoch, bad[i],
             error, sizeof(error)), ==, -1);
@@ -581,9 +625,14 @@ static void check_configured_pe_recovery(const char *parent)
         close(ready[0]);
         const uint64_t good[] = {0x2000, 0x217f, 0x41ff};
         for (size_t i = 0; i < G_N_ELEMENTS(good); i++) {
-            g_assert_cmpint(latcd_client_append_journal(socket_path, source,
-                configuration, registered.source_sha256, epoch, good[i],
-                error, sizeof(error)), ==, 0);
+            if (bitmap) {
+                LatTbKey key = { .guest_rva = good[i], .flags = 3 };
+                g_assert_cmpint(lat_key_bitmap_commit(&mapping, &key), ==, i != 0);
+            } else {
+                g_assert_cmpint(latcd_client_append_journal(socket_path, source,
+                    configuration, registered.source_sha256, epoch, good[i],
+                    error, sizeof(error)), ==, 0);
+            }
         }
         g_assert_cmpint(write(ready[1], "C", 1), ==, 1);
         for (;;) pause();
@@ -594,13 +643,18 @@ static void check_configured_pe_recovery(const char *parent)
     close(ready[0]);
     g_assert_cmpint(committed, ==, 'C');
     g_assert_cmpint(kill(producer, SIGKILL), ==, 0);
-    g_assert_cmpint(kill(daemon, SIGKILL), ==, 0);
     int status;
     g_assert_cmpint(waitpid(producer, &status, 0), ==, producer);
+    g_assert_true(WIFSIGNALED(status));
     g_assert_cmpint(WTERMSIG(status), ==, SIGKILL);
-    g_assert_cmpint(waitpid(daemon, &status, 0), ==, daemon);
-    g_assert_cmpint(WTERMSIG(status), ==, SIGKILL);
-    g_assert_cmpint(unlink(socket_path), ==, 0);
+    lat_key_bitmap_close(&mapping);
+    if (!bitmap) {
+        g_assert_cmpint(kill(daemon, SIGKILL), ==, 0);
+        g_assert_cmpint(waitpid(daemon, &status, 0), ==, daemon);
+        g_assert_true(WIFSIGNALED(status));
+        g_assert_cmpint(WTERMSIG(status), ==, SIGKILL);
+        g_assert_cmpint(unlink(socket_path), ==, 0);
+    }
     close(source);
     g_assert_cmpint(unlink(path), ==, 0);
     daemon = start_service(&config);
@@ -613,6 +667,21 @@ static void check_configured_pe_recovery(const char *parent)
     g_autofree char *canonical = g_strdup_printf("%s/.tbsets/%s-%s.tbset",
                                                  cache, source_hex, config_hex);
     g_assert_false(g_file_test(canonical, G_FILE_TEST_EXISTS));
+    if (bitmap) {
+        g_autofree char *keys = g_build_filename(cache, ".journals",
+                                                 registered.message, "keys", NULL);
+        int fd = open(keys, O_RDWR | O_CLOEXEC);
+        g_assert_cmpint(fd, >=, 0);
+        uint64_t corrupt = 1;
+        off_t slot = lat_key_bitmap_size(bad[0] + 1) - sizeof(corrupt);
+        g_assert_cmpint(pwrite(fd, &corrupt, sizeof(corrupt), slot), ==, sizeof(corrupt));
+        LatcdResponseV2 rejected = operation(&config, -1, -1, 0, LATCD_OP_FLUSH_ALL);
+        g_assert_cmpint(rejected.status, ==, LATCD_STATUS_BAD_REQUEST);
+        g_assert_false(g_file_test(canonical, G_FILE_TEST_EXISTS));
+        corrupt = 0;
+        g_assert_cmpint(pwrite(fd, &corrupt, sizeof(corrupt), slot), ==, sizeof(corrupt));
+        g_assert_cmpint(close(fd), ==, 0);
+    }
     LatcdResponseV2 flush = operation(&config, -1, -1, 0, LATCD_OP_FLUSH_ALL);
     g_assert_cmpint(flush.status, ==, LATCD_STATUS_COMPILE_FAILED);
     g_assert_cmpuint(flush.accepted_sequence, >, 0);
@@ -805,7 +874,8 @@ int main(void)
     remove_tree(temporary);
     g_free(temporary);
     remove_tree(cache);
-    check_configured_pe_recovery(directory);
+    check_configured_pe_recovery(directory, false);
+    check_configured_pe_recovery(directory, true);
     g_assert_cmpint(rmdir(directory), ==, 0);
     close(configuration); g_bytes_unref(bytes);
     g_free(socket_path); g_free(source_path); g_free(cache); g_free(directory);

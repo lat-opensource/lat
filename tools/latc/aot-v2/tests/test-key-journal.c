@@ -128,6 +128,83 @@ static void setup_named(void)
     assert(named_directory >= 0);
 }
 
+static int check_bitmap_key(const LatTbKey *key, void *opaque)
+{
+    uint64_t *next = opaque;
+    assert(key->guest_rva == *next);
+    assert(key->flags == 3 && !key->reserved);
+    ++*next;
+    return 0;
+}
+
+static void check_bitmap(void)
+{
+    const uint64_t span = 32769;
+    assert(!lat_key_bitmap_size(0));
+    assert(!lat_key_bitmap_size(LAT_KEY_BITMAP_MAX_SPAN + 1));
+    assert(lat_key_bitmap_size(LAT_KEY_BITMAP_MAX_SPAN) == 192 + (UINT64_C(1) << 29));
+    int fd = lat_key_bitmap_create_at(named_directory, "bitmap", span, &identity,
+                                       error, sizeof(error));
+    assert(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    LatKeyBitmap writer = {0};
+    LatKeyJournalIdentity wrong = identity;
+    wrong.config_sha256[0] ^= 0x80;
+    assert(lat_key_bitmap_map(fd, span, &wrong, &writer, error, sizeof(error)) < 0);
+    assert(lat_key_bitmap_map(fd, span + 1, &identity, &writer, error, sizeof(error)) < 0);
+    assert(!lat_key_bitmap_map(fd, span, &identity, &writer, error, sizeof(error)));
+    assert(!close(fd));
+    int gate[2];
+    assert(!pipe(gate));
+    pid_t child = fork();
+    assert(child >= 0);
+    uint64_t parity = child ? 0 : 1;
+    char go = 'G';
+    if (child) {
+        close(gate[0]);
+        assert(write(gate[1], &go, 1) == 1);
+        close(gate[1]);
+    } else {
+        close(gate[1]);
+        assert(read(gate[0], &go, 1) == 1);
+        close(gate[0]);
+    }
+    for (uint64_t rva = parity; rva < span; rva += 2) {
+        LatTbKey key = { .guest_rva = rva, .flags = 3 };
+        assert(lat_key_bitmap_commit(&writer, &key) == 1);
+        assert(lat_key_bitmap_commit(&writer, &key) == 0);
+    }
+    if (!child) _exit(0);
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    LatTbKey invalid = { .guest_rva = span, .flags = 3 };
+    assert(lat_key_bitmap_commit(&writer, &invalid) < 0);
+    invalid = (LatTbKey){ .flags = 1 };
+    assert(lat_key_bitmap_commit(&writer, &invalid) < 0);
+    lat_key_bitmap_close(&writer);
+    fd = lat_key_bitmap_open_at(named_directory, "bitmap", span, &identity,
+                                error, sizeof(error));
+    assert(fd >= 0);
+    uint64_t next = 0;
+    assert(!lat_key_bitmap_collect(fd, span, &identity, check_bitmap_key, &next,
+                                   error, sizeof(error)));
+    assert(next == span);
+    int corrupt = openat(named_directory, "bitmap", O_RDWR | O_CLOEXEC);
+    assert(corrupt >= 0);
+    uint64_t tail = 3;
+    assert(pwrite(corrupt, &tail, sizeof(tail), lat_key_bitmap_size(span) - sizeof(tail)) == sizeof(tail));
+    next = 0;
+    assert(lat_key_bitmap_collect(fd, span, &identity, check_bitmap_key, &next,
+                                  error, sizeof(error)) < 0);
+    assert(next == span);
+    assert(!ftruncate(corrupt, lat_key_bitmap_size(span) - 1));
+    assert(lat_key_bitmap_collect(fd, span, &identity, check_bitmap_key, &next,
+                                  error, sizeof(error)) < 0);
+    close(corrupt);
+    close(fd);
+    assert(!unlinkat(named_directory, "bitmap", 0));
+}
+
 static void check_named_recovery(void)
 {
     for (unsigned stage = 0; stage < 3; stage++) {
@@ -639,6 +716,7 @@ int main(void)
     check_concurrent(false, false);
     check_concurrent(true, false);
     setup_named();
+    check_bitmap();
     check_batch(false);
     check_batch(true);
     check_named_recovery();

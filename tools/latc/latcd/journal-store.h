@@ -21,6 +21,13 @@ int latcd_journal_register_capability(const char *cache, const char *snapshot,
     const uint8_t source_sha[32], const uint8_t build[32], const uint8_t codegen[32],
     int config_fd, uint64_t capacity, uint64_t max_bytes,
     char stream[33], int *directory_fd, char *error, size_t error_size);
+/* Prepare a private named bitmap and return its validated writable fd. Only a
+ * trusted host caller may map and close it. Quiesce producers before collect.
+ */
+int latcd_journal_register_bitmap(const char *cache, const char *snapshot,
+    const uint8_t source_sha[32], const uint8_t build[32], const uint8_t codegen[32],
+    int config_fd, uint64_t span, uint64_t max_bytes,
+    char stream[33], int *bitmap_fd, char *error, size_t error_size);
 int latcd_journal_recover(const char *cache, const uint8_t build[32],
     const uint8_t codegen[32], uint64_t max_bytes, unsigned *count,
     char *error, size_t error_size);

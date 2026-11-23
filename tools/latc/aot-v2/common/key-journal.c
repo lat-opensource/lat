@@ -580,3 +580,137 @@ int lat_key_journal_read_batch(const LatKeyJournal *journal, uint64_t first,
     *key_count = ready;
     return 0;
 }
+
+uint64_t lat_key_bitmap_size(uint64_t span)
+{
+    return span && span <= LAT_KEY_BITMAP_MAX_SPAN ?
+        sizeof(JournalHeader) + ((span + 63) / 64) * sizeof(uint64_t) : 0;
+}
+
+static bool valid_bitmap_fd(int fd, uint64_t span,
+                           const LatKeyJournalIdentity *identity)
+{
+    uint64_t size = lat_key_bitmap_size(span);
+    struct stat st;
+    JournalHeader header;
+    return size && valid_identity(identity) && !fstat(fd, &st) &&
+        S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+        (st.st_mode & 0777) == 0600 && st.st_nlink == 1 &&
+        st.st_size == (off_t)size && full_io(fd, &header, sizeof(header), 0, false) &&
+        !memcmp(header.magic, "LATKBMP", 8) && header.version == 1 &&
+        header.header_size == sizeof(header) && header.slot_size == sizeof(uint64_t) &&
+        header.capacity == span && !header.flags &&
+        !nonzero(header.reserved, sizeof(header.reserved)) &&
+        !memcmp(&header.identity, identity, sizeof(*identity));
+}
+
+int lat_key_bitmap_create_at(int directory_fd, const char *name, uint64_t span,
+    const LatKeyJournalIdentity *identity, char *error, size_t error_size)
+{
+    uint64_t size = lat_key_bitmap_size(span);
+    if (!size || !valid_identity(identity) || !valid_name(name) ||
+        !private_directory(directory_fd)) {
+        return fail(EINVAL, error, error_size, "invalid bitmap arguments");
+    }
+    int fd = openat(directory_fd, name, O_RDWR | O_CREAT | O_EXCL |
+                    O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return fail(errno, error, error_size, "cannot create journal bitmap");
+    int allocation = posix_fallocate(fd, 0, size);
+    JournalHeader header = {
+        .magic = "LATKBMP", .version = 1, .header_size = sizeof(header),
+        .capacity = span, .slot_size = sizeof(uint64_t), .identity = *identity,
+    };
+    if (allocation || fchmod(fd, 0600) ||
+        !full_io(fd, &header, sizeof(header), 0, true) || fsync(fd)) {
+        int saved = allocation ? allocation : errno;
+        close(fd);
+        unlinkat(directory_fd, name, 0);
+        return fail(saved, error, error_size, "cannot initialize journal bitmap");
+    }
+    return fd;
+}
+
+int lat_key_bitmap_open_at(int directory_fd, const char *name, uint64_t span,
+    const LatKeyJournalIdentity *identity, char *error, size_t error_size)
+{
+    if (!valid_name(name) || !private_directory(directory_fd)) {
+        return fail(EINVAL, error, error_size, "invalid journal bitmap directory/name");
+    }
+    int fd = openat(directory_fd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return fail(errno, error, error_size, "cannot open journal bitmap");
+    if (!valid_bitmap_fd(fd, span, identity)) {
+        close(fd);
+        return fail(EINVAL, error, error_size, "invalid journal bitmap format/owner/identity");
+    }
+    return fd;
+}
+
+int lat_key_bitmap_map(int fd, uint64_t span, const LatKeyJournalIdentity *identity,
+    LatKeyBitmap *bitmap, char *error, size_t error_size)
+{
+    if (!bitmap || !valid_bitmap_fd(fd, span, identity)) {
+        return fail(EINVAL, error, error_size, "invalid journal bitmap mapping");
+    }
+    void *mapping = mmap(NULL, lat_key_bitmap_size(span), PROT_READ | PROT_WRITE,
+                         MAP_SHARED, fd, 0);
+    if (mapping == MAP_FAILED) {
+        return fail(errno, error, error_size, "cannot map journal bitmap");
+    }
+    *bitmap = (LatKeyBitmap){ .mapping = mapping, .span = span };
+    return 0;
+}
+
+void lat_key_bitmap_close(LatKeyBitmap *bitmap)
+{
+    if (bitmap && bitmap->mapping) {
+        munmap(bitmap->mapping, lat_key_bitmap_size(bitmap->span));
+        *bitmap = (LatKeyBitmap){0};
+    }
+}
+
+int lat_key_bitmap_commit(const LatKeyBitmap *bitmap, const LatTbKey *key)
+{
+    if (!bitmap || !bitmap->mapping || !valid_key(key) || key->guest_rva >= bitmap->span) {
+        return fail(EINVAL, NULL, 0, "invalid journal bitmap commit");
+    }
+    uint64_t *words = (uint64_t *)((char *)bitmap->mapping + sizeof(JournalHeader));
+    uint64_t *word = &words[key->guest_rva / 64];
+    uint64_t mask = UINT64_C(1) << (key->guest_rva % 64);
+    if (__atomic_load_n(word, __ATOMIC_RELAXED) & mask) return 0;
+    return !(__atomic_fetch_or(word, mask, __ATOMIC_RELEASE) & mask);
+}
+
+int lat_key_bitmap_collect(int fd, uint64_t span, const LatKeyJournalIdentity *identity,
+    LatKeyBitmapVisitor visit, void *opaque, char *error, size_t error_size)
+{
+    if (!visit || !valid_bitmap_fd(fd, span, identity)) {
+        return fail(EINVAL, error, error_size, "invalid journal bitmap collection");
+    }
+    uint64_t words[512];
+    const uint64_t total = (span + 63) / 64;
+    for (uint64_t first = 0; first < total; ) {
+        size_t count = total - first;
+        if (count > sizeof(words) / sizeof(words[0])) count = sizeof(words) / sizeof(words[0]);
+        off_t offset = sizeof(JournalHeader) + first * sizeof(words[0]);
+        if (!full_io(fd, words, count * sizeof(words[0]), offset, false)) {
+            return fail(errno, error, error_size, "short journal bitmap read");
+        }
+        for (size_t i = 0; i < count; i++) {
+            uint64_t word = words[i];
+            while (word) {
+                LatTbKey key = { .guest_rva = (first + i) * 64 + __builtin_ctzll(word),
+                                 .flags = 3 };
+                if (key.guest_rva >= span) {
+                    return fail(EINVAL, error, error_size, "journal bitmap has out-of-range bits");
+                }
+                if (visit(&key, opaque)) return -1;
+                word &= word - 1;
+            }
+        }
+        first += count;
+    }
+    if (!valid_bitmap_fd(fd, span, identity)) {
+        return fail(EIO, error, error_size, "journal bitmap changed during collection");
+    }
+    return 0;
+}

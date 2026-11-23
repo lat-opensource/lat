@@ -9,6 +9,7 @@
 
 #define LAT_KEY_JOURNAL_MAX_SLOTS UINT64_C(1048576)
 #define LAT_KEY_JOURNAL_READ_BATCH 256u
+#define LAT_KEY_BITMAP_MAX_SPAN (UINT64_C(1) << 32)
 
 typedef struct LatKeyJournalIdentity {
     uint8_t epoch[16];
@@ -87,5 +88,36 @@ int lat_key_journal_read(const LatKeyJournal *journal, uint64_t slot,
  */
 int lat_key_journal_read_batch(const LatKeyJournal *journal, uint64_t first,
     size_t count, LatTbKey *keys, size_t *key_count, char *error, size_t error_size);
+
+typedef struct LatKeyBitmap {
+    void *mapping;
+    uint64_t span;
+} LatKeyBitmap;
+
+/* An RVA-indexed stream for the fixed semantic flags used by key journals.
+ * Create/open return an owned CLOEXEC fd. The cache owner must keep the file
+ * private and must not truncate or replace it while producers use mappings.
+ * Map only through a trusted, protected fd; no fd is retained by the view.
+ * Inherited mappings remain writable after fork. Commit performs no fd I/O
+ * and monotonically adds a bit shared by all producers, including across
+ * process death. This is not a power-loss or hostile cache-owner guarantee.
+ */
+uint64_t lat_key_bitmap_size(uint64_t span);
+int lat_key_bitmap_create_at(int directory_fd, const char *name, uint64_t span,
+    const LatKeyJournalIdentity *identity, char *error, size_t error_size);
+int lat_key_bitmap_open_at(int directory_fd, const char *name, uint64_t span,
+    const LatKeyJournalIdentity *identity, char *error, size_t error_size);
+int lat_key_bitmap_map(int fd, uint64_t span, const LatKeyJournalIdentity *identity,
+    LatKeyBitmap *bitmap, char *error, size_t error_size);
+void lat_key_bitmap_close(LatKeyBitmap *bitmap);
+/* Returns 1 for a new bit, 0 for an already committed key, or -1 on error. */
+int lat_key_bitmap_commit(const LatKeyBitmap *bitmap, const LatTbKey *key);
+
+/* Read a validated bitmap after producers have stopped, visiting distinct
+ * keys in RVA order. Discard all visited data if any read or callback fails.
+ */
+typedef int (*LatKeyBitmapVisitor)(const LatTbKey *key, void *opaque);
+int lat_key_bitmap_collect(int fd, uint64_t span, const LatKeyJournalIdentity *identity,
+    LatKeyBitmapVisitor visit, void *opaque, char *error, size_t error_size);
 
 #endif

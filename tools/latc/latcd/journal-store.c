@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "journal-store.h"
+#include "lat-aot-v2.h"
 #include "lat-translation-config.h"
 #include "pe-image.h"
 
@@ -151,10 +152,22 @@ static bool hash_fd(int fd, uint8_t digest[32])
     return ok;
 }
 
-static uint64_t stream_storage(uint64_t capacity)
+static bool bitmap_registration(const Registration *record)
+{
+    return !memcmp(record->magic, "LATJREG2", 8);
+}
+
+static uint64_t receipt_record_limit(const Registration *record)
+{
+    return MIN(record->capacity, LAT_AOT_V2_TBSET_RECORD_LIMIT);
+}
+
+static uint64_t stream_storage(const Registration *record)
 {
     /* Reserve final receipt plus one atomic replacement at maximum size. */
-    return 192 + capacity * 32 + 2 * (64 + capacity * sizeof(LatTbKey));
+    uint64_t data = bitmap_registration(record) ? lat_key_bitmap_size(record->capacity) :
+                                                192 + record->capacity * 32;
+    return data + 2 * (64 + receipt_record_limit(record) * sizeof(LatTbKey));
 }
 
 static bool executable_keys(int fd, const LatTbKeySet *keys)
@@ -213,7 +226,8 @@ static int receipt_read(int directory, const Registration *record, int source,
     struct stat st;
     if (fstatat(directory, "received.tbset", &st, AT_SYMLINK_NOFOLLOW))
         return errno == ENOENT ? 0 : -1;
-    int fd = readonly_file(directory, "received.tbset", 64 + record->capacity * sizeof(LatTbKey), true, &st);
+    int fd = readonly_file(directory, "received.tbset",
+        64 + receipt_record_limit(record) * sizeof(LatTbKey), true, &st);
     if (fd < 0) return fail(error, error_size, "invalid journal receipt file");
     int result = lat_tb_key_set_read_fd(fd, record->identity.source_sha256, set, error, error_size);
     close(fd);
@@ -224,22 +238,42 @@ static int receipt_read(int directory, const Registration *record, int source,
     return result;
 }
 
+static int bitmap_add_key(const LatTbKey *key, void *opaque)
+{
+    GArray *keys = opaque;
+    if (keys->len == LAT_AOT_V2_TBSET_RECORD_LIMIT) {
+        errno = E2BIG;
+        return -1;
+    }
+    g_array_append_val(keys, *key);
+    return 0;
+}
+
 static int receipt_collect(int directory, const Registration *record, int source,
-                            const LatKeyJournal *journal, uint64_t *received,
+                            const LatKeyJournal *journal, int bitmap_fd, uint64_t *received,
                             char *error, size_t error_size)
 {
     LatTbKeySet old = {0}, current = {0};
     if (receipt_read(directory, record, source, &old, error, error_size)) return -1;
     memcpy(current.source_sha256, record->identity.source_sha256, 32);
-    current.keys = g_new(LatTbKey, journal->capacity);
     int result = -1;
-    for (uint64_t i = 0; i < journal->capacity; ) {
-        size_t count = MIN(journal->capacity - i, LAT_KEY_JOURNAL_READ_BATCH);
-        size_t ready;
-        if (lat_key_journal_read_batch(journal, i, count,
-                &current.keys[current.count], &ready, error, error_size)) goto out;
-        current.count += ready;
-        i += count;
+    if (bitmap_fd >= 0) {
+        GArray *keys = g_array_new(false, false, sizeof(LatTbKey));
+        int collected = lat_key_bitmap_collect(bitmap_fd, record->capacity,
+            &record->identity, bitmap_add_key, keys, error, error_size);
+        current.count = keys->len;
+        current.keys = (LatTbKey *)g_array_free(keys, false);
+        if (collected) goto out;
+    } else {
+        current.keys = g_new(LatTbKey, journal->capacity);
+        for (uint64_t i = 0; i < journal->capacity; ) {
+            size_t count = MIN(journal->capacity - i, LAT_KEY_JOURNAL_READ_BATCH);
+            size_t ready;
+            if (lat_key_journal_read_batch(journal, i, count,
+                    &current.keys[current.count], &ready, error, error_size)) goto out;
+            current.count += ready;
+            i += count;
+        }
     }
     if (lat_tb_key_set_sort_unique(&current, error, error_size) || !executable_keys(source, &current)) {
         fail(error, error_size, "journal keys outside executable source ranges");
@@ -288,10 +322,12 @@ static int read_stream_config(int directory, const char *name,
     if (fd >= 0) close(fd);
     char epoch[33];
     if (ok) hex(record->identity.epoch, 16, epoch);
-    if (!ok || memcmp(record->magic, "LATJREG1", 8) || strcmp(epoch, name) ||
+    bool bitmap = ok && bitmap_registration(record);
+    if (!ok || (!bitmap && memcmp(record->magic, "LATJREG1", 8)) || strcmp(epoch, name) ||
         memcmp(record->identity.build_sha256, build, 32) ||
         memcmp(record->identity.codegen_sha256, codegen, 32) ||
-        !record->capacity || record->capacity > LAT_KEY_JOURNAL_MAX_SLOTS) {
+        !record->capacity || record->capacity > (bitmap ? LAT_KEY_BITMAP_MAX_SPAN :
+                                                        LAT_KEY_JOURNAL_MAX_SLOTS)) {
         return fail(error, error_size, "invalid journal registration");
     }
     fd = readonly_file(directory, "config", LATCD_JOURNAL_CONFIG_LIMIT, true, &st);
@@ -332,26 +368,34 @@ static int recover_stream(int root, const char *name, const uint8_t build[32],
     size_t config_size;
     bool ok = directory >= 0 && !read_stream_config(directory, name, build,
         codegen, &record, config, &config_size, error, error_size);
-    uint64_t size = ok ? sizeof(record) + config_size + stream_storage(record.capacity) : 0;
+    uint64_t size = ok ? sizeof(record) + config_size + stream_storage(&record) : 0;
     struct stat st;
     int fd = ok ? readonly_file(directory, "source", max_bytes, false, &st) : -1;
     ok = ok && fd >= 0 && hash_fd(fd, digest) &&
         !memcmp(digest, record.identity.source_sha256, 32);
     if (ok) size += st.st_size;
     ok = ok && size <= max_bytes && *bytes <= max_bytes - size;
-    LatKeyJournal journal;
-    if (ok && lat_key_journal_open_at(directory, "keys", &record.identity, false,
-                                     &journal, error, error_size)) ok = false;
-    else if (ok) {
-        ok = journal.capacity == record.capacity;
-        if (ok && received) ok = !receipt_collect(directory, &record, fd, &journal, received, error, error_size);
-        else if (ok) {
-            LatTbKeySet previous;
-            ok = !receipt_read(directory, &record, fd, &previous, error, error_size);
-            if (ok) lat_tb_key_set_destroy(&previous);
-        }
-        lat_key_journal_close(&journal);
+    LatKeyJournal journal = { .fd = -1 };
+    int bitmap_fd = -1;
+    if (ok && bitmap_registration(&record)) {
+        bitmap_fd = lat_key_bitmap_open_at(directory, "keys", record.capacity,
+                                           &record.identity, error, error_size);
+        ok = bitmap_fd >= 0;
+    } else if (ok) {
+        ok = !lat_key_journal_open_at(directory, "keys", &record.identity,
+                                      false, &journal, error, error_size) &&
+             journal.capacity == record.capacity;
     }
+    if (ok && received) {
+        ok = !receipt_collect(directory, &record, fd, &journal, bitmap_fd,
+                              received, error, error_size);
+    } else if (ok) {
+        LatTbKeySet previous;
+        ok = !receipt_read(directory, &record, fd, &previous, error, error_size);
+        if (ok) lat_tb_key_set_destroy(&previous);
+    }
+    if (bitmap_fd >= 0) close(bitmap_fd);
+    lat_key_journal_close(&journal);
     if (fd >= 0) close(fd);
     if (directory >= 0) close(directory);
     if (!ok || size > max_bytes || *bytes > max_bytes - size)
@@ -552,14 +596,15 @@ out:
 static int register_stream(const char *cache, const char *snapshot,
     const uint8_t source_sha[32], const uint8_t build[32], const uint8_t codegen[32],
     int config_fd, uint64_t capacity, uint64_t max_bytes,
-    char stream[33], int *directory_fd, char *error, size_t error_size)
+    char stream[33], int *directory_fd, int *bitmap_fd, char *error, size_t error_size)
 {
     stream[0] = 0;
     if (directory_fd) *directory_fd = -1;
+    if (bitmap_fd) *bitmap_fd = -1;
     uint8_t config[LATCD_JOURNAL_CONFIG_LIMIT];
     struct stat st;
     int seals = fcntl(config_fd, F_GET_SEALS);
-    if (!capacity || capacity > LAT_KEY_JOURNAL_MAX_SLOTS ||
+    if (!capacity || capacity > (bitmap_fd ? LAT_KEY_BITMAP_MAX_SPAN : LAT_KEY_JOURNAL_MAX_SLOTS) ||
         seals < 0 || (seals & (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK)) !=
         (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) ||
         fstat(config_fd, &st) || st.st_size <= 0 || (uint64_t)st.st_size > sizeof(config) ||
@@ -568,6 +613,7 @@ static int register_stream(const char *cache, const char *snapshot,
     size_t config_size = st.st_size;
     LatTranslationConfig decoded;
     Registration record = { .magic = "LATJREG1", .capacity = capacity };
+    if (bitmap_fd) memcpy(record.magic, "LATJREG2", 8);
     memcpy(record.identity.build_sha256, build, 32);
     memcpy(record.identity.codegen_sha256, codegen, 32);
     memcpy(record.identity.source_sha256, source_sha, 32);
@@ -585,7 +631,7 @@ static int register_stream(const char *cache, const char *snapshot,
         close(root);
         return fail(error, error_size, "journal store invalid or full");
     }
-    uint64_t needed = sizeof(record) + config_size + stream_storage(capacity);
+    uint64_t needed = sizeof(record) + config_size + stream_storage(&record);
     if ((uint64_t)st.st_size > max_bytes || needed > max_bytes - st.st_size ||
         bytes > max_bytes - st.st_size - needed) {
         close(root);
@@ -606,12 +652,20 @@ static int register_stream(const char *cache, const char *snapshot,
     ok = ok && !linkat(AT_FDCWD, snapshot, directory, "source", 0) &&
         !fchmodat(directory, "source", 0400, 0) &&
         write_file(directory, "config", config, config_size);
-    LatKeyJournal journal;
-    if (ok && !lat_key_journal_create_at(directory, "keys", capacity, &record.identity,
-                                        &journal, error, error_size)) {
-        ok = !fsync(journal.fd);
-        lat_key_journal_close(&journal);
-    } else ok = false;
+    int bitmap = -1;
+    if (ok && bitmap_fd) {
+        bitmap = lat_key_bitmap_create_at(directory, "keys", capacity,
+                                          &record.identity, error, error_size);
+        ok = bitmap >= 0;
+    } else if (ok) {
+        LatKeyJournal journal;
+        ok = !lat_key_journal_create_at(directory, "keys", capacity, &record.identity,
+                                       &journal, error, error_size);
+        if (ok) {
+            ok = !fsync(journal.fd);
+            lat_key_journal_close(&journal);
+        }
+    }
     ok = ok && write_file(directory, "registration", &record, sizeof(record)) &&
         !fsync(directory) && !fsync(root);
     if (!ok && directory >= 0) {
@@ -620,6 +674,8 @@ static int register_stream(const char *cache, const char *snapshot,
     }
     if (ok && directory_fd) *directory_fd = directory;
     else if (directory >= 0) close(directory);
+    if (ok && bitmap_fd) *bitmap_fd = bitmap;
+    else if (bitmap >= 0) close(bitmap);
     if (!ok) unlinkat(root, name, AT_REMOVEDIR);
     close(root);
     if (!ok) return fail(error, error_size, "cannot persist journal registration");
@@ -633,7 +689,7 @@ int latcd_journal_register(const char *cache, const char *snapshot,
     char stream[33], char *error, size_t error_size)
 {
     return register_stream(cache, snapshot, source_sha, build, codegen, config_fd,
-                           capacity, max_bytes, stream, NULL, error, error_size);
+                           capacity, max_bytes, stream, NULL, NULL, error, error_size);
 }
 
 int latcd_journal_register_capability(const char *cache, const char *snapshot,
@@ -646,5 +702,15 @@ int latcd_journal_register_capability(const char *cache, const char *snapshot,
         return fail(error, error_size, "missing journal directory output");
     }
     return register_stream(cache, snapshot, source_sha, build, codegen, config_fd,
-                           capacity, max_bytes, stream, directory_fd, error, error_size);
+                           capacity, max_bytes, stream, directory_fd, NULL, error, error_size);
+}
+
+int latcd_journal_register_bitmap(const char *cache, const char *snapshot,
+    const uint8_t source_sha[32], const uint8_t build[32], const uint8_t codegen[32],
+    int config_fd, uint64_t span, uint64_t max_bytes,
+    char stream[33], int *bitmap_fd, char *error, size_t error_size)
+{
+    if (!bitmap_fd) return fail(error, error_size, "missing journal bitmap output");
+    return register_stream(cache, snapshot, source_sha, build, codegen, config_fd,
+                           span, max_bytes, stream, NULL, bitmap_fd, error, error_size);
 }
