@@ -491,6 +491,18 @@ int lat_key_journal_append(LatKeyJournal *journal, const LatTbKey *key,
     return 0;
 }
 
+static int read_named_record(const JournalSlot *record, const JournalSlot *second,
+                             LatTbKey *key, char *error, size_t error_size)
+{
+    if (record->state > SLOT_COMMITTED)
+        return fail(EINVAL, error, error_size, "invalid named journal state");
+    if (record->state != SLOT_COMMITTED) return 0;
+    if (memcmp(record, second, sizeof(*record)) || record->flags != 3 || record->reserved)
+        return fail(EINVAL, error, error_size, "invalid/changing named journal record");
+    *key = (LatTbKey){ .guest_rva = record->rva, .flags = 3 };
+    return 1;
+}
+
 int lat_key_journal_read(const LatKeyJournal *journal, uint64_t slot,
                          LatTbKey *key, char *error, size_t error_size)
 {
@@ -506,13 +518,7 @@ int lat_key_journal_read(const LatKeyJournal *journal, uint64_t slot,
             !full_io(journal->fd, &second, sizeof(second), position, false) ||
             !file_size_valid(journal))
             return fail(EIO, error, error_size, "short named journal read");
-        if (record.state > SLOT_COMMITTED)
-            return fail(EINVAL, error, error_size, "invalid named journal state");
-        if (record.state != SLOT_COMMITTED) return 0;
-        if (memcmp(&record, &second, sizeof(record)) || record.flags != 3 || record.reserved)
-            return fail(EINVAL, error, error_size, "invalid/changing named journal record");
-        *key = (LatTbKey){ .guest_rva = record.rva, .flags = 3 };
-        return 1;
+        return read_named_record(&record, &second, key, error, error_size);
     }
     const JournalSlot *record = &slots(journal)[slot];
     uint64_t state = __atomic_load_n(&record->state, __ATOMIC_ACQUIRE);
@@ -534,4 +540,43 @@ int lat_key_journal_read(const LatKeyJournal *journal, uint64_t slot,
     }
     *key = (LatTbKey){ .guest_rva = rva, .flags = (uint32_t)flags };
     return 1;
+}
+
+int lat_key_journal_read_batch(const LatKeyJournal *journal, uint64_t first,
+    size_t count, LatTbKey *keys, size_t *key_count, char *error, size_t error_size)
+{
+    if (key_count) *key_count = 0;
+    if (!journal || (!journal->mapping && !journal->file_backed) || !keys ||
+        !key_count || !count || count > LAT_KEY_JOURNAL_READ_BATCH ||
+        first >= journal->capacity || count > journal->capacity - first) {
+        return fail(EINVAL, error, error_size, "invalid journal batch read");
+    }
+    size_t ready = 0;
+    if (journal->file_backed) {
+        JournalSlot records[LAT_KEY_JOURNAL_READ_BATCH];
+        JournalSlot second[LAT_KEY_JOURNAL_READ_BATCH];
+        size_t size = count * sizeof(*records);
+        off_t position = sizeof(JournalHeader) + first * sizeof(*records);
+        if (!file_size_valid(journal) ||
+            !full_io(journal->fd, records, size, position, false) ||
+            !full_io(journal->fd, second, size, position, false) ||
+            !file_size_valid(journal)) {
+            return fail(EIO, error, error_size, "short named journal batch read");
+        }
+        for (size_t i = 0; i < count; i++) {
+            int result = read_named_record(&records[i], &second[i], &keys[ready],
+                                           error, error_size);
+            if (result < 0) return -1;
+            ready += result;
+        }
+    } else {
+        for (size_t i = 0; i < count; i++) {
+            int result = lat_key_journal_read(journal, first + i, &keys[ready],
+                                             error, error_size);
+            if (result < 0) return -1;
+            ready += result;
+        }
+    }
+    *key_count = ready;
+    return 0;
 }

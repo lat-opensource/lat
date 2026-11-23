@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #define LAT_KEY_JOURNAL_MAX_SLOTS UINT64_C(1048576)
+#define LAT_KEY_JOURNAL_READ_BATCH 256u
 
 typedef struct LatKeyJournalIdentity {
     uint8_t epoch[16];
@@ -80,5 +81,11 @@ int lat_key_journal_append(LatKeyJournal *journal, const LatTbKey *key,
  */
 int lat_key_journal_read(const LatKeyJournal *journal, uint64_t slot,
                          LatTbKey *key, char *error, size_t error_size);
+
+/* Pack committed keys from 1..LAT_KEY_JOURNAL_READ_BATCH slots into keys,
+ * which must have room for count entries. key_count is zero on failure.
+ */
+int lat_key_journal_read_batch(const LatKeyJournal *journal, uint64_t first,
+    size_t count, LatTbKey *keys, size_t *key_count, char *error, size_t error_size);
 
 #endif

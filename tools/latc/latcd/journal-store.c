@@ -233,11 +233,13 @@ static int receipt_collect(int directory, const Registration *record, int source
     memcpy(current.source_sha256, record->identity.source_sha256, 32);
     current.keys = g_new(LatTbKey, journal->capacity);
     int result = -1;
-    for (uint64_t i = 0; i < journal->capacity; i++) {
-        LatTbKey key;
-        int ready = lat_key_journal_read(journal, i, &key, error, error_size);
-        if (ready < 0) goto out;
-        if (ready) current.keys[current.count++] = key;
+    for (uint64_t i = 0; i < journal->capacity; ) {
+        size_t count = MIN(journal->capacity - i, LAT_KEY_JOURNAL_READ_BATCH);
+        size_t ready;
+        if (lat_key_journal_read_batch(journal, i, count,
+                &current.keys[current.count], &ready, error, error_size)) goto out;
+        current.count += ready;
+        i += count;
     }
     if (lat_tb_key_set_sort_unique(&current, error, error_size) || !executable_keys(source, &current)) {
         fail(error, error_size, "journal keys outside executable source ranges");

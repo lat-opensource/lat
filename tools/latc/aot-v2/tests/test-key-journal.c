@@ -24,6 +24,95 @@ static LatKeyJournalIdentity identity = {
 static char error[256];
 static int named_directory = -1;
 static char named_path[4096];
+static int batch_fd = -1;
+static unsigned batch_reads;
+static unsigned batch_fault;
+
+ssize_t __real_pread(int fd, void *buffer, size_t count, off_t offset);
+ssize_t __wrap_pread(int fd, void *buffer, size_t count, off_t offset)
+{
+    if (fd == batch_fd && ++batch_reads == 2) {
+        if (batch_fault == 1) {
+            uint64_t changed = 999;
+            assert(pwrite(fd, &changed, sizeof(changed), 192 + 8) == sizeof(changed));
+        } else if (batch_fault == 2) {
+            assert(!ftruncate(fd, 192));
+        }
+    }
+    return __real_pread(fd, buffer, count, offset);
+}
+
+static void check_batch(bool named)
+{
+    LatKeyJournal journal;
+    const uint64_t capacity = LAT_KEY_JOURNAL_READ_BATCH + 3;
+    int created = named ? lat_key_journal_create_at(named_directory, "batch",
+        capacity, &identity, &journal, error, sizeof(error)) :
+        lat_key_journal_create(capacity, &identity, &journal, error, sizeof(error));
+    assert(!created);
+    for (uint64_t i = 0; i < capacity; i++) {
+        uint64_t slot;
+        assert(!lat_key_journal_reserve(&journal, &slot, error, sizeof(error)));
+        assert(slot == i);
+        if (i % 3 == 0) continue;
+        LatTbKey key = {.guest_rva = i, .flags = 3};
+        assert(!lat_key_journal_commit(&journal, slot, &key, error, sizeof(error)));
+    }
+    LatTbKey keys[LAT_KEY_JOURNAL_READ_BATCH];
+    size_t count = 999;
+    assert(lat_key_journal_read_batch(&journal, UINT64_MAX, 1, keys, &count,
+                                      error, sizeof(error)) < 0 && !count);
+    assert(lat_key_journal_read_batch(&journal, 0, LAT_KEY_JOURNAL_READ_BATCH + 1,
+        keys, &count, error, sizeof(error)) < 0 && !count);
+    assert(lat_key_journal_read_batch(&journal, capacity - 1, 2, keys, &count,
+                                      error, sizeof(error)) < 0 && !count);
+    assert(lat_key_journal_read_batch(&journal, 0, 0, keys, &count,
+                                      error, sizeof(error)) < 0 && !count);
+    for (uint64_t first = 0; first < capacity; ) {
+        size_t length = capacity - first;
+        if (length > LAT_KEY_JOURNAL_READ_BATCH) length = LAT_KEY_JOURNAL_READ_BATCH;
+        batch_reads = 0;
+        batch_fd = named ? journal.fd : -1;
+        assert(!lat_key_journal_read_batch(&journal, first, length, keys, &count,
+                                            error, sizeof(error)));
+        batch_fd = -1;
+        if (named) assert(batch_reads == 2);
+        size_t expected = 0;
+        for (size_t i = 0; i < length; i++) {
+            if ((first + i) % 3 == 0) continue;
+            assert(expected < count && keys[expected].guest_rva == first + i);
+            assert(keys[expected++].flags == 3);
+        }
+        assert(count == expected);
+        first += length;
+    }
+    LatTbKey late = {.guest_rva = 77, .flags = 3};
+    assert(!lat_key_journal_commit(&journal, 0, &late, error, sizeof(error)));
+    assert(!lat_key_journal_read_batch(&journal, 0, 1, keys, &count, error, sizeof(error)));
+    assert(count == 1 && keys[0].guest_rva == 77);
+    const unsigned fields[] = {0, 2, 3};
+    const uint64_t corrupt[] = {99, UINT64_C(0x100000003), 1};
+    const uint64_t original[] = {3, 3, 0};
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        off_t position = 192 + 32 + fields[i] * 8;
+        assert(pwrite(journal.fd, &corrupt[i], 8, position) == 8);
+        assert(lat_key_journal_read_batch(&journal, 0, 2, keys, &count,
+                                          error, sizeof(error)) < 0 && !count);
+        assert(pwrite(journal.fd, &original[i], 8, position) == 8);
+    }
+    if (named) {
+        for (batch_fault = 1; batch_fault <= 2; batch_fault++) {
+            batch_fd = journal.fd;
+            batch_reads = 0;
+            assert(lat_key_journal_read_batch(&journal, 0, 2, keys, &count,
+                                              error, sizeof(error)) < 0 && !count);
+        }
+        batch_fd = -1;
+        batch_fault = 0;
+    }
+    lat_key_journal_close(&journal);
+    if (named) assert(!unlinkat(named_directory, "batch", 0));
+}
 
 static void setup_named(void)
 {
@@ -550,6 +639,8 @@ int main(void)
     check_concurrent(false, false);
     check_concurrent(true, false);
     setup_named();
+    check_batch(false);
+    check_batch(true);
     check_named_recovery();
     check_named_rejection();
     for (unsigned variant = 0; variant < 4; variant++)

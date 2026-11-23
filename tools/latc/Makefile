@@ -617,7 +617,7 @@ $(BUILD)/tests/test-key-journal: aot-v2/tests/test-key-journal.c \
 		aot-v2/common/key-journal.c aot-v2/include/lat-key-journal.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ \
-	  aot-v2/tests/test-key-journal.c aot-v2/common/key-journal.c -pthread
+  aot-v2/tests/test-key-journal.c aot-v2/common/key-journal.c -pthread -Wl,--wrap=pread
 
 $(BUILD)/tests/test-tb-key-set: aot-v2/tests/test-tb-key-set.c \
 		$(BUILD)/aot-v2/common/tb-key-set.o
