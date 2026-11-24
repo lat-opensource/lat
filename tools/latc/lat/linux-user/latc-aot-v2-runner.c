@@ -847,10 +847,12 @@ static const char *cached_disabled_exec_source;
 static const char *cached_exec_source_only;
 static bool cached_disable_exec;
 static bool cached_trace_jit_generated;
+static bool cached_disable_jrra_stack;
 
 void latc_aot_v2_consume_environment(void)
 {
-    if (getenv("LATX_AOT_V2_DISABLE_JRRA_STACK")) {
+    cached_disable_jrra_stack = getenv("LATX_AOT_V2_DISABLE_JRRA_STACK") != NULL;
+    if (cached_disable_jrra_stack) {
         option_jr_ra_stack = 0;
     }
     aot_v2_strict = getenv("LATX_AOT_V2_STRICT") != NULL;
@@ -5100,7 +5102,7 @@ static bool pe_module_config_matches(const LatAotV2RuntimeModule *module,
         expected->preferred_base != preferred_base) {
         return false;
     }
-    if (getenv("LATX_AOT_V2_DISABLE_JRRA_STACK")) {
+    if (cached_disable_jrra_stack) {
         return true;
     }
     LatTranslationConfig actual;
