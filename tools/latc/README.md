@@ -1001,10 +1001,21 @@ latcd --precompile --socket "$socket" --x86-rootfs "$rootfs" \
 
 Use the target runner's configuration and matching build of `latc` and `latcd`.
 The client seals the configuration and uses it for both static enumeration and
-submission. It submits no runtime keys. Add each known dynamically loaded DSO
-as a separate guest path using the same snapshot. Publication is per ELF, so
-a failure leaves previously published entries intact, and clients should check
-the precompile exit status before treating the dependency set as complete.
+submission. It submits no runtime keys. For multiple entry points, put one
+absolute guest path per line in a manifest, including known dynamically loaded
+DSOs, and use the same effective configuration for the whole batch:
+
+```sh
+latcd --precompile-manifest --socket "$socket" --x86-rootfs "$rootfs" \
+  --translation-config "$work/effective.bin" --jobs 4 "$work/guest-paths.txt"
+```
+
+The batch resolves dependencies across all roots and analyzes each distinct ELF
+once by source SHA-256. If any analysis fails, nothing is submitted. `--jobs`
+bounds both analysis workers and outstanding publications; the daemon's own
+queue and worker limits still apply. Use `--flush-only` on the offline daemon
+to let batches become eligible together. Publication remains per ELF, so
+check the exit status before treating the batch as complete.
 Large inputs can require a larger daemon `--file-size` limit for transient
 native files even when the published module is smaller.
 

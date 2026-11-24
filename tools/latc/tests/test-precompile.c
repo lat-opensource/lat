@@ -2,9 +2,12 @@
 
 #include "precompile.h"
 #include "latcd-protocol.h"
+#include "lat-translation-config.h"
 
 #include <elf.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <glib.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -12,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -113,12 +117,43 @@ static bool contains_guest(GPtrArray *dependencies, const char *path)
     return false;
 }
 
+static void send_test_response(int client, const LatcdResponseV2 *response)
+{
+    char error[256];
+    if (latcd_send_response(client, response, error, sizeof(error))) {
+        die(error);
+    }
+    close(client);
+}
+
+static unsigned remove_analysis_markers(const char *root)
+{
+    GDir *dir = g_dir_open(root, 0, NULL);
+    if (!dir) die("cannot open test directory");
+    unsigned count = 0;
+    const char *name;
+    while ((name = g_dir_read_name(dir))) {
+        if (!g_str_has_suffix(name, ".tbset")) continue;
+        g_autofree char *path = g_build_filename(root, name, NULL);
+        if (unlink(path)) die("cannot remove analysis marker");
+        count++;
+    }
+    g_dir_close(dir);
+    return count;
+}
+
 static void test_backpressure(const char *root, GPtrArray *dependencies,
-                              unsigned jobs, bool fail_compile)
+                              unsigned jobs, bool fail_compile, const char *manifest)
 {
     char *socket_path = g_build_filename(root, "test.sock", NULL);
     char *compiler = g_build_filename(root, "fake-latc", NULL);
-    const char script[] = "#!/bin/sh\n: > \"$4\"\necho static_tb_keys=1\n";
+    const char script[] =
+        "#!/bin/sh\n"
+        "set -eC\n"
+        ": > \"${0%/*}/${4##*/}\"\n"
+        "if [ -e \"${0%/*}/fail-analysis\" ] && [ \"${2##*/}\" = helper ]; then exit 7; fi\n"
+        ": > \"$4\"\n"
+        "echo static_tb_keys=1\n";
     if (!g_file_set_contents(compiler, script, -1, NULL) ||
         chmod(compiler, 0700)) {
         die("fake compiler failed");
@@ -133,6 +168,32 @@ static void test_backpressure(const char *root, GPtrArray *dependencies,
         listen(listener, 8)) {
         die("listen failed");
     }
+    int config_fd = -1;
+    if (manifest) {
+        char bytes[LAT_TRANSLATION_CONFIG_HEADER_SIZE] = {0};
+        config_fd = memfd_create("test-effective", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (config_fd < 0 || write(config_fd, bytes, sizeof(bytes)) != sizeof(bytes) ||
+            fcntl(config_fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE)) {
+            die("cannot stage test configuration");
+        }
+        g_autofree char *invalid = g_build_filename(root, "invalid", NULL);
+        const char invalid_manifest[] = "/usr/bin/app\nrelative\n";
+        if (!g_file_set_contents(invalid, invalid_manifest, -1, NULL) ||
+            !latcd_run_precompile_manifest(socket_path, root, compiler, invalid, jobs, config_fd) ||
+            remove_analysis_markers(root) || unlink(invalid)) {
+            die("invalid manifest was not rejected before analysis");
+        }
+        g_autofree char *fail = g_build_filename(root, "fail-analysis", NULL);
+        struct pollfd peer = { .fd = listener, .events = POLLIN };
+        alarm(30);
+        if (!g_file_set_contents(fail, "", 0, NULL) ||
+            !latcd_run_precompile_manifest(socket_path, root, compiler, manifest, jobs, config_fd) ||
+            poll(&peer, 1, 0) != 0 ||
+            remove_analysis_markers(root) != dependencies->len || unlink(fail)) {
+            die("failed analysis submitted work or lost a source");
+        }
+        alarm(0);
+    }
     pid_t child = fork();
     if (child < 0) {
         die("fork failed");
@@ -140,18 +201,57 @@ static void test_backpressure(const char *root, GPtrArray *dependencies,
     if (!child) {
         alarm(30);
         unsigned pending = 0, completed = 0, rejected = 0;
-        bool accepted[4] = {0};
+        unsigned groups = 0;
+        bool *accepted = g_new0(bool, dependencies->len);
+        bool *released = g_new0(bool, dependencies->len);
+        unsigned capacity = manifest ? 2 : 1;
+        unsigned held = 0;
+        int held_client[2];
+        LatcdResponseV2 held_response[2];
         while (completed < dependencies->len) {
             int client = accept(listener, NULL, NULL), source = -1, keys = -1;
+            int config = -1;
             LatcdRequestV2 request = {0};
             char error[256];
-            if (client < 0 || latcd_receive_request(client, &request,
-                    &source, &keys, error, sizeof(error))) {
+            if (client < 0 || latcd_receive_request_with_config(client, &request,
+                    &source, &keys, &config, NULL, error, sizeof(error))) {
                 die("request failed");
             }
             struct stat actual;
             if (fstat(source, &actual)) {
                 die("source stat failed");
+            }
+            LatcdResponseV2 response = {
+                .magic = LATCD_RESPONSE_MAGIC,
+                .version = LATCD_PROTOCOL_VERSION,
+                .size = sizeof(response), .request_id = request.request_id,
+            };
+            if (request.operation == LATCD_OP_READY_STATIC_GROUP) {
+                LatcdStaticGroupEntry entries[LATCD_MAX_STATIC_GROUP];
+                ssize_t size = pread(source, entries, sizeof(entries), 0);
+                const int required = F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE;
+                int seals = fcntl(source, F_GET_SEALS);
+                if (!manifest || config >= 0 || keys >= 0 ||
+                    size != (ssize_t)(capacity * sizeof(entries[0])) ||
+                    seals < 0 || (seals & required) != required) {
+                    die("invalid static group framing");
+                }
+                for (unsigned i = 0; i < capacity; i++) {
+                    uint64_t seq = entries[i].accepted_sequence;
+                    if (!seq || seq > dependencies->len || !accepted[seq - 1] || released[seq - 1]) {
+                        die("group included a source that was not newly accepted");
+                    }
+                    LatcdPrecompileDependency *dep = g_ptr_array_index(dependencies, seq - 1);
+                    if (memcmp(dep->source_sha256, entries[i].source_sha256,
+                               sizeof(entries[i].source_sha256))) {
+                        die("group source identity mismatch");
+                    }
+                    released[seq - 1] = true;
+                }
+                groups++;
+                close(source);
+                send_test_response(client, &response);
+                continue;
             }
             guint index;
             for (index = 0; index < dependencies->len; index++) {
@@ -169,13 +269,20 @@ static void test_backpressure(const char *root, GPtrArray *dependencies,
             if (index == dependencies->len) {
                 die("unknown source");
             }
-            LatcdResponseV2 response = {
-                .magic = LATCD_RESPONSE_MAGIC,
-                .version = LATCD_PROTOCOL_VERSION,
-                .size = sizeof(response), .request_id = request.request_id,
-            };
-            if (request.operation == LATCD_OP_SUBMIT_STATIC_KEYS) {
-                if (pending) {
+            close(source);
+            if (keys >= 0) close(keys);
+            if (config >= 0) close(config);
+            if (request.operation == (manifest ? LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS :
+                                                 LATCD_OP_SUBMIT_STATIC_KEYS)) {
+                LatcdPrecompileDependency *dep = g_ptr_array_index(dependencies, index);
+                bool startup = !strcmp(dep->guest_path, "/usr/bin/app") ||
+                               !strcmp(dep->guest_path, "/usr/bin/helper");
+                if ((config >= 0) != (manifest != NULL) ||
+                    request.priority != (startup ? LATCD_PRIORITY_STARTUP :
+                                                   LATCD_PRIORITY_LIBRARY)) {
+                    die("submission lost configuration or priority");
+                }
+                if (pending == capacity) {
                     response.status = LATCD_STATUS_QUEUE_FULL;
                     rejected++;
                 } else {
@@ -184,29 +291,35 @@ static void test_backpressure(const char *root, GPtrArray *dependencies,
                     }
                     accepted[index] = true;
                     pending++;
+                    response.accepted_sequence = index + 1;
                 }
             } else if (request.operation == LATCD_OP_FLUSH_SOURCE) {
-                if (!accepted[index] || !pending) {
+                if (!accepted[index] || !pending || (manifest && !released[index])) {
                     die("invalid flush");
                 }
-                pending--;
-                if (!completed && fail_compile) {
+                if (index == 0 && fail_compile) {
                     response.status = LATCD_STATUS_COMPILE_FAILED;
+                    g_strlcpy(response.message, "fixture compile failure", sizeof(response.message));
                 }
-                completed++;
+                response.published_sequence = index + 1;
+                held_client[held] = client;
+                held_response[held++] = response;
+                /* A serial client cannot receive the first reply until it sends both. */
+                if (held == capacity || completed + held == dependencies->len) {
+                    pending -= held;
+                    completed += held;
+                    while (held) {
+                        held--;
+                        send_test_response(held_client[held], &held_response[held]);
+                    }
+                }
+                continue;
             } else {
                 die("unexpected operation");
             }
-            if (latcd_send_response(client, &response, error, sizeof(error))) {
-                die("response failed");
-            }
-            close(source);
-            if (keys >= 0) {
-                close(keys);
-            }
-            close(client);
+            send_test_response(client, &response);
         }
-        if ((jobs > 1) != !!rejected || pending) {
+        if ((jobs > 1) != !!rejected || pending || (manifest && groups * capacity != dependencies->len)) {
             die("backpressure not exercised");
         }
         close(listener);
@@ -214,14 +327,19 @@ static void test_backpressure(const char *root, GPtrArray *dependencies,
     }
     close(listener);
     alarm(30);
-    int result = latcd_run_precompile(socket_path, root, compiler,
-                                      "/usr/bin/app", jobs);
+    int result = manifest ? latcd_run_precompile_manifest(socket_path, root,
+        compiler, manifest, jobs, config_fd) :
+        latcd_run_precompile(socket_path, root, compiler, "/usr/bin/app", jobs);
+    if (config_fd >= 0) close(config_fd);
     int status;
     if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
         WEXITSTATUS(status) || result != fail_compile) {
         die("precompile backpressure result mismatch");
     }
     alarm(0);
+    if (remove_analysis_markers(root) != dependencies->len) {
+        die("wrong number of static analyses");
+    }
     unlink(socket_path);
     unlink(compiler);
     g_free(compiler);
@@ -262,9 +380,46 @@ int main(void)
         }
         die("dependency closure mismatch");
     }
-    test_backpressure(root, dependencies, 1, false);
-    test_backpressure(root, dependencies, 4, false);
-    test_backpressure(root, dependencies, 4, true);
+    test_backpressure(root, dependencies, 1, false, NULL);
+    test_backpressure(root, dependencies, 4, false, NULL);
+    test_backpressure(root, dependencies, 4, true, NULL);
+
+    g_autofree char *manifest = g_build_filename(root, "roots", NULL);
+    g_autofree char *alias = g_build_filename(root, "alt/bin/app", NULL);
+    g_autofree char *original = NULL;
+    gsize length;
+    make_parent(alias);
+    if (!g_file_get_contents(main_path, &original, &length, NULL) ||
+        !g_file_set_contents(alias, original, length, NULL) ||
+        !g_file_set_contents(manifest, "/usr/bin/app\r\n/alt/bin/app\n"
+            "/usr/bin/helper\n\n/usr/bin/app\n", -1, NULL)) {
+        die("cannot write manifest fixtures");
+    }
+    const char *extra[] = { "/usr/bin/helper", "/alt/lib/libdep.so" };
+    for (size_t i = 0; i < G_N_ELEMENTS(extra); i++) {
+        LatcdPrecompileDependency *dep = g_new0(LatcdPrecompileDependency, 1);
+        dep->guest_path = g_strdup(extra[i]);
+        dep->host_path = g_build_filename(root, extra[i], NULL);
+        write_elf(dep->host_path, i == 0 ? "/lib64/ld.so" : NULL,
+                  i == 0 ? "libdep.so" : "libc.so.6", i == 0 ? "$ORIGIN/../lib" : "$ORIGIN");
+        g_ptr_array_add(dependencies, dep);
+        g_autofree char *image = NULL;
+        gsize size;
+        if (!g_file_get_contents(dep->host_path, &image, &size, NULL)) die("cannot read fixture source");
+        g_autofree char *sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+                                                          (const guchar *)image, size);
+        g_strlcpy(dep->source_sha256, sha, sizeof(dep->source_sha256));
+    }
+    test_backpressure(root, dependencies, 4, true, manifest);
+    for (guint i = 4; i < dependencies->len; i++) {
+        LatcdPrecompileDependency *dep = g_ptr_array_index(dependencies, i);
+        unlink(dep->host_path);
+    }
+    unlink(alias);
+    unlink(manifest);
+    rmdir(g_build_filename(root, "alt/bin", NULL));
+    rmdir(g_build_filename(root, "alt/lib", NULL));
+    rmdir(g_build_filename(root, "alt", NULL));
     g_ptr_array_free(dependencies, TRUE);
     if (unlink(libc_path)) die("unlink failed");
     dependencies = NULL;

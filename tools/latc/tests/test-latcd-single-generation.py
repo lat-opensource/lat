@@ -41,15 +41,15 @@ def main():
         assert (result.returncode == 0) == ok, (args, result.returncode, result.stderr)
         return result
 
-    def daemon_args(label, cache):
+    def daemon_args(label, cache, workers=1):
         return [latcd, "--serve", "--socket", sock, "--cache-dir", cache,
                 "--latc", latc, "--runner", runner, "--runtime-dir", runtime,
-                "--workers", "1", "--flush-only", "--stats", work / (label + ".json")]
+                "--workers", str(workers), "--flush-only", "--stats", work / (label + ".json")]
 
     @contextmanager
-    def serve(label, cache, **extra):
+    def serve(label, cache, workers=1, **extra):
         with (work / (label + ".daemon.log")).open("w") as log:
-            daemon = subprocess.Popen(daemon_args(label, cache), env={**env, **extra},
+            daemon = subprocess.Popen(daemon_args(label, cache, workers), env={**env, **extra},
                                       stdout=log, stderr=log)
             try:
                 deadline = time.monotonic() + 15
@@ -225,6 +225,47 @@ def main():
     result = run("offline-warm", [runner, guest], guest_env(offline, LATC_STRICT_FILE_AOT="1"))
     assert result.stdout == jit and b"module=registered" in result.stderr
 
+    batch = work / "batch"
+    variant = rootfs / "second-guest"
+    variant.write_bytes(guest.read_bytes() + b"second source\n")
+    variant.chmod(guest.stat().st_mode & 0o777)
+    manifest = work / "guest-paths.txt"
+    manifest.write_text(f"/{guest.name}\n/{variant.name}\n/{guest.name}\n")
+    batch_precompile = [latcd, "--precompile-manifest", "--socket", sock,
+                        "--x86-rootfs", rootfs, "--latc", latc, "--jobs", "2"]
+    sources = {digest: rootfs / guest.name,
+               hashlib.sha256(variant.read_bytes()).hexdigest(): variant}
+    with serve("batch", batch, workers=2, LATCD_COMPILE_TIMING="1"):
+        run("batch-no-config", batch_precompile + [manifest], env, ok=False)
+        args = batch_precompile + ["--translation-config", effective, manifest]
+        out = run("batch-precompile", args, env).stdout
+        assert b"precompile_elfs=2\n" in out and b"compiled=2\nfailed=0\n" in out, out
+        contents = {batch / ".latcd.lock"}
+        for sha, source in sources.items():
+            index = batch / f"{sha}.current"
+            reader = configparser.ConfigParser()
+            reader.read(index)
+            data = reader["lat-aot-single-generation"]
+            assert data["version"] == "4"
+            module = batch / data["module"]
+            assert hashlib.sha256(module.read_bytes()).hexdigest() == data["module_sha256"]
+            contents.update((index, module))
+            tbset = work / f"{source.name}.static.tbset"
+            run(f"batch-static-{source.name}", [latc, "emit-static-tbset", source,
+                "-o", tbset, "--translation-config", effective], env)
+            missing = run(f"batch-missing-{source.name}", [latc, "missing-module-tbset",
+                module, tbset, "-o", work / f"{source.name}.missing.tbset"], env)
+            assert b"missing_tb_keys=0\n" in missing.stdout
+        assert {p for p in batch.rglob("*") if p.is_file()} == contents
+        out = run("batch-cache-hit", args, env).stdout
+        assert b"cache_hits=2\ncompiled=0\nfailed=0\n" in out, out
+    scheduling = (work / "batch.daemon.log").read_text()
+    assert "pending_tail=1 running_threads=0" in scheduling, scheduling
+    for source in sources.values():
+        result = run(f"batch-warm-{source.name}", [runner, source],
+                     guest_env(batch, LATC_STRICT_FILE_AOT="1"))
+        assert result.stdout == jit and b"module=registered" in result.stderr
+
     offline_interrupted = work / "offline-interrupted"
     failpoint.touch()
     with serve("offline-interrupted", offline_interrupted,
@@ -251,7 +292,7 @@ def main():
         assert list(pending.parent.iterdir()) == [pending]
         assert not current(mixed).exists()
         assert json.loads((work / "mixed.json").read_text())["compiled"] == 0
-    print("test-latcd-single-generation: PASS default v4, offline warm, trusted identities, recovery, and explicit multi")
+    print("test-latcd-single-generation: PASS default v4, offline/batch warm, trusted identities, recovery, and explicit multi")
 
 
 if __name__ == "__main__":

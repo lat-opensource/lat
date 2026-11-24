@@ -7349,6 +7349,54 @@ static int source_flush_state_locked(LatcdService *service,
     return 0;
 }
 
+static void ready_static_group(LatcdService *service, int fd,
+                               LatcdResponseV2 *response)
+{
+    LatcdStaticGroupEntry entries[LATCD_MAX_STATIC_GROUP];
+    const int required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    int seals = fcntl(fd, F_GET_SEALS);
+    struct stat st;
+    if (!service->single_generation || seals < 0 || (seals & required) != required ||
+        fstat(fd, &st) || st.st_size <= 0 || st.st_size > (off_t)sizeof(entries) ||
+        st.st_size % sizeof(entries[0])) {
+        response->status = LATCD_STATUS_BAD_REQUEST;
+        g_strlcpy(response->message, "invalid or unsealed static precompile group",
+                  sizeof(response->message));
+        return;
+    }
+    ssize_t n;
+    do {
+        n = pread(fd, entries, st.st_size, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n != st.st_size) {
+        response->status = LATCD_STATUS_IO_ERROR;
+        g_strlcpy(response->message, "cannot read static precompile group",
+                  sizeof(response->message));
+        return;
+    }
+    guint count = n / sizeof(entries[0]);
+    uint32_t ready = 0;
+    pthread_mutex_lock(&service->lock);
+    int64_t now = g_get_monotonic_time();
+    for (guint i = 0; i < service->queue->len; i++) {
+        LatcdJob *job = g_ptr_array_index(service->queue, i);
+        if (!job->single_static_requests) continue;
+        for (guint j = 0; j < count; j++) {
+            if (job->accepted_sequence == entries[j].accepted_sequence &&
+                !memcmp(job->source_key, entries[j].source_sha256,
+                        sizeof(entries[j].source_sha256))) {
+                job->flush_sequence = job->accepted_sequence;
+                job->ready_at_us = 0;
+                job->eligible_at_us = now;
+                ready++;
+                break;
+            }
+        }
+    }
+    if (ready) pthread_cond_broadcast(&service->ready);
+    pthread_mutex_unlock(&service->lock);
+}
+
 static void flush_request_free(LatcdFlushRequest *flush)
 {
     close(flush->client_fd);
@@ -8175,6 +8223,9 @@ static int run_service(const LatcdConfig *config)
                 g_strlcpy(response.message, "out of memory",
                           sizeof(response.message));
             }
+        } else if (request.operation == LATCD_OP_READY_STATIC_GROUP) {
+            response_init(&response, request.request_id);
+            ready_static_group(&service, source, &response);
         } else {
             response_init(&response, request.request_id);
             if (pending_flushes->len >= LATCD_MAX_FLUSHES) {
@@ -8406,9 +8457,11 @@ static void usage(const char *name)
             "  %s --flush-all --socket PATH\n"
             "  %s --precompile --socket PATH --x86-rootfs DIR"
             " [--latc PATH] [--jobs N] [--translation-config FILE] GUEST_ELF\n"
+            "  %s --precompile-manifest --socket PATH --x86-rootfs DIR"
+            " [--latc PATH] [--jobs N] --translation-config FILE MANIFEST\n"
             "  %s --register-pe-source --cache-dir DIR [--max-input BYTES] PE_FILE\n"
             "  %s --build-id\n",
-            name, name, name, name, name, name, name, name);
+            name, name, name, name, name, name, name, name, name);
 }
 
 int main(int argc, char **argv)
@@ -8418,7 +8471,7 @@ int main(int argc, char **argv)
         return 0;
     }
     int once = 0, serve = 0, submit = 0, flush_source = 0, flush_all = 0;
-    int precompile = 0, register_pe = 0, daemonize = 0;
+    int precompile = 0, precompile_manifest = 0, register_pe = 0, daemonize = 0;
     uint32_t precompile_jobs = 0;
     const char *source = NULL;
     const char *tbset = NULL;
@@ -8449,6 +8502,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--flush-all")) flush_all = 1;
         else if (!strcmp(argv[i], "--precompile")) precompile = 1;
         else if (!strcmp(argv[i], "--register-pe-source")) register_pe = 1;
+        else if (!strcmp(argv[i], "--precompile-manifest")) precompile_manifest = 1;
         else if (!strcmp(argv[i], "--flush-only")) config.flush_only = true;
         else if (!strcmp(argv[i], "--idle-seconds") && i + 1 < argc) {
             char *end = NULL;
@@ -8513,12 +8567,14 @@ int main(int argc, char **argv)
             tbset = argv[++i];
         else if (!strcmp(argv[i], "--translation-config") && i + 1 < argc && !precompile_config)
             precompile_config = argv[++i];
-        else if ((submit || flush_source || precompile || register_pe) && !source)
+        else if ((submit || flush_source || precompile || precompile_manifest || register_pe) && !source)
             source = argv[i];
         else { usage(argv[0]); return 2; }
     }
-    if (once + serve + submit + flush_source + flush_all + precompile + register_pe != 1 ||
-        (!register_pe && !config.socket_path) || (precompile_config && !precompile)) {
+    if (once + serve + submit + flush_source + flush_all + precompile +
+            precompile_manifest + register_pe != 1 || (!register_pe && !config.socket_path) ||
+        (precompile_config && !precompile && !precompile_manifest) ||
+        (precompile_manifest && !precompile_config)) {
         usage(argv[0]);
         return 2;
     }
@@ -8544,7 +8600,7 @@ int main(int argc, char **argv)
         return run_client_request(config.socket_path, LATCD_OP_FLUSH_ALL,
                                   NULL, NULL, priority);
     }
-    if (precompile) {
+    if (precompile || precompile_manifest) {
         if (!source || !config.x86_rootfs || tbset ||
             precompile_jobs > LATCD_MAX_WORKERS) {
             usage(argv[0]);
@@ -8568,9 +8624,15 @@ int main(int argc, char **argv)
         int result;
         if (precompile_config) {
             int fd = open_effective_precompile_config(precompile_config);
-            result = fd < 0 ? 1 : latcd_run_precompile_configured(
-                config.socket_path, config.x86_rootfs, compiler, source,
-                precompile_jobs, fd, NULL, NULL);
+            if (fd < 0) {
+                result = 1;
+            } else if (precompile_manifest) {
+                result = latcd_run_precompile_manifest(config.socket_path,
+                    config.x86_rootfs, compiler, source, precompile_jobs, fd);
+            } else {
+                result = latcd_run_precompile_configured(config.socket_path,
+                    config.x86_rootfs, compiler, source, precompile_jobs, fd, NULL, NULL);
+            }
             if (fd >= 0) close(fd);
         } else {
             result = latcd_run_precompile(config.socket_path,

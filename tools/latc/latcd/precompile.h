@@ -2,6 +2,7 @@
 #define LATCD_PRECOMPILE_H
 
 #include <glib.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -12,6 +13,7 @@ typedef struct LatcdPrecompileDependency {
     char *tbset_path;
     uint64_t static_tb_keys;
     uint64_t accepted_sequence;
+    bool startup;
     int analysis_status;
     char *analysis_error;
 } LatcdPrecompileDependency;
@@ -27,5 +29,7 @@ int latcd_run_precompile(const char *socket_path, const char *rootfs,
 int latcd_run_precompile_configured(const char *socket_path, const char *rootfs,
     const char *compiler, const char *guest_path, uint32_t jobs, int config_fd,
     const char *expected_source, uint64_t *published_sequence);
+int latcd_run_precompile_manifest(const char *socket_path, const char *rootfs,
+    const char *compiler, const char *manifest, uint32_t jobs, int config_fd);
 
 #endif

@@ -61,7 +61,16 @@ enum LatcdOperation {
     LATCD_OP_PRECOMPILE_SINGLE_SOURCE = 18,
     /* Offline static keys are required for publication, not a runtime profile. */
     LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS = 19,
+    /* One sealed fd of LatcdStaticGroupEntry records; make ready, do not wait. */
+    LATCD_OP_READY_STATIC_GROUP = 20,
 };
+
+#define LATCD_MAX_STATIC_GROUP 32u
+
+typedef struct LatcdStaticGroupEntry {
+    char source_sha256[64];
+    uint64_t accepted_sequence;
+} LatcdStaticGroupEntry;
 
 enum LatcdStatus {
     LATCD_STATUS_OK = 0,
