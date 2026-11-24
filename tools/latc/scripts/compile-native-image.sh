@@ -3,15 +3,21 @@ set -eu
 
 module=0
 static_tbset=0
+defer_inspect=0
 while :; do
     case "${1:-}" in
         --module) module=1; shift ;;
         --static-tbset) static_tbset=1; shift ;;
+        --defer-inspect) defer_inspect=1; shift ;;
         *) break ;;
     esac
 done
 if [ "$#" -lt 4 ] || [ "$#" -gt 5 ]; then
     echo "usage: $0 [--module] [--static-tbset] LATC RUNNER X86_GUEST OUTPUT [TBSET]" >&2
+    exit 2
+fi
+if [ "$defer_inspect" -eq 1 ] && [ "$module" -eq 0 ]; then
+    echo "latc: --defer-inspect requires --module" >&2
     exit 2
 fi
 
@@ -334,8 +340,10 @@ fi
 if [ "$module" -eq 0 ]; then
     "$latc" mark-native-x86 "$output"
 fi
-"$latc" inspect-native --json "$output"
-report_timing native_inspect
+if [ "$defer_inspect" -eq 0 ]; then
+    "$latc" inspect-native --json "$output"
+    report_timing native_inspect
+fi
 if [ "$timing" -eq 1 ]; then
     timing_now=$(date +%s%N)
     echo "latc: compile timing source=$timing_source native_total_ms=$(((timing_now - timing_start) / 1000000))" >&2

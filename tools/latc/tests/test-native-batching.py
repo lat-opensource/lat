@@ -143,7 +143,8 @@ else:
                'TMPDIR': str(work), 'CALLS': str(work / 'calls'),
                'BUNDLE_RUNS': str(work / 'bundle-runs')}
         output = work / 'image'
-        for mode in ('success', 'static', 'exact-static', 'multi-plan', 'ordinary-failure', 'merge-failure',
+        for mode in ('success', 'deferred', 'static', 'exact-static', 'multi-plan',
+                     'ordinary-failure', 'merge-failure',
                      'singleton-exhaustion', 'nonmodule-exhaustion',
                      'paired-mixed', 'paired-empty', 'paired-difference-fail',
                      'paired-invalid', 'paired-merge-fail'):
@@ -173,17 +174,27 @@ else:
             (work / 'calls').write_text('')
             (work / 'bundle-runs').write_text('')
             args = [script, '--module', fake, work / 'runner', guest, output]
+            if mode == 'deferred':
+                args.insert(2, '--defer-inspect')
             if mode == 'nonmodule-exhaustion':
                 args.remove('--module')
             if mode != 'static':
                 args.append(source)
             result = subprocess.run(args, env=run_env, capture_output=True)
             calls = (work / 'calls').read_text().splitlines()
-            if mode in ('success', 'static', 'exact-static', 'multi-plan',
+            if mode in ('success', 'deferred', 'static', 'exact-static', 'multi-plan',
                         'paired-mixed', 'paired-empty'):
                 import json
                 assert result.returncode == 0, result.stderr
                 assert json.loads(output.read_text()) == [key[0] for key in keys]
+                assert calls.count('inspect-native') == (0 if mode == 'deferred' else 1)
+                if mode == 'deferred':
+                    # The mock wrote JSON, not a native image; the real packer must reject it.
+                    pack = subprocess.run([latc, 'emit-aot-v2', output, work / 'pack'],
+                                          capture_output=True)
+                    assert (pack.returncode and
+                            b'native image is truncated' in pack.stderr), pack
+                    assert not (work / 'pack').exists()
                 if paired:
                     assert calls.count('compile') == 1, (mode, calls)
                     assert calls.count('merge-native') == (0 if mode == 'paired-empty' else 1)

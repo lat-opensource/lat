@@ -69,19 +69,19 @@ if [ "$reuse_cfg" = 1 ] && [ "$write_cfg" != 1 ]; then
 fi
 export LATC_REUSE_PLAN_CFG=$reuse_cfg LATC_WRITE_PLAN_CFG=$write_cfg
 
-if [ -n "$tbset" ]; then
-    set -- --module
-    if [ "$static_tbset" -eq 1 ]; then
-        set -- "$@" --static-tbset
-    fi
-    "$script_dir/compile-native-image.sh" "$@" \
-        "$latc" "$runner" "$guest" \
-        "$work/module.latnative" "$tbset" >/dev/null
-else
-    "$script_dir/compile-native-image.sh" --module \
-        "$latc" "$runner" "$guest" \
-        "$work/module.latnative" >/dev/null
+set -- --module
+if [ -z "${LATC_NATIVE_BASE:-}${LATC_NATIVE_BASE_MODULE:-}${LATC_NATIVE_OUTPUT:-}" ]; then
+    # The job-private image goes straight to the validating module packer.
+    set -- "$@" --defer-inspect
 fi
+if [ -n "$tbset" ] && [ "$static_tbset" -eq 1 ]; then
+    set -- "$@" --static-tbset
+fi
+set -- "$@" "$latc" "$runner" "$guest" "$work/module.latnative"
+if [ -n "$tbset" ]; then
+    set -- "$@" "$tbset"
+fi
+"$script_dir/compile-native-image.sh" "$@" >/dev/null
 native_image=$work/module.latnative
 report_timing native_image
 if [ -n "${LATC_NATIVE_BASE:-}" ] &&
