@@ -76,6 +76,7 @@ static long superseded_grace_seconds(void);
 #define LATCD_EXCLUSIVE_WORK_RATIO 4u
 #define LATCD_DOMINANT_WORK_RATIO 4u
 #define LATCD_COMPETING_THREADS 1u
+#define LATCD_STATIC_GROUP_BOOST_THREADS 4u
 #define LATCD_COMPETING_NICE 10
 #define LATCD_SUPERSEDED_DIRNAME ".superseded"
 #define LATCD_NATIVE_ZSTD_SUFFIX ".native.zst"
@@ -203,6 +204,7 @@ typedef struct LatcdJob {
     bool tbset_canonical;
     bool static_tbset;
     bool single_static_requests;
+    bool static_group_ready;
     bool running;
     bool dirty;
     bool batch;
@@ -5258,7 +5260,16 @@ static LatcdJob *queue_take_next_locked(LatcdService *service,
                                                        best->tbset);
     if (closed_batch && pending_tail_count == 0 && running_threads == 0) {
         compiler_threads = MIN(online, 8u);
+    } else if (service->config->flush_only && best->static_group_ready &&
+               service->config->workers == 3 && !exclusive && !running_threads &&
+               online >= LATCD_STATIC_GROUP_BOOST_THREADS + 2 * LATCD_COMPETING_THREADS &&
+               pending_tail_count >= 2 && peers.runner_up &&
+               best_work / LATCD_DOMINANT_WORK_RATIO >= peers.runner_up &&
+               g_strcmp0(getenv("LATCD_STATIC_GROUP_BOOST"), "1") == 0) {
+        compiler_threads = MAX(compiler_threads, LATCD_STATIC_GROUP_BOOST_THREADS);
     }
+    bool competing = dominated_by_running_job_locked(service, best, best_work);
+    if (competing) compiler_threads = MIN(compiler_threads, LATCD_COMPETING_THREADS);
     compiler_threads = MIN(compiler_threads, online - running_threads);
     if (getenv("LATCD_COMPILE_TIMING")) {
         fprintf(stderr,
@@ -5273,11 +5284,7 @@ static LatcdJob *queue_take_next_locked(LatcdService *service,
     best->work_score = best_work;
     best->exclusive = exclusive;
     best->compiler_threads = compiler_threads;
-    best->competing = dominated_by_running_job_locked(service, best, best_work);
-    if (best->competing) {
-        best->compiler_threads = MIN(best->compiler_threads,
-                                     LATCD_COMPETING_THREADS);
-    }
+    best->competing = competing;
     if (exclusive) service->exclusive_worker = worker_index;
     g_hash_table_add(service->running_sources,
                      g_strdup(best->source_key));
@@ -7385,6 +7392,7 @@ static void ready_static_group(LatcdService *service, int fd,
             if (job->accepted_sequence == entries[j].accepted_sequence &&
                 !memcmp(job->source_key, entries[j].source_sha256,
                         sizeof(entries[j].source_sha256))) {
+                job->static_group_ready = true;
                 job->flush_sequence = job->accepted_sequence;
                 job->ready_at_us = 0;
                 job->eligible_at_us = now;

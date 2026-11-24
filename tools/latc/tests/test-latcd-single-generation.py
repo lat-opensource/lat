@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -29,7 +31,8 @@ def main():
            "LATCD_COMPILE_TMPDIR": str(tmp), "LATX_AOT": "0", "LATX_AOT_V2": "1",
            "LATX_AOT_V2_AUTOSTART": "0", "LATX_AOT_V2_LATCD_SOCKET": str(sock),
            "LATX_AOT_V2_REPORT": "1"}
-    for key in ("LATCD_SINGLE_GENERATION", "LATX_AOT_V2_SINGLE_GEN_COLD",
+    for key in ("LATCD_SINGLE_GENERATION", "LATCD_STATIC_GROUP_BOOST",
+                "LATX_AOT_V2_SINGLE_GEN_COLD",
                 "LATX_AOT_V2_SINGLE_GEN_READ_ONLY", "LATX_AOT_V2_PRECOMPILE",
                 "LATCD_TRUSTED_CACHE_IDENTITIES", "LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES"):
         env.pop(key, None)
@@ -41,15 +44,15 @@ def main():
         assert (result.returncode == 0) == ok, (args, result.returncode, result.stderr)
         return result
 
-    def daemon_args(label, cache, workers=1):
+    def daemon_args(label, cache, workers=1, compiler=latc):
         return [latcd, "--serve", "--socket", sock, "--cache-dir", cache,
-                "--latc", latc, "--runner", runner, "--runtime-dir", runtime,
+                "--latc", compiler, "--runner", runner, "--runtime-dir", runtime,
                 "--workers", str(workers), "--flush-only", "--stats", work / (label + ".json")]
 
     @contextmanager
-    def serve(label, cache, workers=1, **extra):
+    def serve(label, cache, workers=1, compiler=latc, **extra):
         with (work / (label + ".daemon.log")).open("w") as log:
-            daemon = subprocess.Popen(daemon_args(label, cache, workers), env={**env, **extra},
+            daemon = subprocess.Popen(daemon_args(label, cache, workers, compiler), env={**env, **extra},
                                       stdout=log, stderr=log)
             try:
                 deadline = time.monotonic() + 15
@@ -265,6 +268,36 @@ def main():
         result = run(f"batch-warm-{source.name}", [runner, source],
                      guest_env(batch, LATC_STRICT_FILE_AOT="1"))
         assert result.stdout == jit and b"module=registered" in result.stderr
+
+    online = os.sysconf("SC_NPROCESSORS_ONLN")
+    if online >= 6:
+        large = rootfs / "large-guest"
+        shutil.copy2(guest, large)
+        with large.open("r+b") as stream:
+            stream.truncate(8 * variant.stat().st_size)
+        large_sha = hashlib.sha256(large.read_bytes()).hexdigest()
+        three_roots = work / "three-roots.txt"
+        three_roots.write_text(f"/{guest.name}\n/{variant.name}\n/{large.name}\n")
+        slow_latc = work / "slow-latc"
+        slow_latc.write_text("#!/bin/sh\n"
+                             "if [ \"$1\" != build-id ]; then sleep 1; fi\n"
+                             f"exec {shlex.quote(str(latc))} \"$@\"\n")
+        slow_latc.chmod(0o700)
+        args = batch_precompile[:-1] + ["3", "--translation-config", effective, three_roots]
+        default_threads = min(8, online // 3)
+        for enabled, heavy_threads in (("0", default_threads), ("1", max(4, default_threads))):
+            label = f"group-boost-{enabled}"
+            cache = work / label
+            with serve(label, cache, workers=3, compiler=slow_latc, LATCD_COMPILE_TIMING="1",
+                       LATCD_STATIC_GROUP_BOOST=enabled):
+                result = run(label, args, env)
+                assert b"compiled=3\nfailed=0\n" in result.stdout, result.stdout
+            log = (work / f"{label}.daemon.log").read_text()
+            assigned = dict(re.findall(r"timing compiler source=([0-9a-f]+) .*? threads=(\d+) ", log))
+            expected = {sha: "1" for sha in sources}
+            expected[large_sha] = str(heavy_threads)
+            assert assigned == expected, (assigned, expected, log)
+            assert len(list(cache.glob("*.current"))) == len(list(cache.glob("*.so"))) == 3
 
     offline_interrupted = work / "offline-interrupted"
     failpoint.touch()
