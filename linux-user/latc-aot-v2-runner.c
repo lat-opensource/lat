@@ -848,6 +848,7 @@ static const char *cached_exec_source_only;
 static bool cached_disable_exec;
 static bool cached_trace_jit_generated;
 static bool cached_disable_jrra_stack;
+static bool cached_trace_lookup;
 
 void latc_aot_v2_consume_environment(void)
 {
@@ -867,6 +868,7 @@ void latc_aot_v2_consume_environment(void)
     cached_trace_tb_pc = getenv("LATC_TRACE_TB_PC");
     cached_trace_tb_mask = getenv("LATC_TRACE_TB_MASK");
     cached_trace_key = getenv("LATC_TRACE_KEY");
+    cached_trace_lookup = getenv("LATX_AOT_V2_TRACE_LOOKUP") != NULL;
     cached_trace_lookup_source = getenv("LATX_AOT_V2_TRACE_LOOKUP_SOURCE");
     cached_trace_wine_dispatcher = getenv("LATX_AOT_V2_TRACE_WINE_DISPATCHER");
     cached_disabled_exec_source = getenv("LATX_AOT_V2_DISABLE_EXEC_SOURCE");
@@ -6073,7 +6075,7 @@ bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
         env->regs[R_EAX] = runtime_jump_target;
         atomic_fetch_add_explicit(&pe_patch_dispatches, 1,
                                   memory_order_relaxed);
-        if (getenv("LATX_AOT_V2_TRACE_LOOKUP")) {
+        if (cached_trace_lookup) {
             fprintf(stderr,
                     "latx: AOT v2 PE runtime jump pid=%d from=0x%llx "
                     "to=0x%llx\n", getpid(),
@@ -6463,7 +6465,7 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
                     target->host_address);
             trace_guest_registers("entry", env, target->guest_pc);
         }
-        if (getenv("LATX_AOT_V2_TRACE_LOOKUP")) {
+        if (cached_trace_lookup) {
             uint64_t limit = lookup_trace_limit();
             if (!limit || atomic_fetch_add(&traced_pe_hits, 1) < limit) {
                 char source[65];
@@ -6931,7 +6933,7 @@ static void trace_lookup_reject(const char *stage, target_ulong guest_pc,
                                 LatAotV2ModuleStats *stats,
                                 const LatAotTargetV2 *target)
 {
-    if (!getenv("LATX_AOT_V2_TRACE_LOOKUP")) {
+    if (!cached_trace_lookup) {
         return;
     }
     uint64_t trace_limit = lookup_trace_limit();
