@@ -32,11 +32,19 @@ script_dir=$(CDPATH= cd -- "$(dirname "$0")/../scripts" && pwd)
 "$script_dir/link-aot-v2-module.sh" "$latc" "$work/merged.native" \
     "$runtime" "$work/merged.so"
 "$latc" emit-module-tbset "$work/merged.so" -o "$work/merged.actual"
-LATC_TBSET_SELECTION=bounded LATC_NATIVE_OUTPUT="$work/planned.native" \
+LATC_TBSET_SELECTION=bounded LATC_TBPLAN_BATCH_SIZE=257 LATC_NATIVE_OUTPUT="$work/planned.native" \
     "$latc" compile-module "$guest" -o "$work/planned.so" --runner "$runner" \
     --runtime-dir "$runtime" --tbset "$work/requested.tbset" --static-tbset
 "$latc" emit-module-tbset "$work/planned.so" -o "$work/planned.actual"
 "$latc" validate-module-replacement "$work/whole.so" "$work/planned.so"
+bad_batch=0
+LATC_TBSET_SELECTION=bounded LATC_TBPLAN_BATCH_SIZE=invalid \
+    "$latc" compile-module "$guest" -o "$work/bad-batch.so" --runner "$runner" \
+    --runtime-dir "$runtime" --tbset "$work/requested.tbset" --static-tbset \
+    >"$work/bad-batch.stdout" 2>"$work/bad-batch.stderr" || bad_batch=$?
+test "$bad_batch" -eq 2
+grep -Fq 'latc: invalid LATC_TBPLAN_BATCH_SIZE' "$work/bad-batch.stderr"
+test ! -e "$work/bad-batch.so"
 source_sha=$(sha256sum "$guest")
 LATC_TBSET_SELECTION=bounded LATC_NATIVE_OUTPUT="$work/sealed.native" \
 LATC_REUSE_STAGE1_BUNDLE=1 LATC_STAGE1_CFG_MODE=ranges \

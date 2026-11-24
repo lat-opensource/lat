@@ -1625,6 +1625,9 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         g_strdup_printf("LATC_SCRIPT_DIR=%s", script_dir) : NULL;
     const char *disable_local_dispatch =
         getenv("LATC_DISABLE_LOCAL_DISPATCH");
+    const char *plan_batch_size = getenv("LATC_TBPLAN_BATCH_SIZE");
+    g_autofree char *plan_batch_size_environment = plan_batch_size ?
+        g_strdup_printf("LATC_TBPLAN_BATCH_SIZE=%s", plan_batch_size) : NULL;
     const char *reuse_stage1 = getenv("LATC_REUSE_STAGE1_BUNDLE");
     char *reuse_stage1_environment = reuse_stage1 ?
         g_strdup_printf("LATC_REUSE_STAGE1_BUNDLE=%s", reuse_stage1) : NULL;
@@ -1645,7 +1648,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         g_strdup_printf("LATC_SINGLE_GEN_CONFIG_VERIFY=%s", effective_path) : NULL;
     g_autofree char *requests_environment = requests_path ?
         g_strdup_printf("LATC_SINGLE_GEN_PUBLISH_REQUESTS=%s", requests_path) : NULL;
-    const char *environment[28];
+    const char *environment[32];
     size_t environment_count = 0;
     environment[environment_count++] = "PATH=/usr/bin:/bin";
     environment[environment_count++] = "LANG=C";
@@ -1673,6 +1676,9 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     if (disable_local_dispatch && *disable_local_dispatch) {
         environment[environment_count++] = "LATC_DISABLE_LOCAL_DISPATCH=1";
+    }
+    if (plan_batch_size_environment) {
+        environment[environment_count++] = plan_batch_size_environment;
     }
     if (reuse_stage1_environment) {
         environment[environment_count++] = reuse_stage1_environment;

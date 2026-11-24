@@ -178,7 +178,12 @@ if [ "$planned" -eq 1 ]; then
         *) echo 'latc: invalid LATC_WRITE_PLAN_CFG' >&2; exit 2 ;;
     esac
     if [ "$static_tbset" -eq 1 ]; then set -- "$@" --static; fi
-    "$latc" plan-tbset "$guest" "$tbset" "$plan" "$@"
+    plan_batch_size=${LATC_TBPLAN_BATCH_SIZE:-262144}
+    case "$plan_batch_size" in
+        ''|*[!0-9]*) echo 'latc: invalid LATC_TBPLAN_BATCH_SIZE' >&2; exit 2 ;;
+    esac
+    "$latc" plan-tbset "$guest" "$tbset" "$plan" "$@" \
+        --batch-size "$plan_batch_size"
     report_timing plan
     "$latc" list-tbplan "$guest" "$plan" >"$work/parts"
     index=0

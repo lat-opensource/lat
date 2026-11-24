@@ -526,7 +526,10 @@ Normal module native compilation now prepares a private discovery plan before
 translation. `plan-tbset ELF TBSET DIRECTORY [--static]` drains the direct/PIC
 frontier, separates mandatory keys from static candidates, filters unsupported
 static paths, and writes bounded sorted shards. Optional `--batch-size` and
-`--work-budget` control slicing, not final coverage. `list-tbplan ELF DIRECTORY`
+`--work-budget` control slicing, not final coverage. The native module pipeline
+uses 262,144 keys per shard by default; set `LATC_TBPLAN_BATCH_SIZE` to override
+that planning-only boundary. The daemon forwards the setting to compiler jobs.
+Larger or smaller batches preserve normalized plan identity. `list-tbplan`
 validates all shard hashes, source/build identities, permissions, ordering and
 the complete marker before printing exact-consumption inputs. The normalized
 collection identity includes provenance but not shard boundaries. Module linking

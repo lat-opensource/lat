@@ -102,6 +102,7 @@ def main():
     socket_path = work / "latcd.sock"
     stats_path = work / "stats.json"
     trace = work / "compiler.trace"
+    batch_trace = work / "compiler.batch"
     nice_trace = work / "compiler.nice"
     io_trace = work / "compiler.io"
     compiler = work / "ordered-latc"
@@ -112,6 +113,7 @@ def main():
         f"if [ \"${{1:-}}\" = build-id ]; then exec {real_latc} \"$@\"; fi\n"
         "source=$2\n"
         f"sha256sum \"$source\" | cut -d' ' -f1 >>{trace}\n"
+        f"printf '%s\\n' \"${{LATC_TBPLAN_BATCH_SIZE:-unset}}\" >>{batch_trace}\n"
         f"awk '{{print $19}}' /proc/self/stat >>{nice_trace}\n"
         f"ionice -p $$ >>{io_trace} 2>/dev/null || echo unknown >>{io_trace}\n"
         "size=$(stat -c %s \"$source\")\n"
@@ -143,6 +145,7 @@ def main():
         "LATCD_COMPILE_TMPDIR": str(tmp),
         "LD_LIBRARY_PATH": str(prefix / "lib"),
         "LATCD_COMPILE_TIMING": "1",
+        "LATC_TBPLAN_BATCH_SIZE": "12345",
         "LATCD_SINGLE_GENERATION": "0",
     })
     daemon_stderr = (work / "daemon.stderr").open("w")
@@ -207,6 +210,7 @@ def main():
     assert compiler_threads == [expected_threads] * 3, compiler_threads
     assert nice_trace.read_text().splitlines() == ["0", "0", "0"]
     assert all(value != "idle" for value in io_trace.read_text().splitlines())
+    assert batch_trace.read_text().splitlines() == ["12345", "12345", "12345"]
 
     exclusive_root = work / "exclusive"
     exclusive_root.mkdir(mode=0o700)

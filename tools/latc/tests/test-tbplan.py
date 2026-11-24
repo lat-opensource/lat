@@ -63,7 +63,7 @@ def main():
             subprocess.run(command + ['--tbset-ignore-outside-exec'], check=True,
                 env={**env, 'LATC_TBSET_SELECTION': mode})
         identities = []
-        for batch, budget in ((1, 1), (3, 7), (65536, 20000)):
+        for batch, budget in ((1, 1), (3, 7), (65536, 20000), (262144, 20000)):
             plan = root / f'plan-{batch}'
             subprocess.run([latc, 'plan-tbset', guest, source, plan,
                 '--batch-size', str(batch), '--work-budget', str(budget)], env=env, check=True)
