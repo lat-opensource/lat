@@ -293,10 +293,21 @@ if [ "$planned" -eq 1 ]; then
     fi
     merged_output=$output
     if [ "$private_guest" -eq 1 ]; then merged_output=$work/combined.native; fi
+    materialized=0
     if [ "$status" -eq 0 ]; then
-        for image in "$work"/level-*.native; do
+        set -- "$work"/level-*.native
+        for image do
+            shift
             test -f "$image" || continue
             if [ ! -f "$merged_output" ]; then mv "$image" "$merged_output"; continue; fi
+            if [ "$private_guest" -eq 1 ] && [ "$#" -eq 0 ]; then
+                "$shared_stage1" --latc-sealed-stage1-request "$work" "$sealed_pid" \
+                    merge-materialize-native "$image" "$merged_output" \
+                    "$work/materialized.native" || { status=$?; break; }
+                rm -f "$image" "$merged_output"
+                materialized=1
+                break
+            fi
             merge_native "$image" "$merged_output" -o "$work/final.native" || { status=$?; break; }
             rm -f "$image" "$merged_output"
             mv "$work/final.native" "$merged_output"
@@ -314,16 +325,26 @@ if [ "$planned" -eq 1 ]; then
             fi
         fi
     fi
-    report_timing native_merge
+    if [ "$materialized" -eq 1 ]; then
+        report_timing native_merge_materialize
+    else
+        report_timing native_merge
+    fi
     if [ "$status" -eq 0 ] && [ "$private_guest" -eq 1 ]; then
-        "$shared_stage1" --latc-sealed-stage1-request "$work" "$sealed_pid" \
-            materialize-native "$merged_output" "$work/materialized.native" || status=$?
+        if [ "$materialized" -eq 0 ]; then
+            "$shared_stage1" --latc-sealed-stage1-request "$work" "$sealed_pid" \
+                materialize-native "$merged_output" "$work/materialized.native" || status=$?
+        fi
         if [ "$status" -eq 0 ]; then stop_supervisor || status=$?; fi
         if [ "$status" -eq 0 ]; then
             rm -f "$merged_output"
             mv "$work/materialized.native" "$output"
         fi
-        report_timing native_materialize
+        if [ "$materialized" -eq 1 ]; then
+            report_timing native_finalize
+        else
+            report_timing native_materialize
+        fi
     fi
 else
     compile_part "$tbset" "$output" "$work/root" || status=$?

@@ -812,9 +812,11 @@ static int sealed_native_operation(char *const fields[5], size_t count)
     /* The child inherits the supervisor's verified fd and digest. Neither
      * identity can come from a socket request or a caller-supplied fd. */
     int rc;
-    if (count == 4 && !strcmp(fields[0], "merge-native")) {
+    bool materialize = !strcmp(fields[0], "merge-materialize-native");
+    if (count == 4 && (materialize || !strcmp(fields[0], "merge-native"))) {
         rc = lat_native_image_merge_private(fields[1], fields[2], fields[3],
-                                             sealed_guest_fd, digest, error, sizeof(error));
+                                             sealed_guest_fd, digest, materialize,
+                                             error, sizeof(error));
     } else if (count == 3 && !strcmp(fields[0], "materialize-native")) {
         rc = lat_native_image_materialize_private(fields[1], fields[2],
                                                    sealed_guest_fd, digest, error, sizeof(error));

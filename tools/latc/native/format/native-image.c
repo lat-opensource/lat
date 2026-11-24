@@ -905,8 +905,14 @@ int lat_native_image_merge_memory(const void *base_input, size_t base_size,
                         output, output_size_out, NULL, error, error_size);
 }
 
+static int write_materialized_private(const char *output_path,
+                                      const unsigned char *data, size_t size,
+                                      int guest_fd, const PrivateGuest *guest,
+                                      char *error, size_t error_size);
+
 static int merge_files(const char *base_path, const char *delta_path,
                        const char *output_path, const PrivateGuest *guest,
+                       int materialize_fd,
                        char *error, size_t error_size)
 {
     unsigned char *base_data = NULL;
@@ -922,8 +928,13 @@ static int merge_files(const char *base_path, const char *delta_path,
             error, error_size)) {
         goto out;
     }
-    result = write_image(output_path, merged, merged_size,
-                         error, error_size);
+    if (materialize_fd >= 0) {
+        /* merge_memory already validated this in-memory private image. */
+        result = write_materialized_private(output_path, merged, merged_size,
+                                            materialize_fd, guest, error, error_size);
+    } else {
+        result = write_image(output_path, merged, merged_size, error, error_size);
+    }
 out:
     free(merged);
     free(delta_data);
@@ -935,7 +946,7 @@ int lat_native_image_merge_files(const char *base_path, const char *delta_path,
                                  const char *output_path,
                                  char *error, size_t error_size)
 {
-    return merge_files(base_path, delta_path, output_path, NULL, error, error_size);
+    return merge_files(base_path, delta_path, output_path, NULL, -1, error, error_size);
 }
 
 static int get_private_guest(int fd, const uint8_t digest[32], PrivateGuest *guest,
@@ -952,14 +963,66 @@ static int get_private_guest(int fd, const uint8_t digest[32], PrivateGuest *gue
 
 int lat_native_image_merge_private(const char *base_path, const char *delta_path,
                                    const char *output_path, int guest_fd,
-                                   const uint8_t digest[32],
+                                   const uint8_t digest[32], bool materialize,
                                    char *error, size_t error_size)
 {
     PrivateGuest guest;
     if (get_private_guest(guest_fd, digest, &guest, error, error_size)) {
         return -1;
     }
-    return merge_files(base_path, delta_path, output_path, &guest, error, error_size);
+    return merge_files(base_path, delta_path, output_path, &guest,
+                       materialize ? guest_fd : -1, error, error_size);
+}
+
+static int write_materialized_private(const char *output_path,
+                                      const unsigned char *data, size_t size,
+                                      int guest_fd, const PrivateGuest *guest,
+                                      char *error, size_t error_size)
+{
+    LatNativeImageHeaderV2 header = *(const LatNativeImageHeaderV2 *)data;
+    size_t old_code_offset = header.code_offset;
+    uint64_t new_code_offset = align_up(sizeof(header) + guest->size, 8);
+    if (new_code_offset > SIZE_MAX - (size - old_code_offset)) {
+        return invalid(error, error_size, "materialized native image is too large");
+    }
+    header.flags &= ~LAT_NATIVE_IMAGE_PRIVATE_GUEST;
+    header.code_offset = new_code_offset;
+    header.tb_table_offset = header.tb_table_offset - old_code_offset + new_code_offset;
+    header.relocation_offset = header.relocation_offset - old_code_offset + new_code_offset;
+    header.pc_map_offset = header.pc_map_offset - old_code_offset + new_code_offset;
+    if (header.tu_table_offset) {
+        header.tu_table_offset = header.tu_table_offset - old_code_offset + new_code_offset;
+    }
+
+    FILE *output = fopen(output_path, "wb");
+    if (!output) {
+        return invalid(error, error_size, "cannot create materialized native image %s", output_path);
+    }
+    bool failed = fwrite(&header, sizeof(header), 1, output) != 1;
+    for (uint64_t offset = 0; !failed && offset < guest->size;) {
+        unsigned char buffer[64 * 1024];
+        size_t length = guest->size - offset < sizeof(buffer) ?
+                        guest->size - offset : sizeof(buffer);
+        ssize_t got;
+        do {
+            got = pread(guest_fd, buffer, length, offset);
+        } while (got < 0 && errno == EINTR);
+        failed = got <= 0 || fwrite(buffer, 1, got, output) != (size_t)got;
+        if (!failed) {
+            offset += got;
+        }
+    }
+    static const unsigned char zero[8];
+    size_t padding = new_code_offset - sizeof(header) - guest->size;
+    if (!failed) {
+        failed = fwrite(zero, 1, padding, output) != padding ||
+            fwrite(data + old_code_offset, size - old_code_offset, 1, output) != 1;
+    }
+    if (fclose(output) || failed) {
+        remove(output_path);
+        return invalid(error, error_size, "cannot write materialized native image %s", output_path);
+    }
+    return 0;
 }
 
 int lat_native_image_materialize_private(const char *path, const char *output_path,
@@ -975,53 +1038,8 @@ int lat_native_image_materialize_private(const char *path, const char *output_pa
         validate_image(data, size, &guest, error, error_size)) {
         goto out;
     }
-    LatNativeImageHeaderV2 header = *(const LatNativeImageHeaderV2 *)data;
-    size_t old_code_offset = header.code_offset;
-    uint64_t new_code_offset = align_up(sizeof(header) + guest.size, 8);
-    if (new_code_offset > SIZE_MAX - (size - old_code_offset)) {
-        invalid(error, error_size, "materialized native image is too large");
-        goto out;
-    }
-    header.flags &= ~LAT_NATIVE_IMAGE_PRIVATE_GUEST;
-    header.code_offset = new_code_offset;
-    header.tb_table_offset = header.tb_table_offset - old_code_offset + new_code_offset;
-    header.relocation_offset = header.relocation_offset - old_code_offset + new_code_offset;
-    header.pc_map_offset = header.pc_map_offset - old_code_offset + new_code_offset;
-    if (header.tu_table_offset) {
-        header.tu_table_offset = header.tu_table_offset - old_code_offset + new_code_offset;
-    }
-
-    FILE *output = fopen(output_path, "wb");
-    if (!output) {
-        invalid(error, error_size, "cannot create materialized native image %s", output_path);
-        goto out;
-    }
-    bool failed = fwrite(&header, sizeof(header), 1, output) != 1;
-    for (uint64_t offset = 0; !failed && offset < guest.size;) {
-        unsigned char buffer[64 * 1024];
-        size_t length = guest.size - offset < sizeof(buffer) ?
-                        guest.size - offset : sizeof(buffer);
-        ssize_t got;
-        do {
-            got = pread(guest_fd, buffer, length, offset);
-        } while (got < 0 && errno == EINTR);
-        failed = got <= 0 || fwrite(buffer, 1, got, output) != (size_t)got;
-        if (!failed) {
-            offset += got;
-        }
-    }
-    static const unsigned char zero[8];
-    size_t padding = new_code_offset - sizeof(header) - guest.size;
-    if (!failed) {
-        failed = fwrite(zero, 1, padding, output) != padding ||
-            fwrite(data + old_code_offset, size - old_code_offset, 1, output) != 1;
-    }
-    if (fclose(output) || failed) {
-        remove(output_path);
-        invalid(error, error_size, "cannot write materialized native image %s", output_path);
-    } else {
-        result = 0;
-    }
+    result = write_materialized_private(output_path, data, size, guest_fd,
+                                        &guest, error, error_size);
 out:
     free(data);
     return result;

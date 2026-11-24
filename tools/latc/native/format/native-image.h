@@ -3,6 +3,7 @@
 
 #include "lat-native-image.h"
 
+#include <stdbool.h>
 #include <stddef.h>
 
 int lat_native_image_validate(const void *data, size_t size,
@@ -18,7 +19,7 @@ int lat_native_image_merge_files(const char *base_path,
                                  char *error, size_t error_size);
 int lat_native_image_merge_private(const char *base_path, const char *delta_path,
                                    const char *output_path, int guest_fd,
-                                   const uint8_t digest[32],
+                                   const uint8_t digest[32], bool materialize,
                                    char *error, size_t error_size);
 int lat_native_image_materialize_private(const char *path, const char *output_path,
                                          int guest_fd, const uint8_t digest[32],

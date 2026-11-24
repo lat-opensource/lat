@@ -103,7 +103,7 @@ def check_plan_cfg_publication(prefix, guest, work):
            "LATCD_COMPILE_TIMING": "1", "LATC_REUSE_STAGE1_BUNDLE": "1",
            "LATC_STAGE1_CFG_MODE": "ranges", "LATC_TBSET_SELECTION": "bounded"}
     for name in ("LATCD_SINGLE_GENERATION", "LATCD_EXPERIMENT_SEALED_STAGE1",
-                 "LATC_WRITE_PLAN_CFG", "LATC_REUSE_PLAN_CFG"):
+                 "LATC_WRITE_PLAN_CFG", "LATC_REUSE_PLAN_CFG", "LATC_TBPLAN_BATCH_SIZE"):
         env.pop(name, None)
     socket_path = work / "latcd.sock"
     failpoint = work / "fail-before-manifest"
@@ -215,6 +215,22 @@ def check_plan_cfg_publication(prefix, guest, work):
         assert single_files(default) == original
     warm("default-warm", default)
 
+    fused = work / "fused"
+    with serve("fused-fault", fused, LATC_TBPLAN_BATCH_SIZE="1") as stats:
+        failpoint.touch()
+        configured_cold("fused-fault", fused, ok=False)
+        assert not failpoint.exists() and read_stats(stats)["failed"] == 1
+        assert not single_files(fused)
+    log = (work / "fused-fault.daemon.log").read_text()
+    assert "native_merge_materialize_ms=" in log
+    with serve("fused", fused, LATC_TBPLAN_BATCH_SIZE="1") as stats:
+        configured_cold("fused", fused)
+        assert read_stats(stats)["compiled"] == 1 and len(single_files(fused)) == 2
+    log = (work / "fused.daemon.log").read_text()
+    assert "native_merge_materialize_ms=" in log and "native_materialize_ms=" not in log
+    assert not list(work.glob("latc-native.*"))
+    warm("fused-warm", fused)
+
     compat = work / "compat"
     with serve("compat-fail", compat, compatibility=True) as stats:
         submit_flush("compat-cold", initial)
@@ -226,7 +242,7 @@ def check_plan_cfg_publication(prefix, guest, work):
         assert snapshot("compat-after-failure", compat) == original
     log = (work / "compat-fail.daemon.log").read_text()
     assert "mode=artifact" in log and "sealed Stage1 shard_binding_ns=" in log
-    assert "native_materialize_ms=" not in log
+    assert "native_materialize_ms=" not in log and "native_merge_materialize_ms=" not in log
     assert "injected failure before manifest commit" in log
     warm("compat-failed-warm", compat)
     with serve("compat-recovery", compat, compatibility=True) as stats:

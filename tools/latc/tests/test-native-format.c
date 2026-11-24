@@ -51,10 +51,14 @@ static int test_private_guest(const void *image, size_t size, const char *prefix
     g_autofree char *input = g_strdup_printf("%s.private", prefix);
     g_autofree char *merged = g_strdup_printf("%s.private-merged", prefix);
     g_autofree char *output = g_strdup_printf("%s.private-final", prefix);
+    g_autofree char *fused = g_strdup_printf("%s.private-fused", prefix);
+    g_autofree char *truncated = g_strdup_printf("%s.private-truncated", prefix);
+    g_autofree char *write_failure = g_strdup_printf("%s.private-write-failure", prefix);
     g_autofree char *actual = NULL;
+    g_autofree char *fused_data = NULL;
     g_autofree void *expected = NULL;
     g_autofree uint8_t *bytes = NULL;
-    gsize actual_size = 0;
+    gsize actual_size = 0, fused_size = 0;
     size_t expected_size = 0;
     int result = 1;
 
@@ -83,20 +87,38 @@ static int test_private_guest(const void *image, size_t size, const char *prefix
         !lat_native_image_inspect_file(input, &unused, error, sizeof(error)) ||
         !lat_native_image_materialize_private(input, output, guest,
              header->guest_sha256, error, sizeof(error)) ||
+        !lat_native_image_merge_private(input, input, fused, guest,
+             header->guest_sha256, true, error, sizeof(error)) ||
         fcntl(guest, F_ADD_SEALS, seals) || fcntl(other, F_ADD_SEALS, seals) ||
         !lat_native_image_merge_private(input, input, merged, other,
-             header->guest_sha256, error, sizeof(error)) ||
+             header->guest_sha256, false, error, sizeof(error)) ||
+        !lat_native_image_merge_private(input, input, fused, other,
+             header->guest_sha256, true, error, sizeof(error)) ||
         !lat_native_image_materialize_private(input, output, other,
              header->guest_sha256, error, sizeof(error)) ||
-        !access(output, F_OK) || !access(merged, F_OK) ||
+        write_image(truncated, bytes, sizeof(fragment) - 1) ||
+        !lat_native_image_merge_private(truncated, input, fused, guest,
+             header->guest_sha256, true, error, sizeof(error)) ||
+        !lat_native_image_merge_private(input, truncated, fused, guest,
+             header->guest_sha256, true, error, sizeof(error)) ||
+        !access(output, F_OK) || !access(merged, F_OK) || !access(fused, F_OK) ||
+        symlink("/dev/full", write_failure) ||
+        !lat_native_image_merge_private(input, input, write_failure, guest,
+             header->guest_sha256, true, error, sizeof(error)) ||
+        lstat(write_failure, &st) == 0 ||
         lat_native_image_merge_private(input, input, merged, guest,
-             header->guest_sha256, error, sizeof(error)) ||
+             header->guest_sha256, false, error, sizeof(error)) ||
         lat_native_image_materialize_private(merged, output, guest,
              header->guest_sha256, error, sizeof(error)) ||
+        lat_native_image_merge_private(input, input, fused, guest,
+             header->guest_sha256, true, error, sizeof(error)) ||
         lat_native_image_merge_memory(image, size, image, size, &expected,
              &expected_size, error, sizeof(error)) ||
         !g_file_get_contents(output, &actual, &actual_size, NULL) ||
-        actual_size != expected_size || memcmp(actual, expected, actual_size)) {
+        actual_size != expected_size || memcmp(actual, expected, actual_size) ||
+        lat_native_image_inspect_file(fused, &unused, error, sizeof(error)) ||
+        !g_file_get_contents(fused, &fused_data, &fused_size, NULL) ||
+        fused_size != expected_size || memcmp(fused_data, expected, fused_size)) {
         goto out;
     }
     result = 0;
@@ -107,6 +129,9 @@ out:
     unlink(input);
     unlink(merged);
     unlink(output);
+    unlink(fused);
+    unlink(truncated);
+    unlink(write_failure);
     return result;
 }
 
