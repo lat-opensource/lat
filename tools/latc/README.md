@@ -1019,10 +1019,10 @@ check the exit status before treating the batch as complete.
 Large inputs can require a larger daemon `--file-size` limit for transient
 native files even when the published module is smaller.
 
-For scheduler experiments, `LATCD_STATIC_GROUP_BOOST=1` on an offline
-`--flush-only` daemon with three workers lets a dominant ready group member
-start with at least four compiler threads while leaving capacity for its
-peers. The default scheduling policy is unchanged.
+On an offline `--flush-only` daemon with three workers, a dominant ready group
+member can start with at least four compiler threads while leaving capacity for
+its peers. This policy is on by default; set `LATCD_STATIC_GROUP_BOOST=0` on the
+daemon to use the original thread budget.
 
 With `LATX_AOT_V2_REPORT=1`, the runner also reports `AOT v2 coverage`
 snapshots. For a complete process tree, take the last `sequence` for each

@@ -284,12 +284,16 @@ def main():
                              f"exec {shlex.quote(str(latc))} \"$@\"\n")
         slow_latc.chmod(0o700)
         args = batch_precompile[:-1] + ["3", "--translation-config", effective, three_roots]
-        default_threads = min(8, online // 3)
-        for enabled, heavy_threads in (("0", default_threads), ("1", max(4, default_threads))):
-            label = f"group-boost-{enabled}"
+        base_threads = min(8, online // 3)
+        boosted_threads = max(4, base_threads)
+        for setting, heavy_threads in ((None, boosted_threads), ("0", base_threads),
+                                       ("1", boosted_threads)):
+            label = f"group-boost-{setting or 'default'}"
             cache = work / label
-            with serve(label, cache, workers=3, compiler=slow_latc, LATCD_COMPILE_TIMING="1",
-                       LATCD_STATIC_GROUP_BOOST=enabled):
+            options = {"LATCD_COMPILE_TIMING": "1"}
+            if setting is not None:
+                options["LATCD_STATIC_GROUP_BOOST"] = setting
+            with serve(label, cache, workers=3, compiler=slow_latc, **options):
                 result = run(label, args, env)
                 assert b"compiled=3\nfailed=0\n" in result.stdout, result.stdout
             log = (work / f"{label}.daemon.log").read_text()

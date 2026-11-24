@@ -5256,6 +5256,7 @@ static LatcdJob *queue_take_next_locked(LatcdService *service,
     uint32_t running_threads = running_compiler_threads_locked(service);
     uint32_t online = online_cpu_count();
     if (running_threads >= online) return NULL;
+    const char *static_group_boost = getenv("LATCD_STATIC_GROUP_BOOST");
     uint32_t compiler_threads = compiler_thread_count(service->config,
                                                        best->tbset);
     if (closed_batch && pending_tail_count == 0 && running_threads == 0) {
@@ -5265,7 +5266,7 @@ static LatcdJob *queue_take_next_locked(LatcdService *service,
                online >= LATCD_STATIC_GROUP_BOOST_THREADS + 2 * LATCD_COMPETING_THREADS &&
                pending_tail_count >= 2 && peers.runner_up &&
                best_work / LATCD_DOMINANT_WORK_RATIO >= peers.runner_up &&
-               g_strcmp0(getenv("LATCD_STATIC_GROUP_BOOST"), "1") == 0) {
+               (!static_group_boost || !strcmp(static_group_boost, "1"))) {
         compiler_threads = MAX(compiler_threads, LATCD_STATIC_GROUP_BOOST_THREADS);
     }
     bool competing = dominated_by_running_job_locked(service, best, best_work);
