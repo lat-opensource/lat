@@ -2116,9 +2116,39 @@ static bool pic_masked_entry(const IjmpContext *ctx, const uint8_t *code,
     return out->count != 0;
 }
 
-bool ijmp_resolve_bounded_pic_entry(const IjmpContext *ctx,
-                                    const uint8_t *code, size_t size,
-                                    IjmpResult *out)
+static size_t scan_next_entry_jump(IjmpEntryScan *scan, const uint8_t *code,
+                                   size_t size, uint64_t pc, uint64_t *starts)
+{
+    while (scan->count && scan->starts[scan->head] < pc) {
+        scan->head = (scan->head + 1) % IJMP_ENTRY_SCAN_LIMIT;
+        scan->count--;
+    }
+    if (!scan->count || scan->starts[scan->head] != pc) {
+        scan->count = scan->head = 0;
+        scan->found = false;
+        scan->next = pc;
+    }
+    /* Keep the same first IJMP and instruction budget as the uncached scan. */
+    while (!scan->found && scan->count < IJMP_ENTRY_SCAN_LIMIT &&
+           scan->next - pc < size) {
+        size_t off = scan->next - pc;
+        Insn in = cfg_decode_insn(code, size, pc, off);
+        if (!in.len || in.len > size - off) break;
+        unsigned slot = (scan->head + scan->count) % IJMP_ENTRY_SCAN_LIMIT;
+        scan->starts[slot] = in.addr;
+        scan->count++;
+        scan->next += in.len;
+        scan->found = in.kind == INSN_IJMP;
+    }
+    if (!scan->found) return 0;
+    for (unsigned i = 0; i < scan->count; i++) {
+        starts[i] = scan->starts[(scan->head + i) % IJMP_ENTRY_SCAN_LIMIT];
+    }
+    return scan->count;
+}
+
+bool ijmp_resolve_next_bounded_pic_entry(const IjmpContext *ctx,
+    const uint8_t *code, size_t size, IjmpEntryScan *scan, IjmpResult *out)
 {
     memset(out, 0, sizeof(*out));
     if (!ctx->inbound_complete) {
@@ -2142,24 +2172,38 @@ bool ijmp_resolve_bounded_pic_entry(const IjmpContext *ctx,
             return false;
         }
     }
-    uint64_t starts[128];
+    uint64_t starts[IJMP_ENTRY_SCAN_LIMIT];
     size_t count = 0;
-    for (size_t off = 0; off < size && count < 128;) {
-        Insn in = cfg_decode_insn(code, size, ctx->func_addr, off);
-        if (!in.len || in.len > size - off) {
-            break;
+    if (scan && size <= UINT64_MAX - ctx->func_addr) {
+        count = scan_next_entry_jump(scan, code, size, ctx->func_addr, starts);
+    } else {
+        bool found = false;
+        for (size_t off = 0; off < size && count < IJMP_ENTRY_SCAN_LIMIT;) {
+            Insn in = cfg_decode_insn(code, size, ctx->func_addr, off);
+            if (!in.len || in.len > size - off) break;
+            starts[count++] = in.addr;
+            if (in.kind == INSN_IJMP) {
+                found = true;
+                break;
+            }
+            off += in.len;
         }
-        starts[count++] = in.addr;
-        if (in.kind == INSN_IJMP) {
-            IjmpContext local = *ctx;
-            local.insn_addrs = starts;
-            local.insn_count = count;
-            local.func_size = size;
-            return ijmp_resolve_bounded_pic(&local, code, size, off, out);
-        }
-        off += in.len;
+        if (!found) return false;
     }
-    return false;
+    if (!count) return false;
+    IjmpContext local = *ctx;
+    local.insn_addrs = starts;
+    local.insn_count = count;
+    local.func_size = size;
+    return ijmp_resolve_bounded_pic(&local, code, size,
+                                    starts[count - 1] - ctx->func_addr, out);
+}
+
+bool ijmp_resolve_bounded_pic_entry(const IjmpContext *ctx,
+                                    const uint8_t *code, size_t size,
+                                    IjmpResult *out)
+{
+    return ijmp_resolve_next_bounded_pic_entry(ctx, code, size, NULL, out);
 }
 
 bool ijmp_resolve_jump_table(const IjmpContext *ctx, const uint8_t *func,

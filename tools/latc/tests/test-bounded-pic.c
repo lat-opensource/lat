@@ -125,6 +125,35 @@ static void test_inbound(void)
     assert(!ijmp_resolve_bounded_pic_entry(&ctx, code, sizeof(code), &out));
     ctx.inbound_complete = true;
     assert(ijmp_resolve_bounded_pic_entry(&ctx, code, sizeof(code), &out));
+    {
+        /* Overlap full negative windows, then slide to a resolvable entry. */
+        enum { prefix = 2 * (IJMP_ENTRY_SCAN_LIMIT + 10) };
+        uint8_t stream[prefix + sizeof(code) + 3];
+        for (size_t i = 0; i < prefix; i += 2) {
+            stream[i] = 0x89;
+            stream[i + 1] = 0xd2;
+        }
+        memcpy(stream + prefix, code, sizeof(code));
+        stream[sizeof(stream) - 3] = 0x89;
+        stream[sizeof(stream) - 2] = 0xd2;
+        stream[sizeof(stream) - 1] = 0xff;
+        IjmpEntryScan scan = {0};
+        IjmpContext next = ctx;
+        const uint64_t base = 0x1000 - prefix;
+        for (size_t off = 0; off < sizeof(stream);) {
+            Insn in = cfg_decode_insn(stream, sizeof(stream), base, off);
+            next.func_addr = in.addr;
+            IjmpResult ref, cached;
+            bool valid = ijmp_resolve_bounded_pic_entry(&next, stream + off,
+                sizeof(stream) - off, &ref);
+            assert(ijmp_resolve_next_bounded_pic_entry(&next, stream + off,
+                sizeof(stream) - off, &scan, &cached) == valid);
+            assert(!memcmp(&ref, &cached, sizeof(ref)));
+            if (off == prefix) assert(valid);
+            assert(in.len && in.len <= sizeof(stream) - off);
+            off += in.len;
+        }
+    }
     size_t protected[] = {4, 6, 14, 21, 25, 28};
     ctx.inbound_count = 1;
     for (size_t i = 0; i < sizeof(protected) / sizeof(protected[0]); i++) {

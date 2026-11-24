@@ -728,6 +728,7 @@ static int discover_bounded_pic_roots(const ElfFile *elf,
         const uint8_t *code = elf->data + file_off;
         size_t constant_window = 0;
         size_t local_window = 0;
+        IjmpEntryScan entry_scan = {0};
         for (size_t off = 0; off < sh->sh_size;) {
             Insn in = cfg_decode_insn(code, sh->sh_size, sh->sh_addr, off);
             if (!in.len || in.len > sh->sh_size - off) {
@@ -735,8 +736,9 @@ static int discover_bounded_pic_roots(const ElfFile *elf,
             }
             context.func_addr = in.addr;
             IjmpResult resolved;
-            if (ijmp_resolve_bounded_pic_entry(&context, code + off,
-                                               sh->sh_size - off, &resolved)) {
+            if (ijmp_resolve_next_bounded_pic_entry(&context, code + off,
+                                                    sh->sh_size - off,
+                                                    &entry_scan, &resolved)) {
                 if (!addr_push(&roots, in.addr)) {
                     goto done;
                 }

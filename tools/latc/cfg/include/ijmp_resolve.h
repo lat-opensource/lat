@@ -101,6 +101,20 @@ bool ijmp_resolve_bounded_pic_entry(const IjmpContext *ctx,
                                     const uint8_t *code, size_t size,
                                     IjmpResult *out);
 
+#define IJMP_ENTRY_SCAN_LIMIT 128
+
+/* Zero-init per executable section. Calls walk increasing instruction starts
+ * in the same section; each code/size pair names the suffix at ctx->func_addr. */
+typedef struct {
+    uint64_t starts[IJMP_ENTRY_SCAN_LIMIT];
+    uint64_t next;
+    unsigned head, count;
+    bool found;
+} IjmpEntryScan;
+
+bool ijmp_resolve_next_bounded_pic_entry(const IjmpContext *ctx,
+    const uint8_t *code, size_t size, IjmpEntryScan *scan, IjmpResult *out);
+
 /* Adds candidates only; does not close an indirect edge or infer a function. */
 bool ijmp_resolve_cfi_entry(const IjmpContext *ctx, const uint8_t *code,
                             size_t size, IjmpResult *out);
