@@ -71,6 +71,24 @@ grep -q '"runtime_tb_gen_calls":0' "$work/bundle-identity-stats.json"
 LD_LIBRARY_PATH="$runtime_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 LATX_AOT_V2_MODULE="$work/module.so" \
 LATX_AOT_V2_SOURCE="$guest" \
+LATX_AOT_V2_DISABLE_EXEC=1 \
+LATX_AOT_V2_REPORT=1 \
+LATX_AOT_V2_TRACE_LOOKUP=1 \
+LATC_DISABLE_PRETRANSLATE=1 \
+LATC_STATS_OUT="$work/disable-exec-stats.json" \
+  "$work/runner" >"$work/disable-exec-stdout" \
+  2>"$work/disable-exec-stderr"
+cmp "$work/expected" "$work/disable-exec-stdout"
+grep -q 'AOT v2 registered module with [1-9][0-9]* TBs' \
+  "$work/disable-exec-stderr"
+grep -Eq '"runtime_tb_gen_attempts":[1-9][0-9]*' \
+  "$work/disable-exec-stats.json"
+! grep -q 'trace stage=activation-failed' "$work/disable-exec-stderr"
+! grep -q 'trace stage=hit' "$work/disable-exec-stderr"
+
+LD_LIBRARY_PATH="$runtime_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+LATX_AOT_V2_MODULE="$work/module.so" \
+LATX_AOT_V2_SOURCE="$guest" \
 LATX_AOT_V2_REPORT=1 \
 LATX_AOT_V2_TEST_HWCAP=0x410 \
 LATC_DISABLE_PRETRANSLATE=1 \

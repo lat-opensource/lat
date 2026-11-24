@@ -6067,6 +6067,10 @@ bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
     if (!latc_aot_v2_mapping_enabled()) {
         return false;
     }
+    /* Global disable must miss before registry and configuration work. */
+    if (cached_disable_exec) {
+        return false;
+    }
     sync_lookup_pe_manifest(guest_pc);
     uint64_t runtime_jump_target;
     if (cpu && pe_source_for_pc(guest_pc, NULL) &&
