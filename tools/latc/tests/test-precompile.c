@@ -398,6 +398,8 @@ int main(void)
     const char *extra[] = { "/usr/bin/helper", "/alt/lib/libdep.so" };
     for (size_t i = 0; i < G_N_ELEMENTS(extra); i++) {
         LatcdPrecompileDependency *dep = g_new0(LatcdPrecompileDependency, 1);
+        dep->offline_client = -1;
+        dep->offline_tbset = -1;
         dep->guest_path = g_strdup(extra[i]);
         dep->host_path = g_build_filename(root, extra[i], NULL);
         write_elf(dep->host_path, i == 0 ? "/lib64/ld.so" : NULL,

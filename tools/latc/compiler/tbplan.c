@@ -602,6 +602,30 @@ out:
     return result;
 }
 
+int latc_tbplan_list_offline(const char *source, const char *input,
+                              const char *directory, const char *config_path,
+                              char *error, size_t error_size)
+{
+    g_autoptr(GKeyFile) manifest = g_key_file_new();
+    g_autofree char *path = g_build_filename(directory, "plan.ini", NULL);
+    if (!private_directory(directory) || !private_file(path) ||
+        !g_key_file_load_from_file(manifest, path, G_KEY_FILE_NONE, NULL)) {
+        return fail(error, error_size, "invalid private offline plan");
+    }
+    g_autofree char *expected_input = g_key_file_get_string(manifest, "base-cfg", "input-sha256", NULL);
+    g_autofree char *expected_config = g_key_file_get_string(manifest, "base-cfg", "config-sha256", NULL);
+    g_autofree char *actual_input = file_sha(input, false);
+    uint8_t config[32];
+    char config_hex[65];
+    if (latc_plan_cfg_config_digest(config_path, config, error, error_size)) return -1;
+    format_sha(config, config_hex);
+    if (!actual_input || g_strcmp0(actual_input, expected_input) ||
+        g_strcmp0(config_hex, expected_config)) {
+        return fail(error, error_size, "offline plan TBSET or configuration identity mismatch");
+    }
+    return latc_tbplan_list(source, directory, error, error_size);
+}
+
 int latc_tbplan_list(const char *source, const char *directory,
                       char *error, size_t error_size)
 {

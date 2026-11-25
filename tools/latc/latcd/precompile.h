@@ -11,6 +11,8 @@ typedef struct LatcdPrecompileDependency {
     char *host_path;
     char source_sha256[65];
     char *tbset_path;
+    int offline_client;
+    int offline_tbset;
     uint64_t static_tb_keys;
     uint64_t accepted_sequence;
     bool startup;

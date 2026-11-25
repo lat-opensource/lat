@@ -34,6 +34,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/resource.h>
@@ -90,6 +91,8 @@ static long superseded_grace_seconds(void);
 #define LATCD_DEFAULT_SESSION_CLOSE_MS 1000u
 #define LATCD_MAX_SESSIONS 4096u
 #define LATCD_MAX_SESSION_PARTICIPANTS 4096u
+#define LATCD_OFFLINE_GATE_MS 120000
+#define LATCD_OFFLINE_ANALYSIS_US (180 * G_USEC_PER_SEC)
 
 static bool single_generation_enabled(void)
 {
@@ -192,6 +195,22 @@ typedef struct LatcdEffectiveConfig {
     uint8_t digest[32];
 } LatcdEffectiveConfig;
 
+typedef struct LatcdOfflinePlan {
+    char *directory;
+    char *output;
+    char *raw;
+    char *canonical;
+    pid_t child;
+    int gate;
+    int client;
+    int64_t expires;
+    uint64_t sequence;
+    struct stat raw_identity;
+    uint8_t source[32];
+    uint8_t config[32];
+    _Atomic bool *reserved;
+} LatcdOfflinePlan;
+
 typedef struct LatcdSingleEviction {
     char source[65];
     uint64_t sequence;
@@ -211,6 +230,7 @@ typedef struct LatcdJob {
     bool exclusive;
     bool competing;
     LatcdEffectiveConfig effective;
+    LatcdOfflinePlan *offline_plan;
     GArray *single_evictions;
     char key[130];
     char source_key[65];
@@ -329,6 +349,8 @@ typedef struct LatcdService {
     uint64_t single_generation_ignored_requests;
     uint64_t single_generation_ignored_keys;
     bool single_generation;
+    _Atomic bool offline_busy;
+    LatcdOfflinePlan *offline_plan;
     uint32_t exclusive_worker;
 } LatcdService;
 
@@ -1537,6 +1559,24 @@ static uint32_t online_cpu_count(void)
     return online > 0 ? (uint32_t)online : 1u;
 }
 
+static void compiler_limits(const LatcdConfig *config)
+{
+    struct rlimit inherited_cpu;
+    rlim_t cpu_seconds = config->cpu_seconds;
+    if (!getrlimit(RLIMIT_CPU, &inherited_cpu) &&
+        inherited_cpu.rlim_max != RLIM_INFINITY && cpu_seconds > inherited_cpu.rlim_max) {
+        cpu_seconds = inherited_cpu.rlim_max;
+    }
+    struct rlimit cpu = {cpu_seconds, cpu_seconds};
+    struct rlimit memory = {config->address_space_limit, config->address_space_limit};
+    struct rlimit file = {config->file_size_limit, config->file_size_limit};
+    struct rlimit descriptors = {config->open_files, config->open_files};
+    if (setrlimit(RLIMIT_CPU, &cpu) || setrlimit(RLIMIT_AS, &memory) ||
+        setrlimit(RLIMIT_FSIZE, &file) || setrlimit(RLIMIT_NOFILE, &descriptors)) {
+        _exit(126);
+    }
+}
+
 static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
                         uint32_t compiler_threads, bool competing,
                         const char *source, const char *tbset,
@@ -1544,7 +1584,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
                         const char *requests_path, bool single_static_requests,
                         const char *base_native, const char *base_module,
                         const char *output_native,
-                        const char *output, const uint8_t digest[32],
+                        const char *output, const uint8_t digest[32], const char *prepared_plan,
                         char *error, size_t error_size)
 {
     if (validate_toolchain(config, error, error_size)) {
@@ -1650,6 +1690,8 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         g_strdup_printf("LATC_SINGLE_GEN_CONFIG_VERIFY=%s", effective_path) : NULL;
     g_autofree char *requests_environment = requests_path ?
         g_strdup_printf("LATC_SINGLE_GEN_PUBLISH_REQUESTS=%s", requests_path) : NULL;
+    g_autofree char *plan_environment = prepared_plan ?
+        g_strdup_printf("LATC_OFFLINE_PREPARED_PLAN=%s", prepared_plan) : NULL;
     const char *environment[32];
     size_t environment_count = 0;
     environment[environment_count++] = "PATH=/usr/bin:/bin";
@@ -1694,6 +1736,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (effective_environment) environment[environment_count++] = effective_environment;
     if (requests_environment) environment[environment_count++] = requests_environment;
     if (single_static_requests) environment[environment_count++] = "LATC_SINGLE_GEN_STATIC_REQUESTS=1";
+    if (plan_environment) environment[environment_count++] = plan_environment;
     environment[environment_count++] = "LATC_SKIP_FINAL_INSPECT=1";
     environment[environment_count] = NULL;
     int64_t compiler_started = g_get_monotonic_time();
@@ -1710,28 +1753,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
             (void)syscall(SYS_ioprio_set, 1, 0, 3u << 13);
 #endif
         }
-        struct rlimit inherited_cpu;
-        rlim_t cpu_seconds = config->cpu_seconds;
-        if (!getrlimit(RLIMIT_CPU, &inherited_cpu) &&
-            inherited_cpu.rlim_max != RLIM_INFINITY &&
-            cpu_seconds > inherited_cpu.rlim_max) {
-            /* An unprivileged child cannot raise its inherited hard limit. */
-            cpu_seconds = inherited_cpu.rlim_max;
-        }
-        struct rlimit cpu = { cpu_seconds, cpu_seconds };
-        struct rlimit memory = {
-            config->address_space_limit, config->address_space_limit,
-        };
-        struct rlimit file = {
-            config->file_size_limit, config->file_size_limit,
-        };
-        struct rlimit descriptors = { config->open_files, config->open_files };
-        if (setrlimit(RLIMIT_CPU, &cpu) ||
-            setrlimit(RLIMIT_AS, &memory) ||
-            setrlimit(RLIMIT_FSIZE, &file) ||
-            setrlimit(RLIMIT_NOFILE, &descriptors)) {
-            _exit(126);
-        }
+        compiler_limits(config);
         execve(config->compiler, (char *const *)arguments,
                (char *const *)environment);
         _exit(127);
@@ -4031,6 +4053,86 @@ done:
     return status;
 }
 
+static void offline_remove_directory(const char *path)
+{
+    GDir *dir = path ? g_dir_open(path, 0, NULL) : NULL;
+    if (!dir) return;
+    const char *name;
+    while ((name = g_dir_read_name(dir))) {
+        g_autofree char *entry = g_build_filename(path, name, NULL);
+        struct stat st;
+        if (!lstat(entry, &st) && S_ISDIR(st.st_mode)) offline_remove_directory(entry);
+        else unlink(entry);
+    }
+    g_dir_close(dir);
+    rmdir(path);
+}
+
+static void offline_plan_free(LatcdOfflinePlan *plan)
+{
+    if (!plan) return;
+    if (plan->gate >= 0) close(plan->gate);
+    if (plan->child > 0) {
+        int status;
+        kill(-plan->child, SIGKILL);
+        kill(plan->child, SIGKILL);
+        while (waitpid(plan->child, &status, 0) < 0 && errno == EINTR) {}
+    }
+    if (plan->client >= 0) close(plan->client);
+    offline_remove_directory(plan->directory);
+    atomic_store(plan->reserved, false);
+    g_free(plan->directory);
+    g_free(plan->output);
+    g_free(plan->raw);
+    g_free(plan->canonical);
+    g_free(plan);
+}
+
+static bool offline_client_gone(int fd)
+{
+    struct pollfd connection = {.fd = fd, .events = POLLIN};
+    return poll(&connection, 1, 0) > 0;
+}
+
+static bool offline_plan_live(const LatcdOfflinePlan *plan)
+{
+    return g_get_monotonic_time() < plan->expires && !offline_client_gone(plan->client);
+}
+
+static const char *offline_plan_build(LatcdOfflinePlan *plan, const char *tbset,
+                                      uint64_t sequence, const char *source,
+                                      const LatTbKeySet *requests)
+{
+    if (!plan) return NULL;
+    LatTbKeySet raw = {0};
+    char error[128];
+    bool same = sequence == plan->sequence && offline_plan_live(plan) &&
+        !lat_tb_key_set_read_file(plan->raw, plan->source, &raw, error, sizeof(error)) &&
+        !raw.sequence && raw.count == requests->count &&
+        !memcmp(raw.keys, requests->keys, sizeof(*raw.keys) * raw.count);
+    lat_tb_key_set_destroy(&raw);
+    if (same &&
+        !link(tbset, plan->canonical) && send(plan->gate, "G", 1, MSG_NOSIGNAL) == 1) {
+        int64_t deadline = g_get_monotonic_time() + LATCD_OFFLINE_ANALYSIS_US;
+        while (!stop_requested && g_get_monotonic_time() < deadline) {
+            int status;
+            pid_t waited = waitpid(plan->child, &status, WNOHANG);
+            if (waited == plan->child) {
+                plan->child = 0;
+                if (WIFEXITED(status) && !WEXITSTATUS(status)) {
+                    fprintf(stderr, "latcd: offline CFG reused source=%s\n", source);
+                    return plan->output;
+                }
+                break;
+            }
+            if (waited < 0 && errno != EINTR) break;
+            g_usleep(20 * 1000);
+        }
+    }
+    fprintf(stderr, "latcd: offline CFG unavailable; using ordinary plan source=%s\n", source);
+    return NULL;
+}
+
 static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_index,
     const char *snapshot, const char *tbset, const uint8_t source[32], uint64_t sequence,
     LatcdResponseV2 *response, LatcdJob *job)
@@ -4045,6 +4147,7 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
     memcpy(response->source_sha256, source, 32);
     if (lat_tb_key_set_read_file(tbset, source, &requests, error, sizeof(error)) ||
         !requests.count) goto done;
+    bool first_canonical_set = requests.sequence == 1;
     requests.sequence = sequence;
     status = LATCD_STATUS_IO_ERROR;
     request_path = g_build_filename(temporary, "single-requests-XXXXXX", NULL);
@@ -4060,14 +4163,19 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
     module = g_build_filename(temporary, "module-XXXXXX", NULL);
     fd = g_mkstemp_full(module, O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0 || close(fd) || unlink(module)) goto done;
+    const char *prepared = first_canonical_set ? offline_plan_build(
+        job->offline_plan, tbset, sequence, job->source_key, &requests) : NULL;
+    if (!prepared) g_clear_pointer(&job->offline_plan, offline_plan_free);
+    if (stop_requested) goto done;
     job->compiler_attempts++;
     if (run_compiler(config, worker_index, job->compiler_threads, job->competing,
             snapshot, tbset, false, effective_path, request_path,
             job->single_static_requests, NULL, NULL,
-            NULL, module, source, error, sizeof(error))) {
+            NULL, module, source, prepared, error, sizeof(error))) {
         status = LATCD_STATUS_COMPILE_FAILED;
         goto done;
     }
+    g_clear_pointer(&job->offline_plan, offline_plan_free);
     /* Keep the canonical input until commit, but retire compiler-only files. */
     if (unlink(request_path) || unlink(effective_path) || unlink(snapshot) ||
         (strcmp(tbset, job->tbset) && unlink(tbset))) {
@@ -4078,6 +4186,7 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
     status = commit_single_module(config, temporary, module, &requests, &job->effective,
                                   job->single_evictions, error, sizeof(error));
 done:
+    g_clear_pointer(&job->offline_plan, offline_plan_free);
     if (module) unlink(module);
     if (request_path) unlink(request_path);
     if (effective_path) unlink(effective_path);
@@ -4438,7 +4547,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
                                        compiler_threads, competing, snapshot,
                                        compile_tbset, static_tbset, NULL, NULL, false,
                                        base_native, base_module, native,
-                                       module, digest, error, sizeof(error));
+                                       module, digest, NULL, error, sizeof(error));
     if (compiler_result) {
         if (!base_native) {
             status = LATCD_STATUS_COMPILE_FAILED;
@@ -4470,7 +4579,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
                                        full_compile_tbset, static_tbset, NULL, NULL, false,
-                                       NULL, NULL, native, module, digest,
+                                       NULL, NULL, native, module, digest, NULL,
                                        error, sizeof(error));
         if (compiler_result) {
             status = LATCD_STATUS_COMPILE_FAILED;
@@ -4513,7 +4622,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
                                        full_compile_tbset, static_tbset, NULL, NULL, false,
-                                       NULL, NULL, native, module, digest,
+                                       NULL, NULL, native, module, digest, NULL,
                                        error, sizeof(error));
         if (compiler_result) {
             status = LATCD_STATUS_COMPILE_FAILED;
@@ -4878,6 +4987,7 @@ static void job_free(LatcdJob *job)
     g_free(job->tbset);
     g_clear_pointer(&job->effective.bytes, g_bytes_unref);
     g_clear_pointer(&job->single_evictions, g_array_unref);
+    g_clear_pointer(&job->offline_plan, offline_plan_free);
     g_free(job);
 }
 
@@ -5397,6 +5507,13 @@ static void *compiler_worker(void *opaque)
         }
         write_stats_locked(service);
         job->compile_sequence = job->accepted_sequence;
+        LatcdOfflinePlan *plan = service->offline_plan;
+        if (plan && job->single_static_requests && plan->sequence == job->compile_sequence &&
+            !memcmp(plan->source, job->digest, 32) &&
+            !memcmp(plan->config, job->effective.digest, 32) && offline_plan_live(plan)) {
+            service->offline_plan = NULL;
+            job->offline_plan = plan;
+        }
         if (service->single_generation) {
             LatcdSourceState *single_state = source_state_locked(
                 service, job->source_key);
@@ -6915,6 +7032,14 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
     job->priority = request->priority;
     job->sequence = accepted_sequence;
     job->accepted_sequence = accepted_sequence;
+    LatcdOfflinePlan *offline = service->offline_plan;
+    struct stat submitted;
+    if (offline && single_static_requests && !offline->sequence && tbset_changed &&
+        !memcmp(offline->source, response->source_sha256, 32) &&
+        !memcmp(offline->config, effective->digest, 32) &&
+        !fstat(tbset_fd, &submitted) && metadata_equal(&offline->raw_identity, &submitted)) {
+        offline->sequence = accepted_sequence;
+    }
     job->source_size = source_size;
     job->batch_started_at_us = g_get_monotonic_time();
     job->request_arrived_at_us = request_arrived_at_us;
@@ -7637,6 +7762,163 @@ static char *precompile_guest_path(const LatcdConfig *config, int source_fd,
     return guest;
 }
 
+static bool offline_enabled(const LatcdConfig *config)
+{
+    const char *selection = getenv("LATC_TBSET_SELECTION");
+    return config->flush_only && single_generation_enabled() &&
+        !g_strcmp0(getenv("LATCD_OFFLINE_CFG_REUSE"), "1") &&
+        !g_strcmp0(getenv("LATC_WRITE_PLAN_CFG"), "1") &&
+        g_strcmp0(selection, "exact") && g_strcmp0(selection, "exact-static");
+}
+
+static int offline_spawn(LatcdOfflinePlan *plan, const LatcdConfig *config,
+                          const char *source, const char *effective, char *line,
+                          size_t size)
+{
+    const char *batch = getenv("LATC_TBPLAN_BATCH_SIZE");
+    const char *selection = getenv("LATC_TBSET_SELECTION");
+    const char *closure = getenv("LATC_TBSET_CLOSURE_LIMIT");
+    g_autofree char *lib = g_strdup_printf("LD_LIBRARY_PATH=%s", config->runtime_dir);
+    g_autofree char *tmp = g_strdup_printf("TMPDIR=%s", plan->directory);
+    g_autofree char *select_env = g_strdup_printf("LATC_TBSET_SELECTION=%s",
+        selection && *selection ? selection : "bounded");
+    g_autofree char *closure_env = g_strdup_printf("LATC_TBSET_CLOSURE_LIMIT=%s",
+        closure && *closure ? closure : "20000");
+    const char *env[11] = {"PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C", lib,
+        tmp, select_env, closure_env, "LATC_WRITE_PLAN_CFG=1"};
+    unsigned env_count = 8;
+    if (getenv("LATCD_COMPILE_TIMING")) env[env_count++] = "LATC_COMPILE_TIMING=1";
+    if (getenv("LATC_TBSET_EXPAND_FUNCTIONS")) env[env_count++] = "LATC_TBSET_EXPAND_FUNCTIONS=1";
+    const char *argv[] = {config->compiler, "plan-offline-tbset", source,
+        plan->canonical, plan->output, plan->raw, "--translation-config", effective,
+        "--batch-size", batch ? batch : "262144", "--gate-timeout-ms",
+        G_STRINGIFY(LATCD_OFFLINE_GATE_MS), NULL};
+    int gate[2], ready[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, gate)) return -1;
+    if (pipe2(ready, O_CLOEXEC)) {
+        close(gate[0]);
+        close(gate[1]);
+        return -1;
+    }
+    pid_t daemon = getpid();
+    plan->child = fork();
+    if (!plan->child) {
+        if (setpgid(0, 0) || prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != daemon ||
+            dup2(gate[1], STDIN_FILENO) < 0 ||
+            dup2(ready[1], STDOUT_FILENO) < 0) _exit(126);
+        compiler_limits(config);
+        execve(config->compiler, (char *const *)argv, (char *const *)env);
+        _exit(127);
+    }
+    plan->gate = gate[0];
+    close(gate[1]);
+    close(ready[1]);
+    ssize_t length = 0;
+    if (plan->child > 0) {
+        setpgid(plan->child, plan->child);
+        int64_t deadline = g_get_monotonic_time() + LATCD_OFFLINE_ANALYSIS_US;
+        struct pollfd fds[] = {{.fd = plan->client, .events = POLLIN},
+                               {.fd = ready[0], .events = POLLIN}};
+        while (!stop_requested && g_get_monotonic_time() < deadline) {
+            int result = poll(fds, G_N_ELEMENTS(fds), 200);
+            if (result < 0 && errno == EINTR) continue;
+            if (result < 0 || fds[0].revents) break;
+            if (fds[1].revents) {
+                length = read(ready[0], line, size - 1);
+                break;
+            }
+        }
+    }
+    close(ready[0]);
+    if (length <= 0) return -1;
+    line[length] = '\0';
+    return 0;
+}
+
+static void offline_prepare_worker(gpointer data, gpointer user_data)
+{
+    (void)user_data;
+    LatcdPrecompileRequest *work = data;
+    LatcdService *service = work->service;
+    const LatcdConfig *config = work->config;
+    LatcdOfflinePlan *plan = g_new0(LatcdOfflinePlan, 1);
+    plan->gate = -1;
+    plan->client = work->client_fd;
+    plan->reserved = &service->offline_busy;
+    LatcdResponseV2 response;
+    response_init(&response, work->request_id);
+    LatcdEffectiveConfig effective = {0};
+    g_autofree char *source = NULL;
+    g_autofree char *config_path = NULL;
+    int raw = -1;
+    if (configured_request_identity(service, work->config_fd, &effective, &response)) goto done;
+    response.status = LATCD_STATUS_COMPILE_FAILED;
+    if (stop_requested || validate_toolchain(config, response.message, sizeof(response.message))) goto done;
+    plan->directory = g_build_filename(config->cache_dir, ".tmp", "offline-XXXXXX", NULL);
+    if (!g_mkdtemp(plan->directory)) {
+        g_clear_pointer(&plan->directory, g_free);
+        goto done;
+    }
+    if (snapshot_source(work->source_fd, plan->directory, config->max_input, &source,
+                        plan->source, NULL, response.message, sizeof(response.message))) goto done;
+    memcpy(plan->config, effective.digest, 32);
+    gsize size;
+    const void *bytes = g_bytes_get_data(effective.bytes, &size);
+    config_path = write_single_temp(plan->directory, "effective-XXXXXX", bytes, size,
+                                    false, response.message, sizeof(response.message));
+    if (!config_path) goto done;
+    plan->raw = g_build_filename(plan->directory, "raw.tbset", NULL);
+    plan->canonical = g_build_filename(plan->directory, "canonical.tbset", NULL);
+    plan->output = g_build_filename(plan->directory, "plan", NULL);
+    char ready[128];
+    if (offline_spawn(plan, config, source, config_path, ready, sizeof(ready))) goto done;
+    const char *prefix = "static_tb_keys=";
+    if (!g_str_has_prefix(ready, prefix)) goto done;
+    char *end;
+    uint64_t count = g_ascii_strtoull(ready + strlen(prefix), &end, 10);
+    if (!count || count > LAT_AOT_V2_TBSET_RECORD_LIMIT || strcmp(end, "\n")) goto done;
+    if (chmod(plan->raw, 0400)) goto done;
+    raw = open(plan->raw, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (raw < 0 || fstat(raw, &plan->raw_identity) || !S_ISREG(plan->raw_identity.st_mode)) goto done;
+    plan->expires = g_get_monotonic_time() + LATCD_OFFLINE_GATE_MS * INT64_C(1000);
+    response.status = LATCD_STATUS_OK;
+    memcpy(response.source_sha256, plan->source, 32);
+    g_strchomp(ready);
+    g_strlcpy(response.message, ready, sizeof(response.message));
+    pthread_mutex_lock(&service->lock);
+    if (!latcd_send_response_fd(plan->client, &response, raw, NULL, 0)) {
+        service->offline_plan = plan;
+        plan = NULL;
+    }
+    pthread_mutex_unlock(&service->lock);
+done:
+    if (raw >= 0) close(raw);
+    if (plan && response.status != LATCD_STATUS_OK) {
+        if (!response.message[0]) g_strlcpy(response.message, "offline discovery unavailable", sizeof(response.message));
+        latcd_send_response(plan->client, &response, NULL, 0);
+    }
+    offline_plan_free(plan);
+    g_clear_pointer(&effective.bytes, g_bytes_unref);
+    close(work->source_fd);
+    close(work->config_fd);
+    g_free(work);
+}
+
+static void offline_reap(LatcdService *service, bool shutting_down)
+{
+    pthread_mutex_lock(&service->lock);
+    LatcdOfflinePlan *plan = service->offline_plan;
+    if (plan) {
+        int status;
+        bool exited = waitpid(plan->child, &status, WNOHANG) == plan->child;
+        if (exited) plan->child = 0;
+        if (shutting_down || exited || !offline_plan_live(plan)) service->offline_plan = NULL;
+        else plan = NULL;
+    }
+    pthread_mutex_unlock(&service->lock);
+    offline_plan_free(plan);
+}
+
 static void precompile_request_worker(gpointer data, gpointer user_data)
 {
     (void)user_data;
@@ -8015,6 +8297,8 @@ static int run_service(const LatcdConfig *config)
     GError *pool_error = NULL;
     GThreadPool *precompile_pool = g_thread_pool_new(
         precompile_request_worker, NULL, 1, FALSE, &pool_error);
+    GThreadPool *offline_pool = offline_enabled(config) ?
+        g_thread_pool_new(offline_prepare_worker, NULL, 1, TRUE, NULL) : NULL;
     if (!precompile_pool) {
         fprintf(stderr, "latcd: cannot start precompile worker: %s\n",
                 pool_error ? pool_error->message : "unknown error");
@@ -8030,6 +8314,7 @@ static int run_service(const LatcdConfig *config)
     nfds_t channel_count = 1;
     GPtrArray *pending_flushes = g_ptr_array_new();
     while (!stop_requested) {
+        if (offline_pool) offline_reap(&service, false);
         finish_flush_requests(&service, pending_flushes, false);
         if (!service.single_generation) {
             admit_journal_receipts_periodically(
@@ -8055,7 +8340,7 @@ static int run_service(const LatcdConfig *config)
                 g_hash_table_size(service.running_sources) ||
                 service.sessions_active || g_hash_table_size(service.deferred);
             pthread_mutex_unlock(&service.lock);
-            busy |= atomic_load(&active_precompiles) ||
+            busy |= atomic_load(&active_precompiles) || atomic_load(&service.offline_busy) ||
                 (precompile_pool && g_thread_pool_unprocessed(precompile_pool));
             if (busy) last_activity = g_get_monotonic_time();
             if (config->idle_seconds &&
@@ -8232,6 +8517,24 @@ static int run_service(const LatcdConfig *config)
                 g_strlcpy(response.message, "out of memory",
                           sizeof(response.message));
             }
+        } else if (request.operation == LATCD_OP_PREPARE_OFFLINE_PLAN) {
+            response_init(&response, request.request_id);
+            if (!offline_pool || atomic_exchange(&service.offline_busy, true)) {
+                response.status = LATCD_STATUS_QUEUE_FULL;
+                g_strlcpy(response.message, "offline preparation slot unavailable",
+                          sizeof(response.message));
+            } else {
+                LatcdPrecompileRequest *work = g_new(LatcdPrecompileRequest, 1);
+                *work = (LatcdPrecompileRequest) {config, &service, client, source,
+                                                 effective, request.request_id};
+                if (g_thread_pool_push(offline_pool, work, NULL)) {
+                    handed_off = true;
+                } else {
+                    atomic_store(&service.offline_busy, false);
+                    g_free(work);
+                    response.status = LATCD_STATUS_QUEUE_FULL;
+                }
+            }
         } else if (request.operation == LATCD_OP_READY_STATIC_GROUP) {
             response_init(&response, request.request_id);
             ready_static_group(&service, source, &response);
@@ -8287,6 +8590,11 @@ static int run_service(const LatcdConfig *config)
     g_ptr_array_free(pending_flushes, TRUE);
     if (precompile_pool) {
         g_thread_pool_free(precompile_pool, FALSE, TRUE);
+    }
+    if (offline_pool) {
+        stop_requested = 1;
+        g_thread_pool_free(offline_pool, FALSE, TRUE);
+        offline_reap(&service, true);
     }
     pthread_mutex_lock(&service.lock);
     service.stopping = 1;

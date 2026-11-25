@@ -668,6 +668,16 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    if (!strcmp(argv[1], "list-offline-tbplan")) {
+        if (argc != 6) return 2;
+        char error[256] = {0};
+        if (latc_tbplan_list_offline(argv[2], argv[3], argv[4], argv[5],
+                                    error, sizeof(error))) {
+            fprintf(stderr, "latc: %s\n", error);
+            return 1;
+        }
+        return 0;
+    }
     if (!strcmp(argv[1], "validate-tbplan-module")) {
         if (argc != 5) { usage(argv[0]); return 2; }
         char error[256] = {0};

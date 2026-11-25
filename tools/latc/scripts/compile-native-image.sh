@@ -188,10 +188,20 @@ if [ "$planned" -eq 1 ]; then
     case "$plan_batch_size" in
         ''|*[!0-9]*) echo 'latc: invalid LATC_TBPLAN_BATCH_SIZE' >&2; exit 2 ;;
     esac
-    "$latc" plan-tbset "$guest" "$tbset" "$plan" "$@" \
-        --batch-size "$plan_batch_size"
+    if [ -n "${LATC_OFFLINE_PREPARED_PLAN:-}" ] && [ "$static_tbset" -eq 0 ] &&
+       [ "${LATC_SINGLE_GEN_STATIC_REQUESTS:-0}" = 1 ] &&
+       [ "${LATC_WRITE_PLAN_CFG:-0}" = 1 ] &&
+       "$latc" list-offline-tbplan "$guest" "$tbset" "$LATC_OFFLINE_PREPARED_PLAN" \
+           "$plan_config" >"$work/parts"; then
+        : >"$plan.prepared"
+        plan=$LATC_OFFLINE_PREPARED_PLAN
+        echo "latc: using offline plan source=$timing_source" >&2
+    else
+        "$latc" plan-tbset "$guest" "$tbset" "$plan" "$@" \
+            --batch-size "$plan_batch_size"
+        "$latc" list-tbplan "$guest" "$plan" >"$work/parts"
+    fi
     report_timing plan
-    "$latc" list-tbplan "$guest" "$plan" >"$work/parts"
     index=0
     paired=${LATC_NATIVE_BASE_MODULE:-}
     if [ -n "$paired" ] && [ -z "${LATC_NATIVE_BASE:-}" ]; then

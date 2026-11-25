@@ -65,7 +65,8 @@ static bool has_config(const LatcdRequestV2 *request)
     return request->operation == LATCD_OP_SUBMIT_SINGLE_KEYS ||
            request->operation == LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS ||
            request->operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS ||
-           request->operation == LATCD_OP_PRECOMPILE_SINGLE_SOURCE;
+           request->operation == LATCD_OP_PRECOMPILE_SINGLE_SOURCE ||
+           request->operation == LATCD_OP_PREPARE_OFFLINE_PLAN;
 }
 
 static int expected_data_descriptors(const LatcdRequestV2 *request)
@@ -79,6 +80,7 @@ static int expected_data_descriptors(const LatcdRequestV2 *request)
     if (request->operation == LATCD_OP_FLUSH_ALL) return 0;
     if (request->operation == LATCD_OP_PRECOMPILE_SOURCE) return 1;
     if (request->operation == LATCD_OP_PRECOMPILE_SINGLE_SOURCE) return 1;
+    if (request->operation == LATCD_OP_PREPARE_OFFLINE_PLAN) return 1;
     if (request->operation == LATCD_OP_HELLO) return 0;
     if (request->operation == LATCD_OP_OPEN_CHANNEL) return 0;
     if (request->operation == LATCD_OP_REGISTER_JOURNAL) return 2;
@@ -228,6 +230,7 @@ int latcd_receive_request_with_config(int socket_fd, LatcdRequestV2 *request,
     bool configured = has_config(&normalized);
     int expected = data_count + configured;
     if (received != sizeof(*request) ||
+        (channel && normalized.operation == LATCD_OP_PREPARE_OFFLINE_PLAN) ||
         (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
         data_count < 0 || (configured && !config_fd) ||
         descriptor_count != (size_t)expected + channel) {

@@ -20,6 +20,9 @@ int latc_tbplan_write_offline(const char *source, const char *input,
 /* Prints safe relative shard names/modes only after validating the whole plan. */
 int latc_tbplan_list(const char *source, const char *directory,
                       char *error, size_t error_size);
+int latc_tbplan_list_offline(const char *source, const char *input,
+                              const char *directory, const char *config_path,
+                              char *error, size_t error_size);
 int latc_tbplan_validate_module(const char *source, const char *directory,
                                  const char *module, char *error, size_t error_size);
 int latc_tbplan_load_base_cfg(const char *source,

@@ -277,6 +277,126 @@ def check_plan_cfg_publication(prefix, guest, work):
     print("test-latcd-pipeline: PASS plan-CFG default restart/zero-delta and compatibility rollback/recovery")
 
 
+def check_offline_plan(prefix, guest, work):
+    work.mkdir(mode=0o700)
+    rootfs = work / 'rootfs'
+    rootfs.mkdir()
+    app, sibling = rootfs / 'app', rootfs / 'sibling'
+    app.write_bytes(guest.read_bytes() + b'offline main')
+    sibling.write_bytes(guest.read_bytes())
+    manifest = work / 'roots'
+    manifest.write_text('/app\n/sibling\n')
+    latc, latcd, runner = (prefix / 'bin' / n for n in ('latc', 'latcd', 'latx-x86_64'))
+    runtime = prefix / 'lib'
+    env = {**os.environ, 'LD_LIBRARY_PATH': str(runtime), 'TMPDIR': str(work),
+           'LATCD_COMPILE_TMPDIR': str(work), 'LATX_AOT': '0', 'LATX_AOT_V2': '1',
+           'LATX_AOT_V2_AUTOSTART': '0', 'LATCD_SINGLE_GENERATION': '1',
+           'LATCD_COMPILE_TIMING': '1', 'LATCD_OFFLINE_CFG_REUSE': '1',
+           'LATC_TBSET_SELECTION': 'bounded', 'LATC_WRITE_PLAN_CFG': '1',
+           'LATC_REUSE_PLAN_CFG': '1', 'LATC_TBPLAN_BATCH_SIZE': '1'}
+    config = work / 'effective.bin'
+    app.chmod(0o700)
+    subprocess.run([runner, '--latc-translation-config-single',
+                    '--latc-translation-config-out', config, app],
+                   env=env, check=True, stdout=subprocess.PIPE, timeout=20)
+    source_sha = hashlib.sha256(app.read_bytes()).hexdigest()
+    for mode in ('sibling-fail', 'success', 'worker-timeout', 'worker-crash',
+                 'queue-retry', 'client-exit', 'shutdown'):
+        test = work / mode
+        test.mkdir()
+        wrapper, cache, stats = (test / n for n in ('latc', 'cache', 'stats.json'))
+        wrapper.write_text(f'''#!/usr/bin/env python3
+import os, pathlib, signal, sys, time
+args = sys.argv[1:]
+real, mode = {str(latc)!r}, {mode!r}
+pidfile = pathlib.Path({str(test / 'pid')!r})
+if args[0] == 'plan-offline-tbset':
+    pidfile.write_text(str(os.getpid()))
+    if mode == 'worker-timeout':
+        args[-1] = '150'
+if args[0] == 'emit-static-tbset' and pathlib.Path(args[1]).name == 'sibling':
+    if mode == 'sibling-fail':
+        assert pidfile.exists()
+        os.kill(int(pidfile.read_text()), 0)
+        sys.exit(7)
+    if mode == 'worker-timeout':
+        time.sleep(0.5)
+    if mode == 'worker-crash':
+        os.kill(int(pidfile.read_text()), signal.SIGKILL)
+        time.sleep(0.5)
+    if mode in ('client-exit', 'shutdown'):
+        (pidfile.parent / 'sibling-entered').touch()
+        time.sleep(15)
+os.execv(real, [real] + args)
+''')
+        wrapper.chmod(0o700)
+        socket_path = work / 'off.sock'
+        log_path = test / 'daemon.log'
+        limits = ['--max-jobs', '1'] if mode == 'queue-retry' else []
+        with log_path.open('wb') as log:
+            daemon = subprocess.Popen([latcd, '--serve', '--socket', socket_path,
+                '--cache-dir', cache, '--latc', wrapper, '--runner', runner,
+                '--runtime-dir', runtime, '--stats', stats, '--workers', '1', '--flush-only'] + limits,
+                env=env, stdout=log, stderr=log)
+            try:
+                wait_for(socket_path.is_socket, timeout=10)
+                cmd = [latcd, '--precompile-manifest', '--socket', socket_path,
+                       '--x86-rootfs', rootfs, '--latc', wrapper, '--jobs',
+                       '2' if mode == 'queue-retry' else '1',
+                       '--translation-config', config, manifest]
+                if mode in ('client-exit', 'shutdown'):
+                    client = subprocess.Popen(cmd, env=env, start_new_session=True)
+                    try:
+                        wait_for((test / 'sibling-entered').is_file, timeout=10)
+                        pid = int((test / 'pid').read_text())
+                        assert Path(f'/proc/{pid}').exists()
+                        if mode == 'shutdown':
+                            daemon.terminate()
+                            assert daemon.wait(timeout=10) == 0
+                    finally:
+                        os.killpg(client.pid, signal.SIGKILL)
+                        assert client.wait(timeout=10) == -signal.SIGKILL
+                    wait_for(lambda: not list((cache / '.tmp').glob('offline-*')) and
+                             not Path(f'/proc/{pid}').exists(), timeout=5)
+                    assert read_stats(stats)['queued'] == 0
+                    assert not list(cache.glob('*.current'))
+                    continue
+                result = subprocess.run(cmd, env=env, capture_output=True, timeout=40)
+                (test / 'batch.log').write_bytes(result.stdout + result.stderr)
+                assert result.returncode == (1 if mode == 'sibling-fail' else 0), result.stderr
+                pid = int((test / 'pid').read_text())
+                wait_for(lambda: not list((cache / '.tmp').glob('offline-*')) and
+                         not Path(f'/proc/{pid}').exists(), timeout=5)
+                counters = read_stats(stats)
+                log_text = log_path.read_text()
+                reused = 'latc: using offline plan source=' + source_sha
+                if mode == 'sibling-fail':
+                    assert counters['queued'] == counters['compiled'] == 0, counters
+                    assert b'submit=' not in result.stdout
+                    assert not list(cache.glob('*.current'))
+                    assert reused not in log_text
+                else:
+                    assert counters['compiled'] == 2 and not counters['failed'], counters
+                    assert len(list(cache.glob('*.current'))) == len(list(cache.glob('*.so'))) == 2
+                    assert not list(cache.glob('*.tbset')) and not list(cache.glob('*.native*'))
+                    count = 1 if mode in ('success', 'queue-retry') else 0
+                    assert log_text.count(reused) == count, log_text
+                    if mode == 'queue-retry':
+                        assert counters['queue_full'] > 0, counters
+                    if mode == 'success':
+                        assert log_text.count(f'cfg_analysis source={source_sha} mode=full') == 1, log_text
+                        warm = subprocess.run(cmd, env=env, capture_output=True, timeout=40)
+                        assert warm.returncode == 0 and b'cache_hits=2' in warm.stdout, warm.stderr
+                        assert read_stats(stats)['compiled'] == 2
+                        wait_for(lambda: not list((cache / '.tmp').glob('offline-*')), timeout=5)
+            finally:
+                if daemon.poll() is None:
+                    daemon.terminate()
+                assert daemon.wait(timeout=20) == 0
+    print('test-latcd-offline-plan: PASS reuse, zero submit, timeout, crash, '
+          'cache hit, queue retry, client exit and shutdown')
+
+
 def main():
     if len(sys.argv) != 4:
         raise SystemExit(
@@ -547,6 +667,7 @@ os.execv(real, [real, *sys.argv[1:]])
     print("test-latcd-pipeline: PASS initial=1 incremental=1 "
           "zero_delta=0 shared_sessions=2 retry=1 restart=1")
     check_plan_cfg_publication(prefix, guest, work / "replay")
+    check_offline_plan(prefix, guest, work / "off")
 
 
 if __name__ == "__main__":

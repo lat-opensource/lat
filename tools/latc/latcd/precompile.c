@@ -48,6 +48,9 @@ typedef struct AnalyzeContext {
     const char *compiler;
     const char *temporary_dir;
     const char *config_path;
+    const char *socket_path;
+    int config_fd;
+    LatcdPrecompileDependency *offline;
 } AnalyzeContext;
 
 static int fail(char *error, size_t error_size, const char *format, ...)
@@ -484,6 +487,8 @@ void latcd_precompile_dependency_free(gpointer pointer)
 {
     LatcdPrecompileDependency *dependency = pointer;
     if (!dependency) return;
+    if (dependency->offline_client >= 0) close(dependency->offline_client);
+    if (dependency->offline_tbset >= 0) close(dependency->offline_tbset);
     g_free(dependency->guest_path);
     g_free(dependency->host_path);
     g_free(dependency->tbset_path);
@@ -564,6 +569,8 @@ static int collect_dependencies(const char *rootfs_input,
             g_hash_table_add(seen_digests, g_strdup(digest));
             LatcdPrecompileDependency *dependency = g_new0(
                 LatcdPrecompileDependency, 1);
+            dependency->offline_client = -1;
+            dependency->offline_tbset = -1;
             dependency->guest_path = guest;
             dependency->host_path = host;
             dependency->startup = startup;
@@ -617,10 +624,14 @@ int latcd_precompile_collect(const char *rootfs, const char *guest_path,
                                 error, error_size);
 }
 
+static bool analyze_offline(const AnalyzeContext *context,
+                            LatcdPrecompileDependency *dependency);
+
 static void analyze_dependency(gpointer data, gpointer user_data)
 {
     LatcdPrecompileDependency *dependency = data;
     const AnalyzeContext *context = user_data;
+    if (context->offline == dependency && analyze_offline(context, dependency)) return;
     dependency->tbset_path = g_strdup_printf(
         "%s/%s.tbset", context->temporary_dir,
         dependency->source_sha256);
@@ -727,6 +738,48 @@ static int send_request(const char *socket_path, uint32_t operation,
 {
     int client = start_request(socket_path, operation, source_path, tbset_path,
                                config_fd, priority, error, error_size);
+    if (client < 0) return -1;
+    int result = latcd_receive_response(client, response, error, error_size);
+    close(client);
+    return result;
+}
+
+static bool analyze_offline(const AnalyzeContext *context,
+                            LatcdPrecompileDependency *dependency)
+{
+    char error[256];
+    int client = start_request(context->socket_path, LATCD_OP_PREPARE_OFFLINE_PLAN,
+        dependency->host_path, NULL, context->config_fd, 0, error, sizeof(error));
+    if (client < 0) return false;
+    struct timeval timeout = {.tv_sec = 200};
+    LatcdResponseV2 reply;
+    int raw = -1;
+    if (!setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) &&
+        !latcd_receive_response_fd(client, &reply, &raw, error, sizeof(error)) &&
+        reply.status == LATCD_STATUS_OK && g_str_has_prefix(reply.message, "static_tb_keys=")) {
+        char sha[65];
+        for (unsigned i = 0; i < 32; i++) snprintf(sha + 2 * i, 3, "%02x", reply.source_sha256[i]);
+        if (!strcmp(sha, dependency->source_sha256)) {
+            dependency->static_tb_keys = g_ascii_strtoull(reply.message + strlen("static_tb_keys="), NULL, 10);
+            dependency->offline_client = client;
+            dependency->offline_tbset = raw;
+            return true;
+        }
+    }
+    if (raw >= 0) close(raw);
+    close(client);
+    return false;
+}
+
+static int submit_offline(const char *socket_path, LatcdPrecompileDependency *dependency,
+                          int config_fd, uint32_t priority, LatcdResponseV2 *response,
+                          char *error, size_t error_size)
+{
+    int source = open(dependency->host_path, O_RDONLY | O_CLOEXEC);
+    if (source < 0) return fail(error, error_size, "cannot open offline source: %s", strerror(errno));
+    int client = start_request_fds(socket_path, LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS,
+        source, dependency->offline_tbset, config_fd, priority, error, error_size);
+    close(source);
     if (client < 0) return -1;
     int result = latcd_receive_response(client, response, error, error_size);
     close(client);
@@ -920,7 +973,20 @@ static int run_precompile(const char *socket_path, const char *rootfs,
     }
     AnalyzeContext context = { .compiler = compiler,
                                .temporary_dir = temporary,
-                               .config_path = config_path };
+                               .config_path = config_path,
+                               .socket_path = socket_path,
+                               .config_fd = config_fd };
+    if (batch && configured && !g_strcmp0(getenv("LATCD_OFFLINE_CFG_REUSE"), "1")) {
+        off_t largest = 0;
+        for (guint i = 0; i < dependencies->len; i++) {
+            LatcdPrecompileDependency *dependency = g_ptr_array_index(dependencies, i);
+            struct stat st;
+            if (dependency->startup && !stat(dependency->host_path, &st) && st.st_size > largest) {
+                largest = st.st_size;
+                context.offline = dependency;
+            }
+        }
+    }
     GThreadPool *pool = g_thread_pool_new(analyze_dependency, &context,
                                            jobs, FALSE, &gerror);
     if (!pool) {
@@ -944,8 +1010,8 @@ static int run_precompile(const char *socket_path, const char *rootfs,
         LatcdPrecompileDependency *dependency =
             g_ptr_array_index(dependencies, i);
         total_keys += dependency->static_tb_keys;
-        if (dependency->analysis_status || !dependency->tbset_path ||
-            !g_file_test(dependency->tbset_path, G_FILE_TEST_IS_REGULAR)) {
+        if (dependency->analysis_status || (dependency->offline_tbset < 0 &&
+            (!dependency->tbset_path || !g_file_test(dependency->tbset_path, G_FILE_TEST_IS_REGULAR)))) {
             analysis_failed = true;
             fprintf(stderr, "latcd: static analysis failed for %s: %s\n",
                     dependency->guest_path,
@@ -972,7 +1038,9 @@ static int run_precompile(const char *socket_path, const char *rootfs,
         for (;;) {
             memset(&response, 0, sizeof(response));
             error[0] = '\0';
-            request_failed = send_request(socket_path,
+            request_failed = dependency->offline_tbset >= 0 ?
+                submit_offline(socket_path, dependency, config_fd, priority, &response, error, sizeof(error)) :
+                send_request(socket_path,
                          configured ? LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS :
                                       LATCD_OP_SUBMIT_STATIC_KEYS,
                          dependency->host_path, dependency->tbset_path,
@@ -994,6 +1062,10 @@ static int run_precompile(const char *socket_path, const char *rootfs,
         }
         bool cache_hit = configured ? response.published_sequence >= response.accepted_sequence :
                                       g_str_has_prefix(response.message, "cache hit:");
+        if (cache_hit && dependency->offline_client >= 0) {
+            close(dependency->offline_client);
+            dependency->offline_client = -1;
+        }
         if (configured && cache_hit) {
             if (i == 0 && published_sequence) *published_sequence = response.published_sequence;
         } else {

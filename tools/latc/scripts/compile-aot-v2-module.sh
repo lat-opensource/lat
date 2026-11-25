@@ -82,6 +82,9 @@ if [ -n "$tbset" ]; then
     set -- "$@" "$tbset"
 fi
 "$script_dir/compile-native-image.sh" "$@" >/dev/null
+if [ -f "$work/plan.prepared" ]; then
+    export LATC_NATIVE_PLAN_DIRECTORY=${LATC_OFFLINE_PREPARED_PLAN:?}
+fi
 native_image=$work/module.latnative
 report_timing native_image
 if [ -n "${LATC_NATIVE_BASE:-}" ] &&
@@ -102,8 +105,8 @@ else
         "$runtime_dir" "$output" "$guest"
 fi
 report_timing module_link
-if [ -d "$work/plan" ]; then
-    "$latc" validate-tbplan-module "$guest" "$work/plan" "$output" || {
+if [ -f "$work/plan.prepared" ] || [ -d "$LATC_NATIVE_PLAN_DIRECTORY" ]; then
+    "$latc" validate-tbplan-module "$guest" "$LATC_NATIVE_PLAN_DIRECTORY" "$output" || {
         rm -f "$output"
         exit 1
     }

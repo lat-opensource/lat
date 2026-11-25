@@ -63,6 +63,9 @@ enum LatcdOperation {
     LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS = 19,
     /* One sealed fd of LatcdStaticGroupEntry records; make ready, do not wait. */
     LATCD_OP_READY_STATIC_GROUP = 20,
+    /* Source and effective config in; read-only raw TBSET out. Keep the
+     * connection open until compile admission or close it to cancel. */
+    LATCD_OP_PREPARE_OFFLINE_PLAN = 21,
 };
 
 #define LATCD_MAX_STATIC_GROUP 32u
