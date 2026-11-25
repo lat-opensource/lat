@@ -1024,16 +1024,8 @@ static gint compare_native_tu_range(gconstpointer left, gconstpointer right)
     return 0;
 }
 
-static int extract_native_tus(GArray *output, const aot_tb *tbs,
-                              size_t tb_count, uint64_t code_size,
-                              uint64_t aot_code_offset)
+static int extract_native_tus(GArray *output, GPtrArray *storage)
 {
-    GHashTable *ranges;
-    GPtrArray *storage;
-    if (collect_native_tu_ranges(tbs, tb_count, code_size, aot_code_offset,
-                                 &ranges, &storage)) {
-        return -1;
-    }
     g_ptr_array_sort(storage, compare_native_tu_range);
     for (guint i = 0; i < storage->len; i++) {
         const NativeTuRange *range = g_ptr_array_index(storage, i);
@@ -1044,8 +1036,6 @@ static int extract_native_tus(GArray *output, const aot_tb *tbs,
         };
         g_array_append_val(output, tu);
     }
-    g_hash_table_destroy(ranges);
-    g_ptr_array_free(storage, TRUE);
     return output->len ? 0 : -1;
 }
 
@@ -1076,31 +1066,21 @@ static int extract_native_pc_maps(GArray *output, const uint8_t *code,
                                   const aot_segment *segments,
                                   const aot_tb *tbs, size_t tb_count,
                                   uint64_t aot_code_offset,
-                                  uint64_t load_bias)
+                                  uint64_t load_bias, GHashTable *ranges)
 {
     size_t skipped = 0;
-    GHashTable *ranges;
-    GPtrArray *storage;
-    if (collect_native_tu_ranges(tbs, tb_count, code_size, aot_code_offset,
-                                 &ranges, &storage)) {
-        return -1;
-    }
     for (size_t j = 0; j < tb_count; j++) {
         const aot_segment *segment = find_tb_segment(header, segments,
                                                      &tbs[j]);
         if (!segment || tbs[j].tb_cache_offset < aot_code_offset) {
-            g_hash_table_destroy(ranges);
-            g_ptr_array_free(storage, TRUE);
             return -1;
         }
         uint64_t code_offset = tbs[j].tb_cache_offset - aot_code_offset;
         uint64_t tu_begin = code_offset - native_tb_offset_in_tu(&tbs[j]);
-        NativeTuRange *range = g_hash_table_lookup(ranges, &tu_begin);
+        const NativeTuRange *range = g_hash_table_lookup(ranges, &tu_begin);
         uint64_t guest_pc = segment->details.seg_begin +
                             tbs[j].offset_in_segment;
         if (!range || guest_pc < load_bias) {
-            g_hash_table_destroy(ranges);
-            g_ptr_array_free(storage, TRUE);
             return -1;
         }
         guest_pc -= load_bias;
@@ -1116,8 +1096,6 @@ static int extract_native_pc_maps(GArray *output, const uint8_t *code,
             skipped++;
         }
     }
-    g_hash_table_destroy(ranges);
-    g_ptr_array_free(storage, TRUE);
     if (skipped) {
         fprintf(stderr,
                 "latc: skipped %zu native TBs without stable PC maps\n",
@@ -1136,33 +1114,17 @@ static int extract_native_pc_maps(GArray *output, const uint8_t *code,
     return 0;
 }
 
-static int strip_process_local_search_data(uint8_t *code, uint64_t code_size,
-        const aot_tb *tbs, size_t tb_count, uint64_t aot_code_offset)
-{
 #ifdef CONFIG_LATX_TU
-    GHashTable *ranges;
-    GPtrArray *storage;
-    if (collect_native_tu_ranges(tbs, tb_count, code_size, aot_code_offset,
-                                 &ranges, &storage)) {
-        fprintf(stderr, "latc: invalid TU search data range\n");
-        return -1;
-    }
+static void strip_process_local_search_data(uint8_t *code,
+                                            const GPtrArray *storage)
+{
     for (guint i = 0; i < storage->len; i++) {
         const NativeTuRange *range = g_ptr_array_index(storage, i);
         memset(code + range->search_begin, 0,
                range->end - range->search_begin);
     }
-    g_hash_table_destroy(ranges);
-    g_ptr_array_free(storage, TRUE);
-#else
-    (void)code;
-    (void)code_size;
-    (void)tbs;
-    (void)tb_count;
-    (void)aot_code_offset;
-#endif
-    return 0;
 }
+#endif
 
 static void trace_final_numeric_words(const aot_header *header,
         const aot_segment *segments, const aot_tb *tbs, size_t tb_count,
@@ -1305,15 +1267,22 @@ int latc_native_export(const char *path, const char *guest_path,
         fprintf(stderr, "latc: native input target=0x%llx matches=%zu\n",
                 (unsigned long long)trace_pc, matches);
     }
-    if (extract_native_pc_maps(native_pc_maps, native_code, code_size,
-            header, segments, tbs, tb_count, aot_code_offset,
-            guest_load_bias) ||
-        extract_native_tus(native_tus, tbs, tb_count, code_size,
-                           aot_code_offset) ||
-        strip_process_local_search_data(native_code, code_size,
-            tbs, tb_count, aot_code_offset)) {
-        fprintf(stderr, "latc: cannot export stable native PC map\n");
-        goto out;
+    {
+        g_autoptr(GPtrArray) storage = NULL;
+        g_autoptr(GHashTable) ranges = NULL;
+        if (collect_native_tu_ranges(tbs, tb_count, code_size, aot_code_offset,
+                                     &ranges, &storage) ||
+            extract_native_pc_maps(native_pc_maps, native_code, code_size,
+                header, segments, tbs, tb_count, aot_code_offset,
+                guest_load_bias, ranges) ||
+            extract_native_tus(native_tus, storage)) {
+            fprintf(stderr, "latc: cannot export stable native PC map\n");
+            goto out;
+        }
+#ifdef CONFIG_LATX_TU
+        /* PC map extraction must read the search data before we clear it. */
+        strip_process_local_search_data(native_code, storage);
+#endif
     }
     const aot_rel *source_relocations =
         (const void *)((const uint8_t *)header + header->rel_table_offset);
