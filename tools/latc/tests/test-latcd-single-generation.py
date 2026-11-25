@@ -52,12 +52,13 @@ def main():
 
     @contextmanager
     def serve(label, cache, workers=1, compiler=latc, **extra):
+        stats = work / (label + ".json")
         with (work / (label + ".daemon.log")).open("w") as log:
             daemon = subprocess.Popen(daemon_args(label, cache, workers, compiler), env={**env, **extra},
                                       stdout=log, stderr=log)
             try:
                 deadline = time.monotonic() + 15
-                while not sock.is_socket():
+                while not (sock.is_socket() and stats.is_file()):
                     assert daemon.poll() is None and time.monotonic() < deadline, label
                     time.sleep(0.02)
                 yield
