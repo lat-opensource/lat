@@ -24,6 +24,7 @@ int latcd_precompile_collect(const char *rootfs, const char *guest_path,
                              GPtrArray **dependencies,
                              char *error, size_t error_size);
 void latcd_precompile_dependency_free(gpointer pointer);
+bool latcd_offline_cfg_reuse_enabled(void);
 
 int latcd_run_precompile(const char *socket_path, const char *rootfs,
                          const char *compiler, const char *guest_path,

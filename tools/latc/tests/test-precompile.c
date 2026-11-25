@@ -348,6 +348,8 @@ static void test_backpressure(const char *root, GPtrArray *dependencies,
 
 int main(void)
 {
+    /* This fake daemon only implements submission and flush. */
+    g_setenv("LATCD_OFFLINE_CFG_REUSE", "0", TRUE);
     GError *gerror = NULL;
     char *root = g_dir_make_tmp("latcd-precompile-test-XXXXXX", &gerror);
     if (!root) die(gerror ? gerror->message : "temporary directory failed");

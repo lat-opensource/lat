@@ -925,6 +925,12 @@ static bool stage_effective_config(int fd, const char *path, GError **error)
     return g_file_set_contents(path, bytes, st.st_size, error);
 }
 
+bool latcd_offline_cfg_reuse_enabled(void)
+{
+    const char *value = getenv("LATCD_OFFLINE_CFG_REUSE");
+    return !value || !*value || !strcmp(value, "1");
+}
+
 static int run_precompile(const char *socket_path, const char *rootfs,
     const char *compiler, const char *const *roots, bool batch,
     uint32_t jobs, int config_fd,
@@ -976,7 +982,7 @@ static int run_precompile(const char *socket_path, const char *rootfs,
                                .config_path = config_path,
                                .socket_path = socket_path,
                                .config_fd = config_fd };
-    if (batch && configured && !g_strcmp0(getenv("LATCD_OFFLINE_CFG_REUSE"), "1")) {
+    if (batch && configured && latcd_offline_cfg_reuse_enabled()) {
         off_t largest = 0;
         for (guint i = 0; i < dependencies->len; i++) {
             LatcdPrecompileDependency *dependency = g_ptr_array_index(dependencies, i);

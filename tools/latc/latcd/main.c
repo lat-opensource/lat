@@ -7765,9 +7765,12 @@ static char *precompile_guest_path(const LatcdConfig *config, int source_fd,
 static bool offline_enabled(const LatcdConfig *config)
 {
     const char *selection = getenv("LATC_TBSET_SELECTION");
+    /* Match the planned-module defaults in compile-aot-v2-module.sh. */
+    const char *write_cfg = getenv("LATC_WRITE_PLAN_CFG");
+    if (!write_cfg || !*write_cfg) write_cfg = getenv("LATC_REUSE_PLAN_CFG");
     return config->flush_only && single_generation_enabled() &&
-        !g_strcmp0(getenv("LATCD_OFFLINE_CFG_REUSE"), "1") &&
-        !g_strcmp0(getenv("LATC_WRITE_PLAN_CFG"), "1") &&
+        latcd_offline_cfg_reuse_enabled() &&
+        (!write_cfg || !*write_cfg || !strcmp(write_cfg, "1")) &&
         g_strcmp0(selection, "exact") && g_strcmp0(selection, "exact-static");
 }
 

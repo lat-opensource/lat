@@ -660,6 +660,13 @@ than freeze an incomplete generation. This mode does not support startup
 precompile or the diagnostic collection overrides; ordinary launches keep
 their existing collection mode.
 
+Configured `latcd --precompile-manifest` defaults to reusing the largest root's
+offline discovery CFG for shard planning on a single-generation, flush-only
+daemon. The daemon holds at most one preparation; submission still begins
+only after every ELF has been analyzed. Exact planning and disabled plan CFG
+output use the ordinary path. Set `LATCD_OFFLINE_CFG_REUSE=0` on the daemon or
+manifest client to disable this optimization.
+
 Both policies use same-job base CFG reuse by default when compiling a planned
 module from an explicit TB set. Exact jobs and compatibility deltas linked
 from a native base do not need a reusable CFG artifact. Set

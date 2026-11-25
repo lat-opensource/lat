@@ -291,17 +291,19 @@ def check_offline_plan(prefix, guest, work):
     env = {**os.environ, 'LD_LIBRARY_PATH': str(runtime), 'TMPDIR': str(work),
            'LATCD_COMPILE_TMPDIR': str(work), 'LATX_AOT': '0', 'LATX_AOT_V2': '1',
            'LATX_AOT_V2_AUTOSTART': '0', 'LATCD_SINGLE_GENERATION': '1',
-           'LATCD_COMPILE_TIMING': '1', 'LATCD_OFFLINE_CFG_REUSE': '1',
-           'LATC_TBSET_SELECTION': 'bounded', 'LATC_WRITE_PLAN_CFG': '1',
-           'LATC_REUSE_PLAN_CFG': '1', 'LATC_TBPLAN_BATCH_SIZE': '1'}
+           'LATCD_COMPILE_TIMING': '1', 'LATC_TBSET_SELECTION': 'bounded',
+           'LATC_TBPLAN_BATCH_SIZE': '1'}
+    for name in ('LATCD_OFFLINE_CFG_REUSE', 'LATC_WRITE_PLAN_CFG', 'LATC_REUSE_PLAN_CFG'):
+        env.pop(name, None)
     config = work / 'effective.bin'
     app.chmod(0o700)
     subprocess.run([runner, '--latc-translation-config-single',
                     '--latc-translation-config-out', config, app],
                    env=env, check=True, stdout=subprocess.PIPE, timeout=20)
     source_sha = hashlib.sha256(app.read_bytes()).hexdigest()
+    disabled = ('daemon-disabled', 'client-disabled', 'artifact-disabled', 'artifact-default-disabled')
     for mode in ('sibling-fail', 'success', 'worker-timeout', 'worker-crash',
-                 'queue-retry', 'client-exit', 'shutdown'):
+                 'queue-retry', 'client-exit', 'shutdown', *disabled):
         test = work / mode
         test.mkdir()
         wrapper, cache, stats = (test / n for n in ('latc', 'cache', 'stats.json'))
@@ -333,11 +335,20 @@ os.execv(real, [real] + args)
         socket_path = work / 'off.sock'
         log_path = test / 'daemon.log'
         limits = ['--max-jobs', '1'] if mode == 'queue-retry' else []
+        daemon_env, client_env = env.copy(), env.copy()
+        if mode == 'daemon-disabled':
+            daemon_env['LATCD_OFFLINE_CFG_REUSE'] = '0'
+        if mode == 'client-disabled':
+            client_env['LATCD_OFFLINE_CFG_REUSE'] = '0'
+        if mode == 'artifact-disabled':
+            daemon_env['LATC_WRITE_PLAN_CFG'] = '0'
+        if mode == 'artifact-default-disabled':
+            daemon_env['LATC_REUSE_PLAN_CFG'] = '0'
         with log_path.open('wb') as log:
             daemon = subprocess.Popen([latcd, '--serve', '--socket', socket_path,
                 '--cache-dir', cache, '--latc', wrapper, '--runner', runner,
                 '--runtime-dir', runtime, '--stats', stats, '--workers', '1', '--flush-only'] + limits,
-                env=env, stdout=log, stderr=log)
+                env=daemon_env, stdout=log, stderr=log)
             try:
                 wait_for(socket_path.is_socket, timeout=10)
                 cmd = [latcd, '--precompile-manifest', '--socket', socket_path,
@@ -345,7 +356,7 @@ os.execv(real, [real] + args)
                        '2' if mode == 'queue-retry' else '1',
                        '--translation-config', config, manifest]
                 if mode in ('client-exit', 'shutdown'):
-                    client = subprocess.Popen(cmd, env=env, start_new_session=True)
+                    client = subprocess.Popen(cmd, env=client_env, start_new_session=True)
                     try:
                         wait_for((test / 'sibling-entered').is_file, timeout=10)
                         pid = int((test / 'pid').read_text())
@@ -361,12 +372,15 @@ os.execv(real, [real] + args)
                     assert read_stats(stats)['queued'] == 0
                     assert not list(cache.glob('*.current'))
                     continue
-                result = subprocess.run(cmd, env=env, capture_output=True, timeout=40)
+                result = subprocess.run(cmd, env=client_env, capture_output=True, timeout=40)
                 (test / 'batch.log').write_bytes(result.stdout + result.stderr)
                 assert result.returncode == (1 if mode == 'sibling-fail' else 0), result.stderr
-                pid = int((test / 'pid').read_text())
-                wait_for(lambda: not list((cache / '.tmp').glob('offline-*')) and
-                         not Path(f'/proc/{pid}').exists(), timeout=5)
+                if mode in disabled:
+                    assert not (test / 'pid').exists(), mode
+                else:
+                    pid = int((test / 'pid').read_text())
+                    wait_for(lambda: not list((cache / '.tmp').glob('offline-*')) and
+                             not Path(f'/proc/{pid}').exists(), timeout=5)
                 counters = read_stats(stats)
                 log_text = log_path.read_text()
                 reused = 'latc: using offline plan source=' + source_sha
@@ -393,8 +407,8 @@ os.execv(real, [real] + args)
                 if daemon.poll() is None:
                     daemon.terminate()
                 assert daemon.wait(timeout=20) == 0
-    print('test-latcd-offline-plan: PASS reuse, zero submit, timeout, crash, '
-          'cache hit, queue retry, client exit and shutdown')
+    print('test-latcd-offline-plan: PASS default reuse, opt-outs, zero submit, timeout, '
+          'crash, cache hit, queue retry, client exit and shutdown')
 
 
 def main():
