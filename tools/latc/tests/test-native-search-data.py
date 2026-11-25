@@ -13,6 +13,8 @@ def main():
     source = (root / "target/i386/latx/sbt/latc_native_export.c").read_text()
     begin = source.index("typedef struct NativeTuRange {")
     end = source.index("\nstatic int extract_native_pc_maps(", begin)
+    segment_begin = source.index("static const aot_segment *find_tb_segment(")
+    segment_end = source.index("\nstatic int read_guest(", segment_begin)
     strip_begin = source.index("static void strip_process_local_search_data(")
     strip_end = source.index("\n#endif", strip_begin)
     order_begin = source.index("static gint compare_native_pc_map(")
@@ -30,6 +32,11 @@ typedef struct {
     unsigned is_first_tb, offset_in_tu, bool_flags;
     uint64_t tb_cache_offset, tb_cache_size, tu_size, tu_search_addr_offset;
 } aot_tb;
+typedef struct { uint32_t segments_num; } aot_header;
+typedef struct {
+    uint64_t segment_tbs_offset;
+    uint32_t segment_tbs_num;
+} aot_segment;
 typedef struct { uint64_t code_offset, code_size, search_offset; } LatNativeTuV1;
 typedef struct {
     uint64_t guest_pc, host_offset_begin, host_offset_end;
@@ -39,6 +46,26 @@ typedef struct {
     checks = r'''
 int main(void)
 {
+    aot_header header = {.segments_num = 2};
+    aot_segment segments[2] = {0};
+    aot_tb segment_tbs[4] = {0};
+    segments[0].segment_tbs_offset =
+        (uintptr_t)&segment_tbs[0] - (uintptr_t)&header;
+    segments[0].segment_tbs_num = 2;
+    segments[1].segment_tbs_offset =
+        (uintptr_t)&segment_tbs[2] - (uintptr_t)&header;
+    segments[1].segment_tbs_num = 2;
+    uint32_t segment_index = 0;
+    assert(find_tb_segment_forward(&header, segments, &segment_tbs[0],
+                                   &segment_index) == &segments[0]);
+    assert(find_tb_segment_forward(&header, segments, &segment_tbs[1],
+                                   &segment_index) == &segments[0]);
+    assert(find_tb_segment_forward(&header, segments, &segment_tbs[2],
+                                   &segment_index) == &segments[1]);
+    assert(find_tb_segment_forward(&header, segments, &segment_tbs[1],
+                                   &segment_index) == &segments[0]);
+    assert(!find_tb_segment_forward(&header, segments, &segment_tbs[0] + 4,
+                                    &segment_index));
     uint8_t code[32];
     aot_tb tbs[] = {
         { .is_first_tb = 1, .bool_flags = IS_TU_TB,
@@ -116,7 +143,8 @@ int main(void)
     with tempfile.TemporaryDirectory(prefix="latc-native-search-") as temp:
         path = Path(temp)
         (path / "test.c").write_text(
-            harness + source[begin:end] + source[strip_begin:strip_end] +
+            harness + source[segment_begin:segment_end] +
+            source[begin:end] + source[strip_begin:strip_end] +
             source[order_begin:order_end] + checks)
         subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
             "-std=gnu99", "-Wall", "-Wextra", "-Werror", str(path / "test.c"),

@@ -312,6 +312,25 @@ static const aot_segment *find_tb_segment(const aot_header *header,
     return NULL;
 }
 
+static const aot_segment *find_tb_segment_forward(
+        const aot_header *header, const aot_segment *segments,
+        const aot_tb *tb, uint32_t *segment_index)
+{
+    uintptr_t address = (uintptr_t)tb;
+    while (*segment_index < header->segments_num) {
+        const aot_segment *segment = &segments[*segment_index];
+        uintptr_t first = (uintptr_t)header + segment->segment_tbs_offset;
+        uintptr_t end = first +
+            (uint64_t)segment->segment_tbs_num * sizeof(*tb);
+        if (address < end) {
+            return address >= first ? segment : find_tb_segment(
+                header, segments, tb);
+        }
+        (*segment_index)++;
+    }
+    return find_tb_segment(header, segments, tb);
+}
+
 static int read_guest(const char *path, GByteArray *guest,
         uint64_t *entry, uint64_t *base, uint8_t digest[32],
         bool digest_verified, LatNativePrivateGuestV1 *private_guest)
@@ -818,15 +837,10 @@ static int add_signed_u64(uint64_t *value, int64_t delta)
 static int append_tb_pc_map(GArray *output, const uint8_t *code,
                             uint64_t code_size, const aot_tb *tb,
                             uint64_t code_offset, uint64_t guest_pc,
-                            uint64_t decode_limit, uint64_t executable_limit)
+                            uint64_t decode_limit, uint64_t executable_limit,
+                            uint64_t trace_pc)
 {
-    bool trace = false;
-    const char *trace_text = getenv("LATC_TRACE_PCMAP_RVA");
-    if (trace_text && *trace_text) {
-        char *end = NULL;
-        uint64_t value = strtoull(trace_text, &end, 0);
-        trace = end && *end == '\0' && value == guest_pc;
-    }
+    bool trace = guest_pc == trace_pc;
     if (!tb->icount || !tb->tb_cache_size) {
         if (trace) {
             fprintf(stderr,
@@ -1142,9 +1156,15 @@ static int extract_native_pc_maps(GArray *output, const uint8_t *code,
                                   const GArray *tb_range_indexes)
 {
     size_t skipped = 0;
+    const char *trace_text = getenv("LATC_TRACE_PCMAP_RVA");
+    char *trace_end = NULL;
+    uint64_t trace_pc = trace_text && *trace_text ?
+        strtoull(trace_text, &trace_end, 0) : UINT64_MAX;
+    if (!trace_end || *trace_end) trace_pc = UINT64_MAX;
+    uint32_t segment_index = 0;
     for (size_t j = 0; j < tb_count; j++) {
-        const aot_segment *segment = find_tb_segment(header, segments,
-                                                     &tbs[j]);
+        const aot_segment *segment = find_tb_segment_forward(
+            header, segments, &tbs[j], &segment_index);
         if (!segment || tbs[j].tb_cache_offset < aot_code_offset) {
             return -1;
         }
@@ -1166,7 +1186,7 @@ static int extract_native_pc_maps(GArray *output, const uint8_t *code,
         }
         guint first_map = output->len;
         if (append_tb_pc_map(output, code, code_size, &tbs[j], code_offset,
-                             guest_pc, range->end, executable_limit)) {
+                             guest_pc, range->end, executable_limit, trace_pc)) {
             g_array_set_size(output, first_map);
             skipped++;
         }
@@ -1308,9 +1328,12 @@ int latc_native_export(const char *path, const char *guest_path,
                                      sizeof(LatNativeRelocationV1));
     relocation_offsets.maximum = code_size;
     relocation_offsets.bits = g_malloc0((code_size >> 3) + 1);
-    native_pc_maps = g_array_new(FALSE, FALSE, sizeof(LatNativePcMapV2));
     native_tus = g_array_new(FALSE, FALSE, sizeof(LatNativeTuV1));
     size_t tb_count = (tb_table_end - (uintptr_t)tbs) / sizeof(*tbs);
+    uint64_t pc_map_capacity = 0;
+    for (size_t i = 0; i < tb_count; i++) pc_map_capacity += tbs[i].icount;
+    native_pc_maps = g_array_sized_new(FALSE, FALSE, sizeof(LatNativePcMapV2),
+        pc_map_capacity > G_MAXUINT ? G_MAXUINT : (guint)pc_map_capacity);
     if (!config_dependencies || dependency_count != tb_count ||
         ((numeric_words || numeric_owner_count) &&
          (!numeric_words || numeric_owner_count != tb_count))) {
@@ -1362,8 +1385,10 @@ int latc_native_export(const char *path, const char *guest_path,
     const aot_rel *source_relocations =
         (const void *)((const uint8_t *)header + header->rel_table_offset);
 
+    uint32_t segment_index = 0;
     for (size_t i = 0; i < tb_count; i++) {
-        const aot_segment *segment = find_tb_segment(header, segments, &tbs[i]);
+        const aot_segment *segment = find_tb_segment_forward(
+            header, segments, &tbs[i], &segment_index);
         uint64_t pc = segment ?
             segment->details.seg_begin + tbs[i].offset_in_segment : 0;
         if (!segment || pc < guest_load_bias ||
