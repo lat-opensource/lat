@@ -4,6 +4,7 @@ import configparser
 import hashlib
 import os
 from pathlib import Path
+import select
 import struct
 import subprocess
 import sys
@@ -23,6 +24,72 @@ def success(args, env=None):
     return result
 
 
+def check_offline_worker(latc, guest, probe, root, config, config_env, raw_data):
+    original_config = config.read_bytes()
+    other_config = root / 'other-effective-config'
+    success([probe, 'make-other-config', other_config])
+    baseline = root / 'offline-baseline'
+    canonical_data = raw_data[:56] + struct.pack('<Q', 1) + raw_data[64:]
+    canonical = root / 'offline-canonical.tbset'
+    canonical.write_bytes(canonical_data)
+    success([latc, 'plan-tbset', guest, canonical, baseline,
+             '--translation-config', config], config_env)
+    for mode, expected in (
+        ('grant', None),
+        ('cancel', b'cancelled before release'),
+        ('invalid', b'cancelled before release'),
+        ('timeout', b'gate timed out'),
+        ('source', b'source changed before release'),
+        ('config', b'configuration changed before release'),
+        ('uncanonical', b'requires a canonical TB set sequence'),
+    ):
+        job = root / ('offline-' + mode)
+        job.mkdir(mode=0o700)
+        raw, canon, plan = [job / name for name in ('raw', 'canonical', 'plan')]
+        source = guest
+        if mode == 'source':
+            source = job / 'guest'
+            source.write_bytes(guest.read_bytes())
+        args = [latc, 'plan-offline-tbset', source, canon, plan, raw,
+                '--translation-config', config, '--gate-timeout-ms',
+                500 if mode == 'timeout' else 10000]
+        with subprocess.Popen([str(arg) for arg in args], env=config_env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as proc:
+            try:
+                assert select.select([proc.stdout], [], [], 15)[0], mode
+                count, = struct.unpack_from('<Q', raw_data, 48)
+                assert proc.stdout.readline() == b'static_tb_keys=%d\n' % count, mode
+                assert raw.read_bytes() == raw_data
+                assert not plan.exists() and not list(job.glob('plan.staging.*'))
+                if mode not in ('timeout', 'cancel'):
+                    canon.write_bytes(raw_data if mode == 'uncanonical' else canonical_data)
+                    if mode == 'source':
+                        source.write_bytes(source.read_bytes() + b'changed')
+                    if mode == 'config':
+                        config.write_bytes(other_config.read_bytes())
+                    proc.stdin.write(b'X' if mode == 'invalid' else b'G')
+                    proc.stdin.flush()
+                if mode != 'timeout':
+                    proc.stdin.close()
+                rc = proc.wait(timeout=15)
+                stderr = proc.stderr.read()
+                if expected is None:
+                    assert rc == 0, stderr
+                    assert sorted(p.name for p in plan.iterdir()) == sorted(
+                        p.name for p in baseline.iterdir())
+                    for reference in baseline.iterdir():
+                        assert (plan / reference.name).read_bytes() == reference.read_bytes()
+                else:
+                    assert rc == 1 and expected in stderr, stderr
+                    assert not plan.exists(), mode
+                assert not list(job.glob('plan.staging.*')), mode
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                config.write_bytes(original_config)
+
+
 def main():
     latc, guest, probe = [Path(path).resolve() for path in sys.argv[1:4]]
     env = {**os.environ, 'LATC_WRITE_PLAN_CFG': '0'}
@@ -33,6 +100,8 @@ def main():
         input_set = root / 'input.tbset'
         success([latc, 'emit-static-tbset', guest, '-o', input_set])
         data = input_set.read_bytes()
+        cfg_env = {**env, 'LATC_WRITE_PLAN_CFG': '1'}
+        check_offline_worker(latc, guest, probe, root, config, cfg_env, data)
         # Keep just the entry key so apply still has bounded/static work to do.
         elf = guest.read_bytes()
         entry, phoff = struct.unpack_from('<QQ', elf, 24)
@@ -43,7 +112,6 @@ def main():
         input_set.write_bytes(data[:48] + struct.pack('<QQQII', 1, 17, entry - base, 3, 0))
         plan, baseline = root / 'plan', root / 'baseline'
         args = [latc, 'plan-tbset', guest, input_set]
-        cfg_env = {**env, 'LATC_WRITE_PLAN_CFG': '1'}
         success(args + [baseline], env)
         success(args + [plan, '--translation-config', config], cfg_env)
         doc = configparser.ConfigParser()

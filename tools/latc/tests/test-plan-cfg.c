@@ -3,6 +3,7 @@
 #include "module-pack.h"
 #include "lat-translation-config.h"
 #include "latc-build-id.h"
+#include "latc-translation-capabilities.h"
 
 #include <assert.h>
 #include <glib.h>
@@ -64,6 +65,10 @@ int main(int argc, char **argv)
         GBytes *bytes = NULL;
         assert(!lat_translation_config_init(&config, LATC_BUILD_ID,
                                              LAT_CONFIG_ABI_X86_64, 1, NULL, 0));
+        config.compatibility_complete = true;
+        config.values[LAT_CONFIG_PARALLEL] = 1;
+        config.values[LAT_CONFIG_AVX512_SUPPORTED] = LATC_TRANSLATOR_AVX512_SUPPORTED;
+        if (!strcmp(argv[1], "make-other-config")) config.features[0] = 1;
         assert(!lat_translation_config_encode(&config, &bytes, NULL, 0));
         gsize size;
         const char *data = g_bytes_get_data(bytes, &size);

@@ -10,6 +10,13 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
                        bool static_input, size_t batch_size, size_t work_budget,
                        const char *config_path,
                        char *error, size_t error_size);
+/* Private compiler job. The owner stages canonical input before sending 'G'
+ * on stdin. EOF, invalid input or timeout never creates a plan. */
+int latc_tbplan_write_offline(const char *source, const char *input,
+                               const char *directory, const char *raw_output,
+                               size_t batch_size, size_t work_budget,
+                               const char *config_path, const uint8_t config_digest[32],
+                               int timeout_ms, char *error, size_t error_size);
 /* Prints safe relative shard names/modes only after validating the whole plan. */
 int latc_tbplan_list(const char *source, const char *directory,
                       char *error, size_t error_size);

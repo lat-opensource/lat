@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <glib.h>
 #include <linux/fs.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -147,10 +148,51 @@ static int save_shard(const char *directory, GKeyFile *manifest, size_t index,
     return result;
 }
 
-int latc_tbplan_write(const char *source, const char *input, const char *directory,
-                       bool static_input, size_t batch_size, size_t work_budget,
-                       const char *config_path,
-                       char *error, size_t error_size)
+typedef struct OfflinePlanGate {
+    const char *raw_output;
+    const uint8_t *config_digest;
+    int timeout_ms;
+} OfflinePlanGate;
+
+static int offline_plan_wait(const OfflinePlanGate *gate, const char *source,
+                             const CfgProgram *program, char *error, size_t error_size)
+{
+    int fd = open(gate->raw_output, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return fail(error, error_size, "cannot reserve offline raw TB set");
+    close(fd);
+    size_t written = 0;
+    if (latc_tbset_write_static(gate->raw_output, source, program, &written,
+                                error, error_size)) {
+        unlink(gate->raw_output);
+        return -1;
+    }
+    if (printf("static_tb_keys=%zu\n", written) < 0 || fflush(stdout))
+        return fail(error, error_size, "cannot report offline TB set readiness");
+
+    struct pollfd control = {.fd = STDIN_FILENO, .events = POLLIN};
+    gint64 deadline = g_get_monotonic_time() + 1000 * (gint64)gate->timeout_ms;
+    for (;;) {
+        gint64 remaining = deadline - g_get_monotonic_time();
+        if (remaining <= 0)
+            return fail(error, error_size, "offline plan gate timed out");
+        int ready = poll(&control, 1, (remaining + 999) / 1000);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || (control.revents & (POLLERR | POLLNVAL)))
+            return fail(error, error_size, "cannot wait on offline plan gate");
+        if (!ready) continue;
+        char command;
+        ssize_t count = read(control.fd, &command, 1);
+        if (count < 0 && errno == EINTR) continue;
+        if (count != 1 || command != 'G')
+            return fail(error, error_size, "offline plan cancelled before release");
+        return 0;
+    }
+}
+
+static int tbplan_write(const char *source, const char *input, const char *directory,
+                         bool static_input, size_t batch_size, size_t work_budget,
+                         const char *config_path, const OfflinePlanGate *offline,
+                         char *error, size_t error_size)
 {
     if (!batch_size || batch_size > LAT_AOT_V2_TBSET_RECORD_LIMIT || !work_budget)
         return fail(error, error_size, "invalid plan budget");
@@ -160,6 +202,8 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
     bool write_cfg = mode && !strcmp(mode, "1");
     if (write_cfg != (config_path != NULL))
         return fail(error, error_size, "plan CFG output requires a translation configuration");
+    if (offline && (!write_cfg || offline->timeout_ms <= 0))
+        return fail(error, error_size, "offline plan requires a configured gate");
     CfgProgram program = {0};
     CfgAnalyzeOptions options = {.resolve_jump_tables = true};
     LatTbKeySet requested = {0};
@@ -178,7 +222,14 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
     LatcPlanCfgInfo cfg_info = {0};
     bool made_directory = false;
     int result = -1;
-    if (write_cfg) {
+    if (offline) {
+        source_sha = file_sha(source, true);
+        if (!parse_sha(source_sha, cfg_identity.source)) {
+            fail(error, error_size, "cannot hash offline plan source");
+            goto out;
+        }
+    }
+    if (write_cfg && !offline) {
         input_sha = file_sha(input, false);
         if (!parse_sha(input_sha, cfg_identity.input_tbset)) {
             fail(error, error_size, "cannot hash original plan TB set");
@@ -190,9 +241,28 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
     gint64 cfg_start = latc_cfg_timing_start();
     if (cfg_analyze_elf(source, &options, &program, error, error_size)) goto out;
     gint64 cfg_us = latc_cfg_timing_elapsed(cfg_start);
+    if (offline) {
+        if (offline_plan_wait(offline, source, &program, error, error_size)) goto out;
+        g_autofree char *after = file_sha(source, true);
+        if (g_strcmp0(source_sha, after)) {
+            fail(error, error_size, "offline plan source changed before release");
+            goto out;
+        }
+        if (latc_plan_cfg_config_digest(config_path, cfg_identity.translation_config,
+                                        error, error_size)) goto out;
+        if (memcmp(cfg_identity.translation_config, offline->config_digest, 32)) {
+            fail(error, error_size, "offline translation configuration changed before release");
+            goto out;
+        }
+        input_sha = file_sha(input, false);
+        if (!parse_sha(input_sha, cfg_identity.input_tbset)) {
+            fail(error, error_size, "cannot hash canonical offline TB set");
+            goto out;
+        }
+    }
     if (write_cfg) {
         gint64 artifact_start = latc_cfg_timing_start();
-        source_sha = file_sha(source, true);
+        if (!source_sha) source_sha = file_sha(source, true);
         if (!parse_sha(source_sha, cfg_identity.source)) {
             fail(error, error_size, "cannot hash plan source");
             goto out;
@@ -220,6 +290,10 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
     if (latc_tbset_prepare_discovery(input, source, &program, static_input,
                                       digest, error, error_size) ||
         lat_tb_key_set_read_file(input, digest, &requested, error, error_size)) goto out;
+    if (offline && !requested.sequence) {
+        fail(error, error_size, "offline plan requires a canonical TB set sequence");
+        goto out;
+    }
     if (!source_sha) source_sha = file_sha(source, true);
     if (!source_sha) { fail(error, error_size, "cannot hash plan source"); goto out; }
     for (unsigned i = 0; i < 32; i++) {
@@ -370,6 +444,25 @@ out:
     g_key_file_free(manifest);
     g_checksum_free(sum);
     return result;
+}
+
+int latc_tbplan_write(const char *source, const char *input, const char *directory,
+                       bool static_input, size_t batch_size, size_t work_budget,
+                       const char *config_path, char *error, size_t error_size)
+{
+    return tbplan_write(source, input, directory, static_input, batch_size,
+                         work_budget, config_path, NULL, error, error_size);
+}
+
+int latc_tbplan_write_offline(const char *source, const char *input,
+                               const char *directory, const char *raw_output,
+                               size_t batch_size, size_t work_budget,
+                               const char *config_path, const uint8_t config_digest[32],
+                               int timeout_ms, char *error, size_t error_size)
+{
+    OfflinePlanGate gate = {raw_output, config_digest, timeout_ms};
+    return tbplan_write(source, input, directory, false, batch_size,
+                         work_budget, config_path, &gate, error, error_size);
 }
 
 static bool private_file(const char *path)

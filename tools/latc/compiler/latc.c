@@ -65,6 +65,9 @@ static void usage(const char *name)
     fprintf(stderr, "  %s plan-tbset X86_ELF TBSET DIRECTORY"
                     " [--static] [--batch-size N] [--work-budget N]"
                     " [--translation-config FILE]\n", name);
+    fprintf(stderr, "  %s plan-offline-tbset X86_ELF TBSET DIRECTORY RAW_TBSET"
+                    " --translation-config FILE --gate-timeout-ms N"
+                    " [--batch-size N] [--work-budget N]\n", name);
     fprintf(stderr, "  %s list-tbplan X86_ELF DIRECTORY\n", name);
     fprintf(stderr, "  %s validate-tbplan-module X86_ELF DIRECTORY MODULE\n", name);
     fprintf(stderr, "  %s validate-module-replacement OLD_MODULE NEW_MODULE\n",
@@ -553,26 +556,30 @@ static int analyze(const char *path, int json)
     return 0;
 }
 
+static int read_static_tbset_config(const char *path, uint8_t *digest,
+                                    char *error, size_t error_size)
+{
+    LatTranslationConfig config;
+    if (latc_read_translation_config(path, &config, error, error_size)) return -1;
+    /* AVX-512 is build-bound; optimization switches do not disable opcodes. */
+    if (!config.compatibility_complete || config.values[LAT_CONFIG_LEGACY_AOT] ||
+        config.values[LAT_CONFIG_PARALLEL] != 1 ||
+        config.values[LAT_CONFIG_AVX512_SUPPORTED] != LATC_TRANSLATOR_AVX512_SUPPORTED) {
+        snprintf(error, error_size, "incompatible effective configuration for static TBSET");
+        return -1;
+    }
+    return digest ? lat_translation_config_digest(&config, digest, error, error_size) : 0;
+}
+
 static int emit_static_tbset(const char *input, const char *output,
                              const char *config_path)
 {
     CfgProgram program;
     CfgAnalyzeOptions options = { .resolve_jump_tables = true };
     char error[256] = {0};
-    if (config_path) {
-        LatTranslationConfig config;
-        if (latc_read_translation_config(config_path, &config, error, sizeof(error))) {
-            fprintf(stderr, "latc: %s\n", error);
-            return 1;
-        }
-        /* AVX-512 is the only ISA exclusion in the static TBSET writer.
-         * It is build-bound; optimization switches do not disable opcodes. */
-        if (!config.compatibility_complete || config.values[LAT_CONFIG_LEGACY_AOT] ||
-            config.values[LAT_CONFIG_PARALLEL] != 1 ||
-            config.values[LAT_CONFIG_AVX512_SUPPORTED] != LATC_TRANSLATOR_AVX512_SUPPORTED) {
-            fprintf(stderr, "latc: incompatible effective configuration for static TBSET\n");
-            return 1;
-        }
+    if (config_path && read_static_tbset_config(config_path, NULL, error, sizeof(error))) {
+        fprintf(stderr, "latc: %s\n", error);
+        return 1;
     }
     if (cfg_analyze_elf(input, &options, &program, error, sizeof(error))) {
         fprintf(stderr, "latc: %s\n", error[0] ? error : "analysis failed");
@@ -601,16 +608,27 @@ int main(int argc, char **argv)
         usage(argv[0]);
         return 2;
     }
-    if (!strcmp(argv[1], "plan-tbset")) {
-        if (argc < 5) { usage(argv[0]); return 2; }
+    bool offline_plan = !strcmp(argv[1], "plan-offline-tbset");
+    if (offline_plan || !strcmp(argv[1], "plan-tbset")) {
+        int option_start = offline_plan ? 6 : 5;
+        if (argc < option_start) { usage(argv[0]); return 2; }
         bool static_input = false;
         const char *config_path = NULL;
         size_t batch = 65536, work = 20000;
-        for (int i = 5; i < argc; i++) {
-            if (!strcmp(argv[i], "--static")) static_input = true;
+        int gate_timeout_ms = 0;
+        for (int i = option_start; i < argc; i++) {
+            if (!offline_plan && !strcmp(argv[i], "--static")) static_input = true;
             else if (!strcmp(argv[i], "--translation-config") &&
                      i + 1 < argc && !config_path) config_path = argv[++i];
-            else if ((!strcmp(argv[i], "--batch-size") ||
+            else if (offline_plan && !strcmp(argv[i], "--gate-timeout-ms") &&
+                     i + 1 < argc && !gate_timeout_ms) {
+                char *end;
+                const char *text = argv[++i];
+                errno = 0;
+                long value = strtol(text, &end, 10);
+                if (errno || *end || value <= 0 || value > INT_MAX) return 2;
+                gate_timeout_ms = value;
+            } else if ((!strcmp(argv[i], "--batch-size") ||
                       !strcmp(argv[i], "--work-budget")) && i + 1 < argc) {
                 bool is_batch = !strcmp(argv[i], "--batch-size");
                 char *end;
@@ -623,8 +641,19 @@ int main(int argc, char **argv)
             } else { usage(argv[0]); return 2; }
         }
         char error[256] = {0};
-        if (latc_tbplan_write(argv[2], argv[3], argv[4], static_input, batch, work,
-                              config_path, error, sizeof(error))) {
+        int result;
+        if (offline_plan) {
+            if (!config_path || !gate_timeout_ms) { usage(argv[0]); return 2; }
+            uint8_t config_digest[32];
+            result = read_static_tbset_config(config_path, config_digest, error, sizeof(error));
+            if (!result)
+                result = latc_tbplan_write_offline(argv[2], argv[3], argv[4], argv[5],
+                    batch, work, config_path, config_digest, gate_timeout_ms, error, sizeof(error));
+        } else {
+            result = latc_tbplan_write(argv[2], argv[3], argv[4], static_input,
+                                       batch, work, config_path, error, sizeof(error));
+        }
+        if (result) {
             fprintf(stderr, "latc: %s\n", error);
             return 1;
         }
