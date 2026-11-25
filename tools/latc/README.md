@@ -677,14 +677,15 @@ Set `LATCD_EXPERIMENT_SEALED_STAGE1=0` on the daemon (or
 `LATC_EXPERIMENT_SEALED_STAGE1=0` on a direct compiler invocation) to use the
 file-backed Stage1 path instead. Neither setting changes the cache policy.
 
-Set `LATCD_SINGLE_GEN_DIRECT_PACK=1` on the daemon to opt into packing a
-planned single-generation module directly from its sealed Stage1 native
-shards. The experiment skips every intermediate native merge and the final
-complete native image; it uses the existing module linker, coverage checks,
-and `.current` commit point. It is off by default. Jobs without sealed Stage1
-and base CFG reuse, jobs using native base/output, and plans with more than
-1,023 shards retain the ordinary path. A direct-pack failure fails the job;
-it cannot publish a partial module.
+Planned single-generation jobs with sealed Stage1 and reusable base CFG pack
+their module directly from native shards by default. This skips every
+intermediate native merge and the final complete native image. Linking,
+coverage checks, and the `.current` commit point are unchanged. Set
+`LATCD_SINGLE_GEN_DIRECT_PACK=0` on the daemon (or
+`LATC_SINGLE_GEN_DIRECT_PACK=0` on a direct compiler invocation) to use the
+ordinary path. Jobs without sealed Stage1 or base CFG reuse, jobs using native
+base/output, and plans with more than 1,023 shards also retain the ordinary
+path. A direct-pack failure fails the job without publishing a partial module.
 
 For planned compiles, `shard_compile_ms` includes shard translation and native
 export; `shard_merge_ms` measures the intermediate merges in the shard loop.

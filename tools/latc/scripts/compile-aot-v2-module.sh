@@ -69,7 +69,7 @@ if [ "$reuse_cfg" = 1 ] && [ "$write_cfg" != 1 ]; then
 fi
 export LATC_REUSE_PLAN_CFG=$reuse_cfg LATC_WRITE_PLAN_CFG=$write_cfg
 
-direct_pack=${LATC_SINGLE_GEN_DIRECT_PACK:-0}
+direct_pack=${LATC_SINGLE_GEN_DIRECT_PACK:-1}
 case "$direct_pack" in
     0|1) ;;
     *) echo 'latc: invalid LATC_SINGLE_GEN_DIRECT_PACK' >&2; exit 2 ;;

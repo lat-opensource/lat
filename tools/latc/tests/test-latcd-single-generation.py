@@ -188,7 +188,7 @@ def main():
     interrupted = work / "interrupted"
     failpoint = work / "fail-after-rename"
     failpoint.touch()
-    with serve("interrupted", interrupted, LATCD_SINGLE_GEN_DIRECT_PACK="1",
+    with serve("interrupted", interrupted,
                LATCD_TEST_FAIL_AFTER_SINGLE_CURRENT_RENAME=str(failpoint)):
         run("interrupted-cold", [runner, guest], guest_env(interrupted))
         flush("interrupted-flush", ok=False)
@@ -216,7 +216,7 @@ def main():
                   "--latc", latc, "--jobs", "1", "--translation-config"]
     invalid = work / "invalid.bin"
     invalid.write_bytes(effective.read_bytes()[:-1])
-    with serve("offline", offline):
+    with serve("offline", offline, LATCD_SINGLE_GEN_DIRECT_PACK="0"):
         run("offline-invalid", precompile + [invalid, "/" + guest.name], env, ok=False)
         assert not current(offline).exists()
         out = run("offline-precompile", precompile + [effective, "/" + guest.name], env)
@@ -232,7 +232,7 @@ def main():
     assert result.stdout == jit and b"module=registered" in result.stderr
     assert b"direct pack shards=" not in (work / "offline.daemon.log").read_bytes()
 
-    direct_options = {"LATCD_SINGLE_GEN_DIRECT_PACK": "1", "LATC_TBPLAN_BATCH_SIZE": "1"}
+    direct_options = {"LATC_TBPLAN_BATCH_SIZE": "1"}
     direct = work / "direct"
     with serve("direct", direct, **direct_options):
         out = run("direct-precompile", precompile + [effective, "/" + guest.name], env)
@@ -275,17 +275,18 @@ def main():
                    "LATC_TBPLAN_BATCH_SIZE": "1", "LATC_SINGLE_GEN_CONFIG_VERIFY": str(effective),
                    "LATC_SINGLE_GEN_PUBLISH_REQUESTS": str(static)}
     modules = []
-    for flag in ("0", "1"):
-        target = work / f"compare-{flag}" / "module.so"
+    for label, options in (("disabled", {"LATC_SINGLE_GEN_DIRECT_PACK": "0"}),
+                           ("default", {})):
+        target = work / f"compare-{label}" / "module.so"
         target.parent.mkdir()
-        compiled = run(f"direct-compare-{flag}",
+        compiled = run(f"direct-compare-{label}",
                        [compile_script, latc, runner, guest, runtime, target, static],
-                       {**compile_env, "LATC_SINGLE_GEN_DIRECT_PACK": flag})
-        assert (b"direct pack shards=" in compiled.stderr) == (flag == "1")
+                       {**compile_env, **options})
+        assert (b"direct pack shards=" in compiled.stderr) == (label == "default")
         modules.append(target.read_bytes())
     assert modules[0] == modules[1]
     rejected = run("direct-corrupt", [compile_script, shim, runner, guest, runtime, broken, static],
-                   {**compile_env, "LATC_SINGLE_GEN_DIRECT_PACK": "1"}, ok=False)
+                   compile_env, ok=False)
     assert b"native image is truncated" in rejected.stderr, rejected.stderr
     assert not broken.exists() and not list(isolated.iterdir())
 
