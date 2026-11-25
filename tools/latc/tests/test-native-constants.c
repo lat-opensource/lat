@@ -44,9 +44,56 @@ static size_t fixture(unsigned char *data)
     return h->tu_table_offset + sizeof(*tu);
 }
 
+static void check_object_boundaries(void)
+{
+    unsigned char data[8192];
+    size_t size = fixture(data);
+    LatNativeImageHeaderV2 *h = (void *)data;
+    LatNativeTbV1 *tb = (void *)(data + h->tb_table_offset);
+    LatNativeRelocationV1 *rel = (void *)(data + h->relocation_offset);
+    LatNativeTuV1 *tu = (void *)(data + h->tu_table_offset);
+    char error[256] = {0};
+
+    /* Adjacent objects are valid, including references in reverse order. */
+    rel[0].data_object_offset = 160;
+    rel[0].data_object_size = 32;
+    rel[0].addend = 160;
+    rel[0].reserved = 32;
+    rel[1].data_object_size = 32;
+    rel[1].addend = 128;
+    rel[1].reserved = 32;
+    tu->code_size = tu->search_offset = 128;
+    assert(!lat_native_image_validate(data, size, error, sizeof(error)));
+    tu->code_size++;
+    assert(lat_native_image_validate(data, size, error, sizeof(error)));
+    assert(strstr(error, "overlaps TU code"));
+
+    /* A patch may touch the boundary but must not cross it. */
+    size = fixture(data);
+    rel[1] = (LatNativeRelocationV1){
+        .kind = LAT_NATIVE_RELOC_GUEST_ADDRESS, .code_offset = 124, .slots = 1,
+    };
+    assert(!lat_native_image_validate(data, size, error, sizeof(error)));
+    rel[1].code_offset++;
+    assert(lat_native_image_validate(data, size, error, sizeof(error)));
+    assert(strstr(error, "overlaps a patch window"));
+
+    /* Without TUs, check the TB bounds independently of patch windows. */
+    fixture(data);
+    h->tu_count = 0;
+    size = h->tu_table_offset;
+    tb->code_offset = 124;
+    tb->code_size = 4;
+    assert(!lat_native_image_validate(data, size, error, sizeof(error)));
+    tb->code_size++;
+    assert(lat_native_image_validate(data, size, error, sizeof(error)));
+    assert(strstr(error, "overlaps TB code"));
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 4);
+    check_object_boundaries();
     unsigned char data[8192];
     size_t size = fixture(data);
     char error[256] = {0};

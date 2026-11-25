@@ -155,6 +155,117 @@ static int validate_pe_guest(const LatNativeImageHeaderV2 *header,
     return 0;
 }
 
+typedef struct NativeObjectRange {
+    uint64_t begin;
+    uint64_t end;
+    uint32_t alignment;
+    uint32_t flags;
+} NativeObjectRange;
+
+static int compare_object_range(const void *left, const void *right)
+{
+    const NativeObjectRange *a = left;
+    const NativeObjectRange *b = right;
+    return (a->begin > b->begin) - (a->begin < b->begin);
+}
+
+static bool object_ranges_overlap(const NativeObjectRange *ranges,
+                                  size_t count, uint64_t begin, uint64_t end)
+{
+    if (end <= ranges[0].begin || begin >= ranges[count - 1].end) {
+        return false;
+    }
+    size_t left = 0;
+    size_t right = count;
+    while (left < right) {
+        size_t middle = left + (right - left) / 2;
+        if (ranges[middle].end <= begin) {
+            left = middle + 1;
+        } else {
+            right = middle;
+        }
+    }
+    return left < count && ranges[left].begin < end;
+}
+
+static int validate_constant_objects(const LatNativeImageHeaderV2 *header,
+                                     const LatNativeTbV1 *tbs,
+                                     const LatNativeTuV1 *tus,
+                                     const LatNativeRelocationV1 *relocations,
+                                     uint64_t first_reference, size_t references,
+                                     char *error, size_t error_size)
+{
+    NativeObjectRange *ranges = malloc(references * sizeof(*ranges));
+    if (!ranges) {
+        return invalid(error, error_size, "cannot allocate native constant objects");
+    }
+    size_t count = 0;
+    for (uint64_t i = first_reference; i < header->relocation_count; i++) {
+        const LatNativeRelocationV1 *rel = &relocations[i];
+        if (rel->kind == LAT_NATIVE_RELOC_IMAGE_DATA) {
+            ranges[count++] = (NativeObjectRange){
+                .begin = rel->data_object_offset,
+                .end = rel->data_object_offset + rel->data_object_size,
+                .alignment = rel->data_object_alignment,
+                .flags = rel->data_object_flags,
+            };
+        }
+    }
+    qsort(ranges, count, sizeof(*ranges), compare_object_range);
+
+    const char *reason = NULL;
+    size_t unique = 1;
+    for (size_t i = 1; i < count; i++) {
+        NativeObjectRange *prev = &ranges[unique - 1];
+        const NativeObjectRange *next = &ranges[i];
+        if (next->begin >= prev->end) {
+            ranges[unique++] = *next;
+        } else if (next->begin != prev->begin || next->end != prev->end ||
+                   next->alignment != prev->alignment || next->flags != prev->flags) {
+            reason = "conflicting native constant objects";
+            goto out;
+        }
+    }
+
+    /* Keep aliases legal, but check each patch and code range only once. */
+    for (uint64_t i = 0; i < header->relocation_count; i++) {
+        const LatNativeRelocationV1 *rel = &relocations[i];
+        if (object_ranges_overlap(ranges, unique, rel->code_offset,
+                                  rel->code_offset + rel->slots * 4)) {
+            reason = "native data relocation overlaps a patch window";
+            goto out;
+        }
+    }
+    for (uint64_t i = 0; i < header->tb_count; i++) {
+        if (object_ranges_overlap(ranges, unique, tbs[i].code_offset,
+                                  tbs[i].code_offset + tbs[i].code_size)) {
+            reason = "native data relocation overlaps TB code";
+            goto out;
+        }
+    }
+    /* TU validation already established sorted, disjoint ranges. */
+    uint64_t tu = 0;
+    for (size_t i = 0; i < unique; i++) {
+        uint64_t right = header->tu_count;
+        while (tu < right) {
+            uint64_t middle = tu + (right - tu) / 2;
+            if (tus[middle].code_offset + tus[middle].code_size <= ranges[i].begin) {
+                tu = middle + 1;
+            } else {
+                right = middle;
+            }
+        }
+        if (tu < header->tu_count && tus[tu].code_offset < ranges[i].end) {
+            reason = "native data relocation overlaps TU code";
+            goto out;
+        }
+    }
+
+out:
+    free(ranges);
+    return reason ? invalid(error, error_size, "%s", reason) : 0;
+}
+
 static int validate_image(const void *data, size_t size, const PrivateGuest *guest,
                           char *error, size_t error_size)
 {
@@ -450,6 +561,8 @@ static int validate_image(const void *data, size_t size, const PrivateGuest *gue
 
     relocations = (const void *)((const unsigned char *)data +
                                  header->relocation_offset);
+    uint64_t first_object_reference = 0;
+    size_t object_references = 0;
     for (uint64_t i = 0; i < header->relocation_count; i++) {
         if (relocations[i].kind != LAT_NATIVE_RELOC_IMAGE_DATA &&
             (relocations[i].data_object_offset || relocations[i].data_object_size ||
@@ -490,7 +603,6 @@ static int validate_image(const void *data, size_t size, const PrivateGuest *gue
         }
         if (relocations[i].kind == LAT_NATIVE_RELOC_IMAGE_DATA) {
             const LatNativeRelocationV1 *relocation = &relocations[i];
-            uint64_t offset = relocation->data_object_offset;
             uint32_t words[3] = {0};
             if (relocation->slots < 2 || relocation->slots > 3 ||
                 relocation->target || relocation->physical_target_plus_one ||
@@ -499,42 +611,8 @@ static int validate_image(const void *data, size_t size, const PrivateGuest *gue
                                "native data relocation %llu has an invalid range",
                                (unsigned long long)i);
             }
-            uint64_t end = offset + relocation->data_object_size;
-            for (uint64_t j = 0; j < header->relocation_count; j++) {
-                const LatNativeRelocationV1 *patch = &relocations[j];
-                if (patch->kind == LAT_NATIVE_RELOC_IMAGE_DATA &&
-                    !lat_native_data_object_valid(patch, header->code_size)) {
-                    return invalid(error, error_size, "invalid native constant object");
-                }
-                if (patch->kind == LAT_NATIVE_RELOC_IMAGE_DATA &&
-                    patch->data_object_offset < end &&
-                    offset < patch->data_object_offset + patch->data_object_size &&
-                    (patch->data_object_offset != offset ||
-                     patch->data_object_size != relocation->data_object_size ||
-                     patch->data_object_alignment != relocation->data_object_alignment ||
-                     patch->data_object_flags != relocation->data_object_flags)) {
-                    return invalid(error, error_size, "conflicting native constant objects");
-                }
-                if (patch->code_offset < end &&
-                    (patch->code_offset >= offset ||
-                     (uint64_t)patch->slots * 4 > offset - patch->code_offset)) {
-                    return invalid(error, error_size,
-                                   "native data relocation overlaps a patch window");
-                }
-            }
-            for (uint64_t j = 0; j < header->tb_count; j++) {
-                if (offset < tbs[j].code_offset + tbs[j].code_size &&
-                    tbs[j].code_offset < end) {
-                    return invalid(error, error_size,
-                                   "native data relocation overlaps TB code");
-                }
-            }
-            for (uint64_t j = 0; j < header->tu_count; j++) {
-                if (offset < tus[j].code_offset + tus[j].code_size &&
-                    tus[j].code_offset < end) {
-                    return invalid(error, error_size,
-                                   "native data relocation overlaps TU code");
-                }
+            if (!object_references++) {
+                first_object_reference = i;
             }
             memcpy(words, (const unsigned char *)data + header->code_offset +
                    relocation->code_offset, relocation->slots * 4);
@@ -568,6 +646,13 @@ static int validate_image(const void *data, size_t size, const PrivateGuest *gue
                            "native relocation %llu targets a missing TB",
                            (unsigned long long)i);
         }
+    }
+
+    if (object_references &&
+        validate_constant_objects(header, tbs, tus, relocations,
+                                  first_object_reference, object_references,
+                                  error, error_size)) {
+        return -1;
     }
 
     pc_maps = (const void *)((const unsigned char *)data +
