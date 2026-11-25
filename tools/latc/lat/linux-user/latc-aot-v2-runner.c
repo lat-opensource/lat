@@ -285,6 +285,8 @@ static _Atomic uint64_t pe_patch_dispatches;
 static _Atomic uint64_t pe_source_hashes;
 static _Atomic uint64_t pe_source_hash_bytes;
 static _Atomic uint64_t pe_source_hash_reuses;
+static _Atomic uint64_t pe_source_identity_hits;
+static _Atomic uint64_t native_module_identity_hits;
 static _Atomic uint64_t pe_source_header_rejects;
 static _Atomic uint64_t traced_dispatch_misses;
 static _Atomic int dispatch_miss_tracking = -1;
@@ -849,9 +851,12 @@ static bool cached_disable_exec;
 static bool cached_trace_jit_generated;
 static bool cached_disable_jrra_stack;
 static bool cached_trace_lookup;
+static bool trusted_cache_identities;
 
 void latc_aot_v2_consume_environment(void)
 {
+    trusted_cache_identities = lat_aot_read_only() &&
+        g_strcmp0(getenv("LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES"), "1") == 0;
     cached_disable_jrra_stack = getenv("LATX_AOT_V2_DISABLE_JRRA_STACK") != NULL;
     if (cached_disable_jrra_stack) {
         option_jr_ra_stack = 0;
@@ -1119,6 +1124,8 @@ void latc_aot_v2_fork_end(CPUState *cpu, bool child)
     atomic_store_explicit(&pe_source_hashes, 0, memory_order_relaxed);
     atomic_store_explicit(&pe_source_hash_bytes, 0, memory_order_relaxed);
     atomic_store_explicit(&pe_source_hash_reuses, 0, memory_order_relaxed);
+    atomic_store_explicit(&pe_source_identity_hits, 0, memory_order_relaxed);
+    atomic_store_explicit(&native_module_identity_hits, 0, memory_order_relaxed);
     atomic_store_explicit(&pe_source_header_rejects, 0, memory_order_relaxed);
     submission_thread_started = false;
     memset(&key_retry, 0, sizeof(key_retry));
@@ -1401,6 +1408,14 @@ void latc_aot_v2_report_stats(void)
                 (long)getpid(), pe_hashes,
                 atomic_load_explicit(&pe_source_hash_bytes, memory_order_relaxed),
                 pe_reuses, pe_rejects);
+    }
+    if (trusted_cache_identities) {
+        fprintf(stderr, "latx: AOT v2 trusted PE source identity hits pid=%ld count=%" PRIu64 "\n",
+                (long)getpid(), atomic_load_explicit(&pe_source_identity_hits,
+                                                    memory_order_relaxed));
+        fprintf(stderr, "latx: AOT v2 trusted native module identity hits pid=%ld count=%" PRIu64 "\n",
+                (long)getpid(), atomic_load_explicit(&native_module_identity_hits,
+                                                    memory_order_relaxed));
     }
     if (key_bitmap_enabled) {
         fprintf(stderr, "latx: AOT v2 bitmap stats pid=%d new_keys=%llu\n", getpid(),
@@ -3210,6 +3225,21 @@ static bool reuse_pe_mapping_digest(const struct stat *file_stat,
     return found;
 }
 
+static bool trusted_pe_digest(const char *cache, const struct stat *st,
+                              uint8_t digest[32])
+{
+    if (!single_config_ready || !lat_guest_cached_digest_v2(cache, st, false, digest)) {
+        return false;
+    }
+    int dir = open(cache, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir < 0) return false;
+    LatSingleCurrent current;
+    bool found = !lat_single_current_read(dir, digest, &current) &&
+        !memcmp(current.config_sha256, single_config_digest, sizeof(single_config_digest));
+    close(dir);
+    return found;
+}
+
 static void note_pe_image(int fd, uint64_t guest_start,
                           uint64_t mapping_size, uint64_t file_offset,
                           bool image_view)
@@ -3237,11 +3267,18 @@ static void note_pe_image(int fd, uint64_t guest_start,
         bool reused = reuse_pe_mapping_digest(&file_stat, guest_start,
                                               mapping_size, file_offset,
                                               image_view, digest);
+        bool identity_hit = !reused && trusted_cache_identities &&
+            file_stat.st_uid == geteuid() && file_stat.st_nlink == 1 &&
+            !(file_stat.st_mode & 0222) &&
+            trusted_pe_digest(lat_aot_cache_path(), &file_stat, digest);
         inspected = lat_guest_pe_identify_v2(fd, &file_stat,
-                                              reused ? digest : NULL, &info,
+                                              (reused || identity_hit) ? digest : NULL,
+                                              &info,
                                               error, sizeof(error));
         if (!inspected && reused) {
             atomic_fetch_add_explicit(&pe_source_hash_reuses, 1, memory_order_relaxed);
+        } else if (!inspected && identity_hit) {
+            atomic_fetch_add_explicit(&pe_source_identity_hits, 1, memory_order_relaxed);
         } else if (!inspected) {
             atomic_fetch_add_explicit(&pe_source_hashes, 1, memory_order_relaxed);
             atomic_fetch_add_explicit(&pe_source_hash_bytes, file_stat.st_size,
@@ -4372,13 +4409,36 @@ static int load_single_module(const char *cache, const uint8_t source_sha256[32]
     digest_bytes(LATC_BUILD_ID, strlen(LATC_BUILD_ID), expected.codegen_id);
     LatAotModuleInfoV2 metadata;
     LatTbKeySet requests = {0};
-    if (lat_aot_v2_module_inspect_single_fd(fd, &expected, current.module_sha256,
-            current.config_sha256, current.sequence, &metadata, &requests,
-            error, error_size)) {
+    struct stat module_before;
+    uint8_t cached_digest[32];
+    bool identity_hit = trusted_cache_identities &&
+        !fstat(fd, &module_before) &&
+        lat_guest_cached_digest_v2(cache, &module_before, true, cached_digest) &&
+        !memcmp(cached_digest, current.module_sha256, sizeof(cached_digest));
+    if (identity_hit) {
+        result = lat_aot_v2_module_inspect_single_preverified_fd(fd, &expected,
+            current.module_sha256, cached_digest, current.config_sha256,
+            current.sequence, &metadata, &requests, error, error_size);
+    } else {
+        result = lat_aot_v2_module_inspect_single_fd(fd, &expected,
+            current.module_sha256, current.config_sha256, current.sequence,
+            &metadata, &requests, error, error_size);
+    }
+    if (result) {
         close(fd);
         return -1;
     }
     lat_tb_key_set_destroy(&requests);
+    if (identity_hit) {
+        struct stat module_after;
+        if (fstat(fd, &module_after) ||
+            !lat_guest_pe_same_file_v2(&module_before, &module_after)) {
+            close(fd);
+            snprintf(error, error_size, "preverified native module changed during inspection");
+            errno = ESTALE;
+            return -1;
+        }
+    }
     LatAotV2RuntimeModule *module = g_new0(LatAotV2RuntimeModule, 1);
     if (lat_aot_v2_module_open_fd(fd, &expected, &module->loaded, error, error_size)) {
         g_free(module);
@@ -4406,6 +4466,9 @@ static int load_single_module(const char *cache, const uint8_t source_sha256[32]
     module->path = g_build_filename(cache, current.module, NULL);
     module->next = runtime_modules;
     runtime_modules = module;
+    if (identity_hit) {
+        atomic_fetch_add_explicit(&native_module_identity_hits, 1, memory_order_relaxed);
+    }
     return 1;
 }
 

@@ -914,17 +914,14 @@ static int hash_source(int source_fd, uint64_t max_input, uint8_t digest[32],
     return 0;
 }
 
-static void publish_source_identity(const LatcdConfig *config,
-                                    const struct stat *status,
-                                    const uint8_t digest[32])
+static bool native_identity_enabled(void)
 {
-    char error[128];
-    char *directory = g_build_filename(config->cache_dir, ".identities", NULL);
-    if (ensure_private_directory(directory, error, sizeof(error))) {
-        g_free(directory);
-        return;
-    }
-    char *name = g_strdup_printf(
+    return g_strcmp0(getenv("LATCD_TRUSTED_CACHE_IDENTITIES"), "1") == 0;
+}
+
+static char *file_identity_name(const struct stat *status)
+{
+    return g_strdup_printf(
         "%llx-%llx-%llx-%llx-%lx-%llx-%lx.sha256",
         (unsigned long long)status->st_dev,
         (unsigned long long)status->st_ino,
@@ -933,8 +930,23 @@ static void publish_source_identity(const LatcdConfig *config,
         (unsigned long)status->st_mtim.tv_nsec,
         (unsigned long long)status->st_ctim.tv_sec,
         (unsigned long)status->st_ctim.tv_nsec);
+}
+
+static bool publish_file_identity(const LatcdConfig *config, bool native_module,
+                                  const struct stat *status,
+                                  const uint8_t digest[32])
+{
+    char error[128];
+    char *directory = g_build_filename(config->cache_dir,
+        native_module ? ".native-identities" : ".identities", NULL);
+    if (ensure_private_directory(directory, error, sizeof(error))) {
+        g_free(directory);
+        return false;
+    }
+    char *name = file_identity_name(status);
     char *final = g_build_filename(directory, name, NULL);
     char *temporary = g_strdup_printf("%s.tmp.%ld", final, (long)getpid());
+    bool published = false;
     int fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC |
                   O_NOFOLLOW, 0600);
     if (fd >= 0) {
@@ -949,7 +961,7 @@ static void publish_source_identity(const LatcdConfig *config,
             close(fd);
             fd = -1;
             if (!rename(temporary, final)) {
-                sync_directory(directory, error, sizeof(error));
+                published = !sync_directory(directory, error, sizeof(error));
             }
         }
         if (fd >= 0) close(fd);
@@ -959,6 +971,64 @@ static void publish_source_identity(const LatcdConfig *config,
     g_free(final);
     g_free(name);
     g_free(directory);
+    return published;
+}
+
+static int open_native_identity_directory(const LatcdConfig *config)
+{
+    g_autofree char *path = g_build_filename(config->cache_dir, ".native-identities", NULL);
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) || st.st_uid != geteuid() || (st.st_mode & 0077)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static bool file_identity_matches(int dir, const char *name, const uint8_t digest[32])
+{
+    int fd = openat(dir, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st;
+    char expected[65], actual[65];
+    digest_hex(digest, expected);
+    expected[64] = '\n';
+    bool matches = !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+        st.st_uid == geteuid() && !(st.st_mode & 0077) && st.st_nlink == 1 &&
+        st.st_size == (off_t)sizeof(actual) &&
+        read(fd, actual, sizeof(actual)) == (ssize_t)sizeof(actual) &&
+        !memcmp(actual, expected, sizeof(actual));
+    close(fd);
+    return matches;
+}
+
+static void backfill_native_identity(const LatcdConfig *config, const struct stat *before,
+                                     int fd, const uint8_t digest[32])
+{
+    struct stat after;
+    if (fstat(fd, &after) || !metadata_equal(before, &after)) return;
+    int dir = open_native_identity_directory(config);
+    bool present = false;
+    if (dir >= 0) {
+        g_autofree char *name = file_identity_name(&after);
+        present = file_identity_matches(dir, name, digest);
+        close(dir);
+    }
+    if (!present) publish_file_identity(config, true, &after, digest);
+}
+
+static void retire_native_identity(const LatcdConfig *config, const struct stat *identity,
+                                    const uint8_t digest[32])
+{
+    int dir = open_native_identity_directory(config);
+    if (dir < 0) return;
+    g_autofree char *name = file_identity_name(identity);
+    if (file_identity_matches(dir, name, digest) && !unlinkat(dir, name, 0)) {
+        fsync(dir);
+    }
+    close(dir);
 }
 
 static int journal_build_id(uint8_t build[32]);
@@ -2789,6 +2859,8 @@ static int evict_single_cache_entry(const LatcdConfig *config, const LatcdCacheE
         fd = lat_single_current_open_module(dir, entry->source_digest, &actual);
     }
     bool valid = fd >= 0 && inspect_cached_single(fd, entry->source_digest, &actual);
+    struct stat identity;
+    bool have_identity = valid && !fstat(fd, &identity);
     if (fd >= 0) close(fd);
     close(dir);
     if (!valid) return 1;
@@ -2812,6 +2884,7 @@ static int evict_single_cache_entry(const LatcdConfig *config, const LatcdCacheE
     g_array_append_val(evictions, eviction);
     if (sync_directory(config->cache_dir, error, error_size)) return -1;
     if (single_publish_failpoint("LATCD_TEST_CRASH_AFTER_SINGLE_EVICT_CURRENT")) _exit(89);
+    if (have_identity) retire_native_identity(config, &identity, actual.module_sha256);
     if (unlink(entry->module_path) || sync_directory(config->cache_dir, error, error_size) ||
         unlink(record) || sync_directory(temporary, error, error_size)) {
         if (!error[0]) fail(error, error_size, "cannot finish eviction: %s", strerror(errno));
@@ -3816,6 +3889,9 @@ static int commit_single_module(const LatcdConfig *config, const char *temporary
         fail(error, error_size, "cannot protect single-generation candidate");
         return LATCD_STATUS_IO_ERROR;
     }
+    bool want_identity = native_identity_enabled();
+    struct stat identity_before, identity_verified;
+    bool stable_identity = want_identity && !fstat(fd, &identity_before);
     LatTbKeySet embedded = {0};
     LatAotModuleInfoV2 info;
     bool exact = !lat_aot_v2_module_inspect_single_candidate_fd(fd, &expected,
@@ -3828,6 +3904,8 @@ static int commit_single_module(const LatcdConfig *config, const char *temporary
         if (!error[0]) fail(error, error_size, "embedded requests differ from accepted TBSET");
         return LATCD_STATUS_INVALID_MODULE;
     }
+    stable_identity = stable_identity && !fstat(fd, &identity_verified) &&
+        metadata_equal(&identity_before, &identity_verified);
     int64_t sync_started = g_get_monotonic_time();
     int sync_error = fsync(fd);
     if (close(fd) || sync_error) {
@@ -3861,6 +3939,9 @@ static int commit_single_module(const LatcdConfig *config, const char *temporary
     if (!record_temp || link(record_temp, pending)) goto done;
     recorded = true;
     if (unlink(record_temp) || sync_directory(temporary, error, error_size)) goto done;
+    struct stat before_link;
+    stable_identity = stable_identity && !lstat(candidate, &before_link) &&
+        metadata_equal(&identity_verified, &before_link);
     if (link(candidate, final)) goto done;
     linked = true;
     struct stat installed;
@@ -3893,6 +3974,26 @@ static int commit_single_module(const LatcdConfig *config, const char *temporary
                 g_get_monotonic_time());
     }
     if (single_publish_failpoint("LATCD_TEST_CRASH_AFTER_SINGLE_DURABLE")) _exit(87);
+    if (want_identity) {
+        int64_t start = g_get_monotonic_time();
+        struct stat final_stat;
+        /* Link/unlink changes ctime; record only the finalized file identity. */
+        bool published = stable_identity && !lstat(final, &final_stat) &&
+            S_ISREG(final_stat.st_mode) && final_stat.st_uid == geteuid() &&
+            !(final_stat.st_mode & 0222) && final_stat.st_nlink == 1 &&
+            metadata_equal(&installed, &final_stat) &&
+            final_stat.st_dev == identity_verified.st_dev &&
+            final_stat.st_ino == identity_verified.st_ino &&
+            final_stat.st_size == identity_verified.st_size &&
+            final_stat.st_mtim.tv_sec == identity_verified.st_mtim.tv_sec &&
+            final_stat.st_mtim.tv_nsec == identity_verified.st_mtim.tv_nsec &&
+            publish_file_identity(config, true, &final_stat, current.module_sha256);
+        if (compile_timing_enabled()) {
+            fprintf(stderr, "latcd: timing native_identity source=%s result=%s elapsed_us=%" PRIi64 "\n",
+                    source_hex, published ? "published" : "unavailable",
+                    g_get_monotonic_time() - start);
+        }
+    }
     status = LATCD_STATUS_OK;
     snprintf(error, error_size, "published: %s", current.module);
 done:
@@ -4048,9 +4149,12 @@ static void recover_single_transactions(const LatcdConfig *config, const char *t
         bool active_visible = !found;
         int fd = lat_single_current_open_module(cache, digest, &candidate);
         if (fd < 0 && errno != ENOENT) continue;
+        struct stat identity;
+        bool have_identity = false;
         if (fd >= 0) {
             bool validated = inspect_cached_single(fd, digest, &candidate);
             if (active_visible && validated && fsync(fd)) validated = false;
+            have_identity = validated && !active_visible && !fstat(fd, &identity);
             close(fd);
             if (!validated) {
                 fprintf(stderr, "latcd: retained invalid single-generation candidate source=%s\n", source);
@@ -4065,8 +4169,10 @@ static void recover_single_transactions(const LatcdConfig *config, const char *t
             active_visible = false;
         }
         if (fsync(cache) || (active_visible && !eviction && mark_single_warm(config))) continue;
-        if (!active_visible && fd >= 0 &&
-            (unlinkat(cache, candidate.module, 0) || fsync(cache))) continue;
+        if (!active_visible && fd >= 0) {
+            if (have_identity) retire_native_identity(config, &identity, candidate.module_sha256);
+            if (unlinkat(cache, candidate.module, 0) || fsync(cache)) continue;
+        }
         if (active_visible && !eviction) {
             char config_hex[65];
             digest_hex(candidate.config_sha256, config_hex);
@@ -4694,7 +4800,7 @@ static int process_request(const LatcdConfig *config, int source_fd,
             goto out;
         }
     }
-    publish_source_identity(config, &identity, response->source_sha256);
+    publish_file_identity(config, false, &identity, response->source_sha256);
     if (tbset_fd >= 0 && snapshot_tbset(
             tbset_fd, snapshot, temporary_dir, response->source_sha256,
             static_tbset ? NULL : config, NULL, &tbset,
@@ -5982,6 +6088,7 @@ static void load_persisted_source_states(LatcdService *service)
 static void load_single_generation_currents(LatcdService *service)
 {
     if (!service->single_generation) return;
+    bool backfill = native_identity_enabled();
     uint8_t build[32];
     if (strlen(LATC_BUILD_ID) != 64 || hex_digest(LATC_BUILD_ID, build)) return;
     int directory = open(service->config->cache_dir,
@@ -6014,11 +6121,16 @@ static void load_single_generation_currents(LatcdService *service)
         if (memcmp(build, current.build_id, sizeof(build))) continue;
         int fd = lat_single_current_open_module(directory, expected.source_sha256, &current);
         if (fd < 0) continue;
+        struct stat identity;
+        bool have_identity = backfill && !fstat(fd, &identity);
         LatAotModuleInfoV2 info;
         LatTbKeySet requests = {0};
         int valid = !lat_aot_v2_module_inspect_single_fd(fd, &expected,
             current.module_sha256, current.config_sha256, current.sequence,
             &info, &requests, NULL, 0);
+        if (valid && have_identity) {
+            backfill_native_identity(service->config, &identity, fd, current.module_sha256);
+        }
         close(fd);
         lat_tb_key_set_destroy(&requests);
         if (!valid) continue;
@@ -6386,8 +6498,8 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         return response->status == LATCD_STATUS_OK ? 0 : -1;
     }
     if (!source_reused && !effective) {
-        publish_source_identity(service->config, &identity,
-                                response->source_sha256);
+        publish_file_identity(service->config, false, &identity,
+                              response->source_sha256);
     }
     if (tbset_fd >= 0 && snapshot_tbset(
             tbset_fd, snapshot, temporary_dir, response->source_sha256,
@@ -8166,6 +8278,48 @@ static int run_client_request(const char *socket_path, uint32_t operation,
     return result;
 }
 
+static int register_pe_source(const LatcdConfig *config, const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int dir = -1;
+    int result = 1;
+    struct stat before, after, cache;
+    uint8_t digest[32], build[32];
+    LatSingleCurrent current;
+    char error[256] = {0};
+    if (fd < 0 || fstat(fd, &before) || !S_ISREG(before.st_mode) ||
+        before.st_uid != geteuid() || before.st_nlink != 1 || (before.st_mode & 0222) ||
+        !lat_pe_image_has_magic_fd_v2(fd)) {
+        fail(error, sizeof(error), "source must be an owned, read-only PE file with one link");
+        goto out;
+    }
+    dir = open(config->cache_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir < 0 || fstat(dir, &cache) || cache.st_uid != geteuid() || (cache.st_mode & 0077)) {
+        fail(error, sizeof(error), "cache must be an existing private directory owned by this user");
+        goto out;
+    }
+    if (hash_source(fd, config->max_input, digest, error, sizeof(error))) goto out;
+    if (journal_build_id(build) || lat_single_current_read(dir, digest, &current) ||
+        memcmp(current.build_id, build, sizeof(build))) {
+        fail(error, sizeof(error), "no compatible current module for this PE source digest");
+        goto out;
+    }
+    if (fstat(fd, &after) || !metadata_equal(&before, &after)) {
+        fail(error, sizeof(error), "PE source changed while registering");
+        goto out;
+    }
+    if (!publish_file_identity(config, false, &after, digest)) {
+        fail(error, sizeof(error), "cannot publish PE source identity");
+        goto out;
+    }
+    result = 0;
+out:
+    if (fd >= 0) close(fd);
+    if (dir >= 0) close(dir);
+    if (result) fprintf(stderr, "latcd: %s\n", error);
+    return result;
+}
+
 static void usage(const char *name)
 {
     fprintf(stderr,
@@ -8186,8 +8340,9 @@ static void usage(const char *name)
             "  %s --flush-all --socket PATH\n"
             "  %s --precompile --socket PATH --x86-rootfs DIR"
             " [--latc PATH] [--jobs N] GUEST_ELF\n"
+            "  %s --register-pe-source --cache-dir DIR [--max-input BYTES] PE_FILE\n"
             "  %s --build-id\n",
-            name, name, name, name, name, name, name);
+            name, name, name, name, name, name, name, name);
 }
 
 int main(int argc, char **argv)
@@ -8197,7 +8352,7 @@ int main(int argc, char **argv)
         return 0;
     }
     int once = 0, serve = 0, submit = 0, flush_source = 0, flush_all = 0;
-    int precompile = 0, daemonize = 0;
+    int precompile = 0, register_pe = 0, daemonize = 0;
     uint32_t precompile_jobs = 0;
     const char *source = NULL;
     const char *tbset = NULL;
@@ -8226,6 +8381,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--flush-source")) flush_source = 1;
         else if (!strcmp(argv[i], "--flush-all")) flush_all = 1;
         else if (!strcmp(argv[i], "--precompile")) precompile = 1;
+        else if (!strcmp(argv[i], "--register-pe-source")) register_pe = 1;
         else if (!strcmp(argv[i], "--flush-only")) config.flush_only = true;
         else if (!strcmp(argv[i], "--idle-seconds") && i + 1 < argc) {
             char *end = NULL;
@@ -8288,14 +8444,21 @@ int main(int argc, char **argv)
             precompile_jobs = g_ascii_strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--tbset") && i + 1 < argc)
             tbset = argv[++i];
-        else if ((submit || flush_source || precompile) && !source)
+        else if ((submit || flush_source || precompile || register_pe) && !source)
             source = argv[i];
         else { usage(argv[0]); return 2; }
     }
-    if (once + serve + submit + flush_source + flush_all + precompile != 1 ||
-        !config.socket_path) {
+    if (once + serve + submit + flush_source + flush_all + precompile + register_pe != 1 ||
+        (!register_pe && !config.socket_path)) {
         usage(argv[0]);
         return 2;
+    }
+    if (register_pe) {
+        if (!source || !config.cache_dir || !config.max_input || tbset || daemonize) {
+            usage(argv[0]);
+            return 2;
+        }
+        return register_pe_source(&config, source);
     }
     if (submit) {
         if (!source || !tbset) { usage(argv[0]); return 2; }

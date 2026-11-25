@@ -284,6 +284,7 @@ static int inspect_single_fd(
     int fd, const LatAotExpectedV2 *expected, const uint8_t module_sha256[32],
     const uint8_t config_sha256[32], uint64_t sequence,
     LatAotModuleInfoV2 *info, LatTbKeySet *published, uint8_t *actual_sha256,
+    const uint8_t *verified_sha256,
     char *error, size_t error_size)
 {
     if (!expected || (!module_sha256 && !actual_sha256) || !config_sha256 ||
@@ -306,16 +307,19 @@ static int inspect_single_fd(
         goto out;
     }
     uint8_t digest[32];
-    gsize length = sizeof(digest);
-    GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
-    for (size_t offset = 0; offset < size;) {
-        size_t chunk = MIN(size - offset, 1024 * 1024);
-        g_checksum_update(sum, file + offset, chunk);
-        offset += chunk;
+    if (!verified_sha256) {
+        gsize length = sizeof(digest);
+        GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+        for (size_t offset = 0; offset < size;) {
+            size_t chunk = MIN(size - offset, 1024 * 1024);
+            g_checksum_update(sum, file + offset, chunk);
+            offset += chunk;
+        }
+        g_checksum_get_digest(sum, digest, &length);
+        g_checksum_free(sum);
+        verified_sha256 = digest;
     }
-    g_checksum_get_digest(sum, digest, &length);
-    g_checksum_free(sum);
-    if (module_sha256 && memcmp(digest, module_sha256, sizeof(digest))) {
+    if (module_sha256 && memcmp(verified_sha256, module_sha256, sizeof(digest))) {
         fail(error, error_size, "single-generation module digest mismatch");
         goto out;
     }
@@ -377,7 +381,7 @@ static int inspect_single_fd(
     if (published->count) {
         memcpy(published->keys, records, published->count * sizeof(*published->keys));
     }
-    if (actual_sha256) memcpy(actual_sha256, digest, sizeof(digest));
+    if (actual_sha256) memcpy(actual_sha256, verified_sha256, sizeof(digest));
     result = 0;
 out:
     g_mapped_file_unref(actual.mapping);
@@ -390,7 +394,18 @@ int lat_aot_v2_module_inspect_single_fd(
     LatAotModuleInfoV2 *info, LatTbKeySet *published, char *error, size_t error_size)
 {
     return inspect_single_fd(fd, expected, module_sha256, config_sha256, sequence,
-                             info, published, NULL, error, error_size);
+                             info, published, NULL, NULL, error, error_size);
+}
+
+int lat_aot_v2_module_inspect_single_preverified_fd(
+    int fd, const LatAotExpectedV2 *expected, const uint8_t module_sha256[32],
+    const uint8_t verified_sha256[32], const uint8_t config_sha256[32],
+    uint64_t sequence, LatAotModuleInfoV2 *info, LatTbKeySet *published,
+    char *error, size_t error_size)
+{
+    return inspect_single_fd(fd, expected, module_sha256, config_sha256, sequence,
+                             info, published, NULL, verified_sha256,
+                             error, error_size);
 }
 
 int lat_aot_v2_module_inspect_single_candidate_fd(
@@ -399,7 +414,8 @@ int lat_aot_v2_module_inspect_single_candidate_fd(
     uint8_t module_sha256[32], char *error, size_t error_size)
 {
     return inspect_single_fd(fd, expected, NULL, config_sha256, sequence,
-                             info, published, module_sha256, error, error_size);
+                             info, published, module_sha256, NULL,
+                             error, error_size);
 }
 
 int lat_aot_v2_module_read_tbset_file(

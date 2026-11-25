@@ -67,10 +67,9 @@ static int same_identity(const struct stat *left, const struct stat *right)
         left->st_ctim.tv_nsec == right->st_ctim.tv_nsec;
 }
 
-static char *digest_cache_path(const struct stat *status)
+static char *digest_cache_path(const char *cache, const struct stat *status,
+                               bool native_module)
 {
-    const char *cache = cache_configured ? configured_cache :
-                       getenv("LATX_AOT_V2_CACHE_DIR");
     if (!cache || !*cache) {
         return NULL;
     }
@@ -79,7 +78,8 @@ static char *digest_cache_path(const struct stat *status)
         root.st_uid != geteuid() || (root.st_mode & 0077)) {
         return NULL;
     }
-    char *directory = g_build_filename(cache, ".identities", NULL);
+    char *directory = g_build_filename(cache,
+        native_module ? ".native-identities" : ".identities", NULL);
     struct stat identity_dir;
     if (lstat(directory, &identity_dir) || !S_ISDIR(identity_dir.st_mode) ||
         identity_dir.st_uid != geteuid() || (identity_dir.st_mode & 0077)) {
@@ -116,21 +116,28 @@ static int decode_digest(const char text[64], uint8_t digest[32])
 
 static int read_cached_digest(const char *path, uint8_t digest[32])
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
         return errno == ENOENT ? 1 : -1;
     }
     struct stat status;
     char text[65];
-    ssize_t count = read(fd, text, sizeof(text));
     int valid = !fstat(fd, &status) &&
         S_ISREG(status.st_mode) && status.st_uid == geteuid() &&
         status.st_nlink == 1 && !(status.st_mode & 0077) &&
-        status.st_size == 65 && count == 65 &&
+        status.st_size == (off_t)sizeof(text) &&
+        read(fd, text, sizeof(text)) == (ssize_t)sizeof(text) &&
         text[64] == '\n' && !decode_digest(text, digest);
     close(fd);
     if (!valid) errno = EINVAL;
     return valid ? 0 : -1;
+}
+
+bool lat_guest_cached_digest_v2(const char *cache, const struct stat *status,
+                                bool native_module, uint8_t digest[32])
+{
+    g_autofree char *path = digest_cache_path(cache, status, native_module);
+    return path && !read_cached_digest(path, digest);
 }
 
 static int digest_fd_uncached(int fd, uint8_t digest[32])
@@ -167,23 +174,19 @@ static int digest_fd(int fd, const struct stat *initial, uint8_t digest[32])
         if (attempt && fstat(fd, &before)) {
             return -1;
         }
-        char *path = digest_cache_path(&before);
-        int cache_result = path ? read_cached_digest(path, digest) : 1;
-        int cached = cache_result == 0;
+        const char *cache = cache_configured ? configured_cache :
+                           getenv("LATX_AOT_V2_CACHE_DIR");
+        bool cached = lat_guest_cached_digest_v2(cache, &before, false, digest);
         if (!cached && digest_fd_uncached(fd, digest)) {
-            g_free(path);
             return -1;
         }
         struct stat after;
         if (fstat(fd, &after)) {
-            g_free(path);
             return -1;
         }
         if (same_identity(&before, &after)) {
-            g_free(path);
             return 0;
         }
-        g_free(path);
     }
     errno = EAGAIN;
     return -1;

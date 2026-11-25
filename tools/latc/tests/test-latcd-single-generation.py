@@ -30,7 +30,8 @@ def main():
            "LATX_AOT_V2_AUTOSTART": "0", "LATX_AOT_V2_LATCD_SOCKET": str(sock),
            "LATX_AOT_V2_REPORT": "1"}
     for key in ("LATCD_SINGLE_GENERATION", "LATX_AOT_V2_SINGLE_GEN_COLD",
-                "LATX_AOT_V2_SINGLE_GEN_READ_ONLY", "LATX_AOT_V2_PRECOMPILE"):
+                "LATX_AOT_V2_SINGLE_GEN_READ_ONLY", "LATX_AOT_V2_PRECOMPILE",
+                "LATCD_TRUSTED_CACHE_IDENTITIES", "LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES"):
         env.pop(key, None)
 
     def run(label, args, environment, ok=True):
@@ -121,6 +122,44 @@ def main():
         counters = json.loads((work / "restart.json").read_text())
         assert counters["single_generation"] == counters["single_generation_complete_sources"] == 1
         assert counters["compiled"] == counters["failed"] == 0
+
+    def trusted_warm(label, enabled, hits):
+        result = run(label, [runner, guest], guest_env(
+            single, LATC_STRICT_FILE_AOT="1",
+            LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES=str(int(enabled))))
+        assert result.stdout == jit and b"module=registered" in result.stderr
+        assert b"compiler_submissions=0 compiler_submission_failures=0" in result.stderr
+        reports = [line for line in result.stderr.splitlines()
+                   if b"trusted native module identity hits" in line]
+        assert [int(line.split(b"count=")[-1]) for line in reports] == ([hits] if enabled else [])
+
+    identities = single / ".native-identities"
+    assert not identities.exists()
+    trusted_warm("trusted-missing", True, 0)
+    with serve("trusted-backfill", single, LATCD_TRUSTED_CACHE_IDENTITIES="1"):
+        counters = json.loads((work / "trusted-backfill.json").read_text())
+        assert counters["single_generation_complete_sources"] == 1
+        assert counters["requests"] == counters["compiled"] == counters["failed"] == 0
+    record, = identities.glob("*.sha256")
+    module, = single.glob("*.so")
+    expected_record = hashlib.sha256(module.read_bytes()).hexdigest().encode() + b"\n"
+    assert record.read_bytes() == expected_record
+    original = record.stat()
+    with serve("trusted-idempotent", single, LATCD_TRUSTED_CACHE_IDENTITIES="1"):
+        status = record.stat()
+        assert (status.st_ino, status.st_mtime_ns, status.st_ctime_ns) == (
+            original.st_ino, original.st_mtime_ns, original.st_ctime_ns)
+    trusted_warm("trusted-disabled-with-record", False, 0)
+    trusted_warm("trusted-hit", True, 1)
+    record.write_bytes(b"0" * 64 + b"\n")
+    trusted_warm("trusted-wrong-digest", True, 0)
+    record.write_bytes(b"invalid\n")
+    trusted_warm("trusted-malformed-record", True, 0)
+    with serve("trusted-repair", single, LATCD_TRUSTED_CACHE_IDENTITIES="1"):
+        assert record.read_bytes() == expected_record
+    record.unlink()
+    identities.rmdir()
+
     run("refuse-multi-on-single", daemon_args("wrong-mode", single),
         {**env, "LATCD_SINGLE_GENERATION": "0"}, ok=False)
     assert assert_pair(single) == published
@@ -153,7 +192,7 @@ def main():
     with serve("recovered", interrupted):
         assert_pair(interrupted)
         assert json.loads((work / "recovered.json").read_text())["compiled"] == 0
-    print("test-latcd-single-generation: PASS default v4, offline warm, recovery, and explicit multi")
+    print("test-latcd-single-generation: PASS default v4, offline warm, trusted identities, recovery, and explicit multi")
 
 
 if __name__ == "__main__":

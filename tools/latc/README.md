@@ -624,6 +624,29 @@ not covered by the frozen cache remain JIT fallbacks. The terminal state is
 recovered from a valid persisted current after daemon restart. Set
 `LATCD_SINGLE_GENERATION=0` to restore the legacy multi-generation behavior.
 
+For a **private, trusted** single-generation cache, set
+`LATCD_TRUSTED_CACHE_IDENTITIES=1` on `latcd --serve` to record verified
+native module digests after durable publication and backfill records during
+its normal startup validation. Start the warm runner with
+`LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES=1` to use those records. Both switches
+default to off; the runner switch applies only in read-only warm mode.
+
+To also reuse a PE source digest, register the exact file the guest maps
+after a compatible current module exists:
+
+```sh
+latcd --register-pe-source --cache-dir "$LATX_AOT_V2_CACHE_DIR" /path/to/program.dll
+```
+
+Registration hashes the PE file once. It requires a user-owned, read-only
+regular PE file with one link and an existing private cache. Register again
+after replacing the file. Missing or invalid records fall back to full
+hashing; canonical SHA-256 keys and module build, configuration, request
+coverage, and load checks do not change. The records match device, inode,
+size, and nanosecond mtime/ctime; they are not tamper protection. Do not use
+the switches for shared or externally writable filesystems, cache contents,
+or source files. Disabling the runner switch needs no cache rebuild.
+
 For an opt-in local bitmap cold run, set `LATX_AOT_V2_KEY_BITMAP=1` along
 with single-generation cold mode and a private cache. Use the same cache
 with `latcd --serve --flush-only`. The runner records eligible PE and ELF

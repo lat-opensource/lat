@@ -30,6 +30,11 @@ typedef struct LatGuestElfInfoV2 {
 } LatGuestElfInfoV2;
 
 typedef struct LatGuestElfTrackerV2 LatGuestElfTrackerV2;
+struct stat;
+
+/* Look up an already-verified digest. Callers must recheck the fd. */
+bool lat_guest_cached_digest_v2(const char *cache, const struct stat *status,
+                                bool native_module, uint8_t digest[32]);
 
 /* Return zero only if the live executable pages match; EAGAIN permits retry. */
 typedef int (*LatGuestElfVerifyReservationV2)(int fd,
