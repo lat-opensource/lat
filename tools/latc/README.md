@@ -693,6 +693,16 @@ Both are subphases of `translation_shards_ms`, not additional elapsed time.
 Statistics and timing events expose terminal sources and ignored late requests
 and keys.
 
+In the default single-generation cold mode, the runner registers missing ELF
+sources and its effective translation configuration with the daemon. It does
+not collect or submit runtime TB keys for these ELF sources. PE sources
+still use observed keys, and the opt-in local bitmap mode remains unchanged.
+The daemon snapshots ELF sources at
+registration and starts static enumeration and compilation after the session
+closes (or at an explicit flush barrier). The offline precompile commands and
+explicit mapping-time `LATX_AOT_V2_PRECOMPILE=1` remain separate entry points.
+Setting `LATCD_SINGLE_GENERATION=0` retains runtime key collection.
+
 After a runner session closes, the queued source set is scheduled as a finite
 batch. Priority remains authoritative. At equal priority, interactive requests
 stay ahead of batch work, and batch jobs use descending known work size

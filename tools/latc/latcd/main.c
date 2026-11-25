@@ -91,6 +91,7 @@ static long superseded_grace_seconds(void);
 #define LATCD_DEFAULT_SESSION_CLOSE_MS 1000u
 #define LATCD_MAX_SESSIONS 4096u
 #define LATCD_MAX_SESSION_PARTICIPANTS 4096u
+#define LATCD_MAX_DEFERRED_SOURCES 4096u
 #define LATCD_OFFLINE_GATE_MS 120000
 #define LATCD_OFFLINE_ANALYSIS_US (180 * G_USEC_PER_SEC)
 
@@ -223,6 +224,7 @@ typedef struct LatcdJob {
     bool tbset_canonical;
     bool static_tbset;
     bool single_static_requests;
+    bool source_only;
     bool static_group_ready;
     bool running;
     bool dirty;
@@ -1585,6 +1587,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
                         const char *base_native, const char *base_module,
                         const char *output_native,
                         const char *output, const uint8_t digest[32], const char *prepared_plan,
+                        bool enumerate_only,
                         char *error, size_t error_size)
 {
     if (validate_toolchain(config, error, error_size)) {
@@ -1614,6 +1617,10 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         arguments[10] = tbset;
         if (static_tbset) arguments[11] = "--static-tbset";
     }
+    const char *enumerate[] = {
+        config->compiler, "emit-static-tbset", source, "-o", output,
+        "--translation-config", effective_path, NULL,
+    };
     char *library_path = g_strdup_printf("LD_LIBRARY_PATH=%s",
                                          config->runtime_dir);
     const char *compile_tmpdir = getenv("LATCD_COMPILE_TMPDIR");
@@ -1759,7 +1766,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
 #endif
         }
         compiler_limits(config);
-        execve(config->compiler, (char *const *)arguments,
+        execve(config->compiler, (char *const *)(enumerate_only ? enumerate : arguments),
                (char *const *)environment);
         _exit(127);
     }
@@ -1821,7 +1828,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     if (compile_timing) {
         bool ok = WIFEXITED(status) && !WEXITSTATUS(status);
-        const char *mode = static_tbset ? "static" :
+        const char *mode = enumerate_only ? "static-discovery" : static_tbset ? "static" :
             (base_native || base_module ? "incremental" : "initial");
         fprintf(stderr,
                 "latcd: timing compiler source=%s mode=%s status=%s "
@@ -4147,9 +4154,35 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
     g_autofree char *module = NULL;
     g_autofree char *effective_path = NULL;
     g_autofree char *request_path = NULL;
+    g_autofree char *static_path = NULL;
     LatTbKeySet requests = {0};
     int status = LATCD_STATUS_BAD_REQUEST;
     memcpy(response->source_sha256, source, 32);
+    gsize size;
+    const void *bytes = g_bytes_get_data(job->effective.bytes, &size);
+    effective_path = write_single_temp(temporary, "effective-XXXXXX", bytes, size,
+                                       false, error, sizeof(error));
+    if (!effective_path) {
+        status = LATCD_STATUS_IO_ERROR;
+        goto done;
+    }
+    if (job->source_only) {
+        static_path = g_build_filename(temporary, "single-static-XXXXXX", NULL);
+        int static_fd = g_mkstemp_full(static_path, O_RDWR | O_CLOEXEC, 0600);
+        if (static_fd < 0 || close(static_fd)) {
+            fail(error, sizeof(error), "cannot stage static TB set: %s", strerror(errno));
+            status = LATCD_STATUS_IO_ERROR;
+            goto done;
+        }
+        if (run_compiler(config, worker_index, job->compiler_threads, job->competing,
+                snapshot, NULL, false, effective_path, NULL, false,
+                NULL, NULL, NULL, static_path, source, NULL, true,
+                error, sizeof(error))) {
+            status = LATCD_STATUS_COMPILE_FAILED;
+            goto done;
+        }
+        tbset = static_path;
+    }
     if (lat_tb_key_set_read_file(tbset, source, &requests, error, sizeof(error)) ||
         !requests.count) goto done;
     bool first_canonical_set = requests.sequence == 1;
@@ -4160,11 +4193,6 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
     if (fd < 0) goto done;
     int write_result = lat_tb_key_set_write_fd(fd, &requests, error, sizeof(error));
     if (close(fd) || write_result) goto done;
-    gsize size;
-    const void *bytes = g_bytes_get_data(job->effective.bytes, &size);
-    effective_path = write_single_temp(temporary, "effective-XXXXXX", bytes, size,
-                                       false, error, sizeof(error));
-    if (!effective_path) goto done;
     module = g_build_filename(temporary, "module-XXXXXX", NULL);
     fd = g_mkstemp_full(module, O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0 || close(fd) || unlink(module)) goto done;
@@ -4176,14 +4204,14 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
     if (run_compiler(config, worker_index, job->compiler_threads, job->competing,
             snapshot, tbset, false, effective_path, request_path,
             job->single_static_requests, NULL, NULL,
-            NULL, module, source, prepared, error, sizeof(error))) {
+            NULL, module, source, prepared, false, error, sizeof(error))) {
         status = LATCD_STATUS_COMPILE_FAILED;
         goto done;
     }
     g_clear_pointer(&job->offline_plan, offline_plan_free);
     /* Keep the canonical input until commit, but retire compiler-only files. */
     if (unlink(request_path) || unlink(effective_path) || unlink(snapshot) ||
-        (strcmp(tbset, job->tbset) && unlink(tbset))) {
+        (g_strcmp0(tbset, job->tbset) && unlink(tbset))) {
         fail(error, sizeof(error), "cannot retire single-generation compiler scratch: %s", strerror(errno));
         goto done;
     }
@@ -4195,6 +4223,7 @@ done:
     if (module) unlink(module);
     if (request_path) unlink(request_path);
     if (effective_path) unlink(effective_path);
+    if (static_path) unlink(static_path);
     lat_tb_key_set_destroy(&requests);
     response->status = status;
     g_strlcpy(response->message, error[0] ? error : "single-generation staging failed",
@@ -4207,9 +4236,10 @@ static void finish_single_publication(const LatcdConfig *config, const LatcdJob 
     char error[128] = {0};
     g_autofree char *pending = single_pending_path(config, job->source_key);
     g_autofree char *temporary = g_path_get_dirname(pending);
-    g_autofree char *keys_dir = g_path_get_dirname(job->tbset);
+    g_autofree char *keys_dir = job->tbset ? g_path_get_dirname(job->tbset) : NULL;
     /* The record also pins the pair from eviction until source state is installed. */
-    if ((unlink(job->tbset) && errno != ENOENT) || sync_directory(keys_dir, error, sizeof(error)) ||
+    if ((keys_dir && ((unlink(job->tbset) && errno != ENOENT) ||
+                      sync_directory(keys_dir, error, sizeof(error)))) ||
         unlink(pending) || sync_directory(temporary, error, sizeof(error))) {
         fprintf(stderr, "latcd: single-generation cleanup pending for %s: %s\n",
                 job->source_key, error[0] ? error : strerror(errno));
@@ -4313,9 +4343,12 @@ static void recover_single_transactions(const LatcdConfig *config, const char *t
             g_autofree char *keys = g_build_filename(keys_dir, keys_name, NULL);
             g_autofree char *static_name = configured_tbset_name(source, candidate.config_sha256, true);
             g_autofree char *static_keys = g_build_filename(keys_dir, static_name, NULL);
+            /* Source-only jobs have no canonical input directory. */
+            bool keys_dir_present = !lstat(keys_dir, &st);
+            if (!keys_dir_present && errno != ENOENT) continue;
             if ((unlink(keys) && errno != ENOENT) ||
                 (unlink(static_keys) && errno != ENOENT) ||
-                sync_directory(keys_dir, error, sizeof(error))) continue;
+                (keys_dir_present && sync_directory(keys_dir, error, sizeof(error)))) continue;
         }
         if (!unlinkat(tmp, name, 0) && !fsync(tmp)) {
             const char *result = eviction ? (active_visible ? "cancelled eviction of" : "finished evicting") :
@@ -4552,7 +4585,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
                                        compiler_threads, competing, snapshot,
                                        compile_tbset, static_tbset, NULL, NULL, false,
                                        base_native, base_module, native,
-                                       module, digest, NULL, error, sizeof(error));
+                                       module, digest, NULL, false, error, sizeof(error));
     if (compiler_result) {
         if (!base_native) {
             status = LATCD_STATUS_COMPILE_FAILED;
@@ -4584,7 +4617,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
                                        full_compile_tbset, static_tbset, NULL, NULL, false,
-                                       NULL, NULL, native, module, digest, NULL,
+                                       NULL, NULL, native, module, digest, NULL, false,
                                        error, sizeof(error));
         if (compiler_result) {
             status = LATCD_STATUS_COMPILE_FAILED;
@@ -4627,7 +4660,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
                                        full_compile_tbset, static_tbset, NULL, NULL, false,
-                                       NULL, NULL, native, module, digest, NULL,
+                                       NULL, NULL, native, module, digest, NULL, false,
                                        error, sizeof(error));
         if (compiler_result) {
             status = LATCD_STATUS_COMPILE_FAILED;
@@ -6599,6 +6632,8 @@ static void service_defer_request_locked(
         deferred->source_identity = *identity;
         deferred->tbset = tbset;
         deferred->tbset_canonical = tbset_canonical;
+        deferred->source_only = request->operation == LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE;
+        deferred->single_static_requests = deferred->source_only;
         if (effective) {
             deferred->effective = *effective;
             g_bytes_ref(deferred->effective.bytes);
@@ -6636,6 +6671,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
                                  LatcdResponseV2 *response)
 {
     response_init(response, request->request_id);
+    bool source_only = request->operation == LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE;
     if (service->single_generation && !effective) {
         response->status = LATCD_STATUS_INVALID_MODULE;
         g_strlcpy(response->message, "single-generation cache requires effective configuration",
@@ -6755,6 +6791,38 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
     LatcdSourceState *bound = NULL;
     if (effective) {
         pthread_mutex_lock(&service->lock);
+        char pending_key[130];
+        snprintf(pending_key, sizeof(pending_key), "%s-tbset", source_key);
+        LatcdJob *active = g_hash_table_lookup(service->active, pending_key);
+        LatcdJob *deferred = g_hash_table_lookup(service->deferred, pending_key);
+        if (source_only) {
+            LatcdSession *session = session_lookup_locked(service, request->request_id);
+            if (!session || session->closed ||
+                !session_participant_lookup_locked(session, request->sequence)) {
+                response->status = LATCD_STATUS_BAD_REQUEST;
+                g_strlcpy(response->message, "source registration requires a live participant",
+                          sizeof(response->message));
+                goto reject_configured;
+            }
+            uint64_t bytes = service->deferred_bytes;
+            uint64_t limit = service->config->max_queue_bytes;
+            if (!deferred && !active &&
+                (g_hash_table_size(service->deferred) >= LATCD_MAX_DEFERRED_SOURCES ||
+                 bytes > limit || (uint64_t)identity.st_size > limit - bytes)) {
+                service->queue_full++;
+                response->status = LATCD_STATUS_QUEUE_FULL;
+                g_strlcpy(response->message, "deferred source capacity exhausted",
+                          sizeof(response->message));
+                goto reject_configured;
+            }
+        }
+        if ((active && active->source_only != source_only) ||
+            (deferred && deferred->source_only != source_only)) {
+            response->status = LATCD_STATUS_INVALID_MODULE;
+            g_strlcpy(response->message, "different request origin for pending single generation",
+                      sizeof(response->message));
+            goto reject_configured;
+        }
         bound = source_state_locked(service, source_key);
         if (!bound->single_generation_evicted && (bound->single_generation_config_bound ?
             memcmp(bound->single_generation_config, effective->digest, 32) != 0 :
@@ -6774,7 +6842,9 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         }
         if (bound->single_generation_frozen) {
             response->status = LATCD_STATUS_OK;
-            g_strlcpy(response->message, "single-generation closed: late keys left to JIT",
+            if (source_only) response->accepted_sequence = bound->single_generation_sequence;
+            g_strlcpy(response->message, source_only ? "source already admitted" :
+                      "single-generation closed: late keys left to JIT",
                       sizeof(response->message));
             goto reject_configured;
         }
@@ -6794,7 +6864,12 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
                                                     ".tbsets", other_name, NULL);
         /* A cold offline generation must not inherit runtime keys, including
          * pending keys from before a daemon restart. */
-        if (!lstat(other, &legacy) || errno != ENOENT) {
+        g_autofree char *static_name = source_only ?
+            configured_tbset_name(source_key, effective->digest, true) : NULL;
+        g_autofree char *static_pending = static_name ?
+            g_build_filename(service->config->cache_dir, ".tbsets", static_name, NULL) : NULL;
+        if (!lstat(other, &legacy) || errno != ENOENT ||
+            (static_pending && (!lstat(static_pending, &legacy) || errno != ENOENT))) {
             response->status = LATCD_STATUS_INVALID_MODULE;
             g_strlcpy(response->message, "different request origin for pending single generation",
                       sizeof(response->message));
@@ -6852,7 +6927,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         snprintf(key + 64, sizeof(key) - 64, "-%s", hash);
         g_free(hash);
         g_free(contents);
-    } else if (tbset) {
+    } else if (tbset || source_only) {
         snprintf(key + 64, sizeof(key) - 64, "-tbset");
     }
     struct stat snapshot_status;
@@ -6876,6 +6951,15 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         else service->source_snapshots++;
     }
     LatcdSourceState *source_state = source_state_locked(service, source_key);
+    LatcdJob *source_active = source_only ? g_hash_table_lookup(service->active, key) : NULL;
+    if (source_active) {
+        service->deduplicated++;
+        response->status = LATCD_STATUS_OK;
+        response->accepted_sequence = source_active->accepted_sequence;
+        g_strlcpy(response->message, "source already admitted", sizeof(response->message));
+        write_stats_locked(service);
+        goto reject_configured;
+    }
     uint64_t accepted_sequence = ++service->next_sequence;
     uint64_t previous_accepted = source_state->accepted_sequence;
     source_state->accepted_sequence = accepted_sequence;
@@ -6915,7 +6999,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         g_free(tbset);
         return 0;
     }
-    bool session_request = request->operation == LATCD_OP_SUBMIT_SESSION_KEYS ||
+    bool session_request = source_only || request->operation == LATCD_OP_SUBMIT_SESSION_KEYS ||
                            request->operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS;
     bool journal_request = journal_source != NULL;
     if (((session_request || journal_request) &&
@@ -8472,7 +8556,8 @@ static int run_service(const LatcdConfig *config)
             }
         } else if (request.operation == LATCD_OP_SUBMIT_SINGLE_KEYS ||
                    request.operation == LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS ||
-                   request.operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS) {
+                   request.operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS ||
+                   request.operation == LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE) {
             response_init(&response, request.request_id);
             configured_submit_request(&service, source, tbset, effective, &request, &response);
         } else if (request.operation == LATCD_OP_SUBMIT_KEYS ||

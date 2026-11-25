@@ -35,6 +35,7 @@ static int latcd_client_operation_timeout(uint32_t operation)
     if (operation == LATCD_OP_SUBMIT_KEYS ||
         operation == LATCD_OP_SUBMIT_SINGLE_KEYS ||
         operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS ||
+        operation == LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE ||
         operation == LATCD_OP_SUBMIT_STATIC_KEYS) {
         name = "LATX_AOT_V2_SUBMIT_TIMEOUT_MS";
         fallback = 5000;
@@ -323,6 +324,19 @@ int latcd_client_session_attach(const char *socket_path, uint64_t session_id,
 {
     return exchange(socket_path, -1, -1, LATCD_OP_SESSION_ATTACH, 0,
                     session_id, participant_id, NULL, NULL, error, error_size);
+}
+
+int latcd_client_register_single_source(const char *socket_path, int source_fd,
+    int config_fd, uint64_t session_id, uint64_t participant_id,
+    char *error, size_t error_size)
+{
+    if (!session_id || !participant_id || config_fd < 0) {
+        errno = EINVAL;
+        return fail(error, error_size, "invalid single-generation source registration");
+    }
+    return exchange_config(socket_path, source_fd, -1, config_fd,
+        LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE, LATCD_PRIORITY_LIBRARY,
+        session_id, participant_id, NULL, NULL, error, error_size);
 }
 
 int latcd_client_session_heartbeat(const char *socket_path,

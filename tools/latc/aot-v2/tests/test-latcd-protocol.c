@@ -301,7 +301,8 @@ static int test_configured_requests(int sender, int receiver, int source)
 {
     uint32_t ops[] = { LATCD_OP_SUBMIT_SINGLE_KEYS, LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS,
                        LATCD_OP_PRECOMPILE_SINGLE_SOURCE,
-                       LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS };
+                       LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS,
+                       LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE };
     char error[128] = {0};
     int replies[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, replies)) {
@@ -312,7 +313,8 @@ static int test_configured_requests(int sender, int receiver, int source)
             .magic = LATCD_REQUEST_MAGIC, .version = LATCD_PROTOCOL_VERSION,
             .size = sizeof(packet), .operation = ops[i], .request_id = 71, .sequence = 82,
         };
-        int keys = ops[i] == LATCD_OP_PRECOMPILE_SINGLE_SOURCE ? -1 : source;
+        int keys = ops[i] == LATCD_OP_PRECOMPILE_SINGLE_SOURCE ||
+            ops[i] == LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE ? -1 : source;
         int reply = ops[i] == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS ? replies[1] : -1;
         LatcdRequestV2 received;
         int a, b, cfg, out_reply;

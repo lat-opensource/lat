@@ -66,6 +66,9 @@ enum LatcdOperation {
     /* Source and effective config in; read-only raw TBSET out. Keep the
      * connection open until compile admission or close it to cancel. */
     LATCD_OP_PREPARE_OFFLINE_PLAN = 21,
+    /* Source and sealed config, no TBSET. request_id is the session token;
+     * sequence is its currently attached participant token. */
+    LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE = 22,
 };
 
 #define LATCD_MAX_STATIC_GROUP 32u

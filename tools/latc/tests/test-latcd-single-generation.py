@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -45,16 +47,18 @@ def main():
         assert (result.returncode == 0) == ok, (args, result.returncode, result.stderr)
         return result
 
-    def daemon_args(label, cache, workers=1, compiler=latc):
+    def daemon_args(label, cache, workers=1, compiler=latc, flush_only=True):
         return [latcd, "--serve", "--socket", sock, "--cache-dir", cache,
                 "--latc", compiler, "--runner", runner, "--runtime-dir", runtime,
-                "--workers", str(workers), "--flush-only", "--stats", work / (label + ".json")]
+                "--workers", str(workers), "--stats", work / (label + ".json")] + (
+                    ["--flush-only"] if flush_only else [])
 
     @contextmanager
-    def serve(label, cache, workers=1, compiler=latc, **extra):
+    def serve(label, cache, workers=1, compiler=latc, flush_only=True, **extra):
         stats = work / (label + ".json")
         with (work / (label + ".daemon.log")).open("w") as log:
-            daemon = subprocess.Popen(daemon_args(label, cache, workers, compiler), env={**env, **extra},
+            daemon = subprocess.Popen(daemon_args(label, cache, workers, compiler, flush_only),
+                                      env={**env, **extra},
                                       stdout=log, stderr=log)
             try:
                 deadline = time.monotonic() + 15
@@ -75,6 +79,15 @@ def main():
     def current(cache):
         return cache / (digest + ".current")
 
+    def session_request(operation, session_id, participant):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
+            connection.settimeout(5)
+            connection.connect(str(sock))
+            connection.sendall(struct.pack("=IHHIIQQ", 0x4c415444, 2, 32,
+                                           operation, 0, session_id, participant))
+            reply = connection.recv(264)
+        assert struct.unpack_from("=IHHi", reply) == (0x4c415452, 2, 264, 0), reply
+
     def assert_pair(cache):
         manifest = configparser.ConfigParser()
         manifest.read(current(cache))
@@ -89,17 +102,35 @@ def main():
 
     jit = run("jit", [runner, guest], {**env, "LATX_AOT_V2": "0"}).stdout
     single = work / "single"
-    with serve("default", single):
+    with serve("default", single, flush_only=False, LATCD_COMPILE_TIMING="1"):
         raw = work / "unconfigured.tbset"
         raw.write_bytes(b"must not enter the compiler")
         rejected = run("reject-unconfigured",
                        [latcd, "--submit", "--socket", sock, "--tbset", raw, guest],
                        env, ok=False)
         assert b"requires effective configuration" in rejected.stdout + rejected.stderr
-        cold = run("cold", [runner, guest], guest_env(single))
-        assert cold.stdout == jit and b"compiler_submissions=1" in cold.stderr
-        flush("cold-flush")
+        session_id, holder, runner_id = 0xc01d, 0x01, 0x02
+        session_request(12, session_id, holder)
+        cold = run("cold", [runner, guest], guest_env(single,
+            LATX_AOT_V2_SESSION_ID=f"{session_id:016x}",
+            LATX_AOT_V2_PARTICIPANT_ID=f"{runner_id:016x}"))
+        assert cold.stdout == jit, cold.stderr
+        assert b"compiler_submissions=0 compiler_submission_failures=0" in cold.stderr
+        assert b"source_registrations=1 source_registration_failures=0" in cold.stderr
+        time.sleep(1.2)  # Longer than the default empty-session close interval.
+        stats_path = work / "default.json"
+        stats = json.loads(stats_path.read_text())
+        assert stats["deferred_sources"] == stats["session_participants"] == 1, stats
+        assert stats["queued"] == stats["compiled"] == 0, stats
+        assert not current(single).exists()
+        assert not list(single.rglob("*.tbset"))
+        session_request(14, session_id, holder)
+        deadline = time.monotonic() + 45
+        while json.loads(stats_path.read_text())["compiled"] != 1:
+            assert time.monotonic() < deadline, stats_path.read_text()
+            time.sleep(0.02)
         published = assert_pair(single)
+    assert (work / "default.daemon.log").read_bytes().count(b"mode=static-discovery status=ok") == 1
 
     def warm(label):
         trace = work / (label + ".trace")
@@ -110,6 +141,7 @@ def main():
         result = run(label, args, guest_env(single, LATC_STRICT_FILE_AOT="1"))
         assert result.stdout == jit and b"module=registered" in result.stderr
         assert b"compiler_submissions=0 compiler_submission_failures=0" in result.stderr
+        assert b"source_registrations=0 source_registration_failures=0" in result.stderr
         if tracer:
             assert "AF_UNIX" not in trace.read_text(), trace
         assert assert_pair(single) == published
@@ -213,6 +245,10 @@ def main():
     static = work / "static.tbset"
     run("static", [latc, "emit-static-tbset", guest, "-o", static,
                    "--translation-config", effective], env)
+    module, = single.glob("*.so")
+    missing = run("cold-static-missing", [latc, "missing-module-tbset", module, static,
+                  "-o", work / "cold-static-missing.tbset"], env)
+    assert b"missing_tb_keys=0\n" in missing.stdout
     precompile = [latcd, "--precompile", "--socket", sock, "--x86-rootfs", rootfs,
                   "--latc", latc, "--jobs", "1", "--translation-config"]
     invalid = work / "invalid.bin"
