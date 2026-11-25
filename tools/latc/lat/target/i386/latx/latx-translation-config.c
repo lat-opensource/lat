@@ -78,8 +78,7 @@ bool latx_translation_config_native_replay_digest(uint8_t digest[32])
     return native_replay;
 }
 
-void latx_translation_config_capture(CPUX86State *env, uint32_t cflags,
-                                    LatTranslationConfig *output)
+static const LatTranslationConfig *translation_config_template(void)
 {
     /* Keep only immutable build metadata; recapture all effective values. */
     static __thread LatTranslationConfig capture_template;
@@ -95,10 +94,18 @@ void latx_translation_config_capture(CPUX86State *env, uint32_t cflags,
             g_error("cannot initialize translation configuration: %s", error);
         }
     }
-    *output = capture_template;
+    return &capture_template;
+}
 
+static inline __attribute__((always_inline)) bool translation_config_values(
+    CPUX86State *env, uint32_t cflags, int64_t *out, const int64_t *expected)
+{
     /* Export parsed integers, never raw environment text or its provenance. */
-#define VALUE(id, value) output->values[LAT_CONFIG_##id] = (int64_t)(value)
+#define VALUE(id, value) do {                                           \
+    int64_t actual = (int64_t)(value);                                  \
+    if (out) out[LAT_CONFIG_##id] = actual;                              \
+    else if (expected[LAT_CONFIG_##id] != actual) return false;         \
+} while (0)
     VALUE(ANONYM, option_anonym);
     VALUE(AVX512_SUPPORTED, LATC_TRANSLATOR_AVX512_SUPPORTED);
 #ifdef CONFIG_LATX_AVX_OPT
@@ -159,7 +166,34 @@ void latx_translation_config_capture(CPUX86State *env, uint32_t cflags,
     VALUE(X86_CPUID_XLEVEL, env->cpuid_xlevel);
     VALUE(X86_CPUID_XLEVEL2, env->cpuid_xlevel2);
 #undef VALUE
+    return true;
+}
+
+void latx_translation_config_capture(CPUX86State *env, uint32_t cflags,
+                                    LatTranslationConfig *output)
+{
+    *output = *translation_config_template();
+    translation_config_values(env, cflags, output->values, NULL);
     memcpy(output->features, env->features, sizeof(env->features));
+}
+
+bool latx_translation_config_decode_live(const void *encoded, size_t size,
+                                         LatTranslationConfig *decoded)
+{
+    const LatTranslationConfig *base = translation_config_template();
+    return !lat_translation_config_decode(encoded, size, base->build_id,
+                                           decoded, NULL, 0) &&
+        decoded->guest_abi == base->guest_abi &&
+        decoded->feature_count == base->feature_count &&
+        decoded->compatibility_complete == base->compatibility_complete &&
+        decoded->native_replay_domain == base->native_replay_domain;
+}
+
+bool latx_translation_config_matches_live(CPUX86State *env, uint32_t cflags,
+                                          const LatTranslationConfig *decoded)
+{
+    return translation_config_values(env, cflags, NULL, decoded->values) &&
+        !memcmp(env->features, decoded->features, sizeof(env->features));
 }
 
 bool latx_single_generation_config(CPUX86State *env, uint32_t cflags,

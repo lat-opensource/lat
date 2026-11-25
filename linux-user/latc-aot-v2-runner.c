@@ -53,12 +53,28 @@ typedef struct LatAotV2RuntimeModule {
     char *path;
     bool legacy_fast_cache;
     const LatAotPeConfigV2 *pe_config;
+    LatTranslationConfig pe_live_config;
+    bool pe_live_config_valid;
     struct LatAotV2RuntimeModule *next;
 } LatAotV2RuntimeModule;
 
 static uint8_t single_config_digest[32];
 static bool single_config_ready;
 static GBytes *single_cold_config;
+
+static const LatAotPeConfigV2 *prepare_pe_config(
+    LatAotV2RuntimeModule *module)
+{
+    const LatAotPeConfigV2 *config =
+        lat_aot_v2_module_pe_config(&module->loaded);
+    if (config && config->encoded_size <= sizeof(config->encoded) &&
+        latx_translation_config_decode_live(config->encoded,
+                                            config->encoded_size,
+                                            &module->pe_live_config)) {
+        module->pe_live_config_valid = true;
+    }
+    return config;
+}
 
 void latc_aot_v2_set_single_config(const uint8_t digest[32], GBytes *encoded)
 {
@@ -4445,7 +4461,7 @@ static int load_single_module(const char *cache, const uint8_t source_sha256[32]
         return -1;
     }
     if (pe_image) {
-        module->pe_config = lat_aot_v2_module_pe_config(&module->loaded);
+        module->pe_config = prepare_pe_config(module);
         if (!module->pe_config) {
             snprintf(error, error_size, "invalid AOT PE configuration metadata");
             dlclose(module->loaded.dl_handle);
@@ -4551,8 +4567,7 @@ static int load_cached_modules(const uint8_t source_sha256[32],
                             path);
                 }
                 if (pe_image) {
-                    module->pe_config =
-                        lat_aot_v2_module_pe_config(&module->loaded);
+                    module->pe_config = prepare_pe_config(module);
                     if (!module->pe_config) {
                         snprintf(error, error_size,
                                  "invalid AOT PE configuration metadata");
@@ -5170,10 +5185,9 @@ static bool pe_module_config_matches(const LatAotV2RuntimeModule *module,
     if (cached_disable_jrra_stack) {
         return true;
     }
-    LatTranslationConfig actual;
-    latx_translation_config_capture(cpu->env_ptr, cflags, &actual);
-    return lat_translation_config_matches_encoded(&actual, expected->encoded,
-                                                   expected->encoded_size);
+    return module->pe_live_config_valid &&
+        latx_translation_config_matches_live(cpu->env_ptr, cflags,
+                                             &module->pe_live_config);
 }
 
 static int reject_pe_registration(const LatAotV2PeSourceMapping *source,
