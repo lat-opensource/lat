@@ -1692,6 +1692,10 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         g_strdup_printf("LATC_SINGLE_GEN_PUBLISH_REQUESTS=%s", requests_path) : NULL;
     g_autofree char *plan_environment = prepared_plan ?
         g_strdup_printf("LATC_OFFLINE_PREPARED_PLAN=%s", prepared_plan) : NULL;
+    const char *direct_pack = getenv("LATCD_SINGLE_GEN_DIRECT_PACK");
+    g_autofree char *direct_pack_environment = effective_path && requests_path &&
+        !base_native && !base_module && !output_native && direct_pack ?
+        g_strdup_printf("LATC_SINGLE_GEN_DIRECT_PACK=%s", direct_pack) : NULL;
     const char *environment[32];
     size_t environment_count = 0;
     environment[environment_count++] = "PATH=/usr/bin:/bin";
@@ -1737,6 +1741,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (requests_environment) environment[environment_count++] = requests_environment;
     if (single_static_requests) environment[environment_count++] = "LATC_SINGLE_GEN_STATIC_REQUESTS=1";
     if (plan_environment) environment[environment_count++] = plan_environment;
+    if (direct_pack_environment) environment[environment_count++] = direct_pack_environment;
     environment[environment_count++] = "LATC_SKIP_FINAL_INSPECT=1";
     environment[environment_count] = NULL;
     int64_t compiler_started = g_get_monotonic_time();

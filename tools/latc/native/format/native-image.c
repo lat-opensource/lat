@@ -1046,6 +1046,17 @@ static int get_private_guest(int fd, const uint8_t digest[32], PrivateGuest *gue
     return 0;
 }
 
+int lat_native_image_validate_private(const void *data, size_t size,
+                                      int guest_fd, const uint8_t digest[32],
+                                      char *error, size_t error_size)
+{
+    PrivateGuest guest;
+    if (get_private_guest(guest_fd, digest, &guest, error, error_size)) {
+        return -1;
+    }
+    return validate_image(data, size, &guest, error, error_size);
+}
+
 int lat_native_image_merge_private(const char *base_path, const char *delta_path,
                                    const char *output_path, int guest_fd,
                                    const uint8_t digest[32], bool materialize,

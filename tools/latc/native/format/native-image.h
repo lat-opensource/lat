@@ -8,6 +8,9 @@
 
 int lat_native_image_validate(const void *data, size_t size,
                               char *error, size_t error_size);
+int lat_native_image_validate_private(const void *data, size_t size,
+                                      int guest_fd, const uint8_t digest[32],
+                                      char *error, size_t error_size);
 int lat_native_image_inspect_file(const char *path,
                                   LatNativeImageHeaderV2 *header,
                                   char *error, size_t error_size);

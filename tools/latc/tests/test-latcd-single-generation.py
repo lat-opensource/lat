@@ -32,6 +32,7 @@ def main():
            "LATX_AOT_V2_AUTOSTART": "0", "LATX_AOT_V2_LATCD_SOCKET": str(sock),
            "LATX_AOT_V2_REPORT": "1"}
     for key in ("LATCD_SINGLE_GENERATION", "LATCD_STATIC_GROUP_BOOST",
+                "LATCD_SINGLE_GEN_DIRECT_PACK", "LATC_SINGLE_GEN_DIRECT_PACK",
                 "LATX_AOT_V2_SINGLE_GEN_COLD",
                 "LATX_AOT_V2_SINGLE_GEN_READ_ONLY", "LATX_AOT_V2_PRECOMPILE",
                 "LATCD_TRUSTED_CACHE_IDENTITIES", "LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES"):
@@ -175,23 +176,25 @@ def main():
     assert current(v4_copy).read_bytes() == published
 
     multi = work / "multi"
-    with serve("multi", multi, LATCD_SINGLE_GENERATION="0"):
+    with serve("multi", multi, LATCD_SINGLE_GENERATION="0", LATCD_SINGLE_GEN_DIRECT_PACK="1"):
         assert run("multi-cold", [runner, guest], guest_env(multi)).stdout == jit
         flush("multi-flush")
         legacy = current(multi).read_bytes()
         assert json.loads(legacy)["version"] in (2, 3)
+    assert b"direct pack shards=" not in (work / "multi.daemon.log").read_bytes()
     run("refuse-single-on-multi", daemon_args("wrong-mode", multi), env, ok=False)
     assert current(multi).read_bytes() == legacy
 
     interrupted = work / "interrupted"
     failpoint = work / "fail-after-rename"
     failpoint.touch()
-    with serve("interrupted", interrupted,
+    with serve("interrupted", interrupted, LATCD_SINGLE_GEN_DIRECT_PACK="1",
                LATCD_TEST_FAIL_AFTER_SINGLE_CURRENT_RENAME=str(failpoint)):
         run("interrupted-cold", [runner, guest], guest_env(interrupted))
         flush("interrupted-flush", ok=False)
         assert current(interrupted).exists()
         assert (interrupted / ".latcd.lock").read_bytes().startswith(b"S\n")
+    assert b"direct pack shards=" in (work / "interrupted.daemon.log").read_bytes()
     with serve("recovered", interrupted):
         assert_pair(interrupted)
         assert json.loads((work / "recovered.json").read_text())["compiled"] == 0
@@ -227,6 +230,64 @@ def main():
         assert assert_pair(offline) == checked
     result = run("offline-warm", [runner, guest], guest_env(offline, LATC_STRICT_FILE_AOT="1"))
     assert result.stdout == jit and b"module=registered" in result.stderr
+    assert b"direct pack shards=" not in (work / "offline.daemon.log").read_bytes()
+
+    direct_options = {"LATCD_SINGLE_GEN_DIRECT_PACK": "1", "LATC_TBPLAN_BATCH_SIZE": "1"}
+    direct = work / "direct"
+    with serve("direct", direct, **direct_options):
+        out = run("direct-precompile", precompile + [effective, "/" + guest.name], env)
+        assert b"compiled=1\nfailed=0" in out.stdout
+        assert_pair(direct)
+    direct_log = (work / "direct.daemon.log").read_bytes()
+    match = re.search(rb"latc: direct pack shards=(\d+)", direct_log)
+    assert match and int(match[1]) > 1, direct_log
+    result = run("direct-warm", [runner, guest], guest_env(direct, LATC_STRICT_FILE_AOT="1"))
+    assert result.stdout == jit and b"module=registered" in result.stderr
+    assert not list(tmp.iterdir()), list(tmp.iterdir())
+
+    before_current = work / "direct-before-current"
+    before_fault = work / "before-current-fault"
+    before_fault.touch()
+    with serve("direct-before-current", before_current, **direct_options,
+               LATCD_TEST_FAIL_BEFORE_MANIFEST=str(before_fault)):
+        run("direct-publish-failed", precompile + [effective, "/" + guest.name], env, ok=False)
+        assert not current(before_current).exists()
+        assert not list(before_current.rglob("*.so"))
+    failure_log = (work / "direct-before-current.daemon.log").read_bytes()
+    assert b"direct pack shards=" in failure_log, failure_log
+    assert b"injected failure before single-generation current rename" in failure_log, failure_log
+
+    # Call the installed compiler script directly to fault a private shard
+    # after Stage1 exports it, while preserving the real supervisor fd handoff.
+    shim = work / "direct-corrupt-latc"
+    shim.write_text("#!/bin/sh\nset -eu\n"
+                    'if [ "$1" = emit-aot-v2-shards ]; then\n'
+                    '    test -s "$2/shard-0.native"\n'
+                    '    : > "$2/shard-0.native"\n'
+                    'fi\n'
+                    f'exec {shlex.quote(str(latc))} "$@"\n')
+    shim.chmod(0o700)
+    broken = work / "broken.so"
+    isolated = work / "direct-corrupt-tmp"
+    isolated.mkdir(mode=0o700)
+    compile_script = prefix / "libexec/latc/scripts/compile-aot-v2-module.sh"
+    compile_env = {**env, "TMPDIR": str(isolated), "LATC_TRUSTED_SOURCE_SHA256": digest,
+                   "LATC_TBPLAN_BATCH_SIZE": "1", "LATC_SINGLE_GEN_CONFIG_VERIFY": str(effective),
+                   "LATC_SINGLE_GEN_PUBLISH_REQUESTS": str(static)}
+    modules = []
+    for flag in ("0", "1"):
+        target = work / f"compare-{flag}" / "module.so"
+        target.parent.mkdir()
+        compiled = run(f"direct-compare-{flag}",
+                       [compile_script, latc, runner, guest, runtime, target, static],
+                       {**compile_env, "LATC_SINGLE_GEN_DIRECT_PACK": flag})
+        assert (b"direct pack shards=" in compiled.stderr) == (flag == "1")
+        modules.append(target.read_bytes())
+    assert modules[0] == modules[1]
+    rejected = run("direct-corrupt", [compile_script, shim, runner, guest, runtime, broken, static],
+                   {**compile_env, "LATC_SINGLE_GEN_DIRECT_PACK": "1"}, ok=False)
+    assert b"native image is truncated" in rejected.stderr, rejected.stderr
+    assert not broken.exists() and not list(isolated.iterdir())
 
     batch = work / "batch"
     variant = rootfs / "second-guest"

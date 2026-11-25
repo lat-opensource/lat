@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
 
+prepacked=0
+if [ "${1:-}" = --prepacked ]; then
+    prepacked=1
+    shift
+fi
+
 if [ "$#" -lt 4 ] || [ "$#" -gt 6 ]; then
     echo "usage: $0 LATC NATIVE_IMAGE RUNTIME_DIRECTORY OUTPUT [X86_GUEST [TBSET]]" >&2
     exit 2
@@ -36,12 +42,19 @@ script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 include_dir=$(dirname "$script_dir")/aot-v2/include
 case "$runtime_dir" in /*) ;; *) runtime_dir="$(pwd)/$runtime_dir";; esac
 case "$output" in /*) ;; *) output="$(pwd)/$output";; esac
-work=$(mktemp -d "${TMPDIR:-/tmp}/latc-aot-v2-link.XXXXXX")
-trap 'rm -rf "$work"' EXIT HUP INT TERM
+if [ "$prepacked" -eq 1 ]; then
+    work=$native_image
+else
+    work=$(mktemp -d "${TMPDIR:-/tmp}/latc-aot-v2-link.XXXXXX")
+    trap 'rm -rf "$work"' EXIT HUP INT TERM
+fi
 
 reuse_plan_cfg=${LATC_REUSE_PLAN_CFG:-0}
 case "$reuse_plan_cfg" in 0|1) ;; *) echo 'latc: invalid LATC_REUSE_PLAN_CFG' >&2; exit 2 ;; esac
-if [ "$reuse_plan_cfg" -eq 1 ] && [ -z "${LATC_NATIVE_BASE:-}" ]; then
+if [ "$prepacked" -eq 1 ]; then
+    test -s "$work/module.S"
+    test -s "$work/module.c"
+elif [ "$reuse_plan_cfg" -eq 1 ] && [ -z "${LATC_NATIVE_BASE:-}" ]; then
     if [ -z "$tbset" ] || [ -z "$guest" ] || [ -z "${LATC_NATIVE_PLAN_DIRECTORY:-}" ]; then
         echo 'latc: base CFG reuse requires a current job plan, guest and original TB set' >&2
         exit 1

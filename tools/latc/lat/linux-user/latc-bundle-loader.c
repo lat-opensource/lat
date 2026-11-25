@@ -801,7 +801,8 @@ static bool sealed_worker_environment(char *const fields[5])
         !setenv("LATX_AOT_V2_AUTOSTART", "0", 1) && !setenv("LATC_EMIT_AOT", "1", 1);
 }
 
-static int sealed_native_operation(char *const fields[5], size_t count)
+static int sealed_native_operation(const char *directory,
+                                   char *const fields[5], size_t count)
 {
     uint8_t digest[32];
     char error[256] = {0};
@@ -813,7 +814,34 @@ static int sealed_native_operation(char *const fields[5], size_t count)
      * identity can come from a socket request or a caller-supplied fd. */
     int rc;
     bool materialize = !strcmp(fields[0], "merge-materialize-native");
-    if (count == 4 && (materialize || !strcmp(fields[0], "merge-native"))) {
+    if (count == 3 && !strcmp(fields[0], "emit-module-sources")) {
+        const char *latc = getenv("LATC_STAGE1_PACK_COMPILER");
+        const char *guest = getenv("LATC_STAGE1_PACK_GUEST");
+        const char *tbset = getenv("LATC_STAGE1_PACK_TBSET");
+        const char *plan = getenv("LATC_STAGE1_PACK_PLAN");
+        const char *config = getenv("LATC_SINGLE_GEN_CONFIG_VERIFY");
+        if (!latc || !*latc || !guest || !*guest || !tbset || !*tbset ||
+            !plan || !*plan || !config || !*config) {
+            return EXIT_FAILURE;
+        }
+        /* Only the exec child gets a non-CLOEXEC copy of the trusted fd. */
+        int fd = fcntl(sealed_guest_fd, F_DUPFD, 3);
+        if (fd < 0) {
+            return EXIT_FAILURE;
+        }
+        char fd_text[32], source[65];
+        snprintf(fd_text, sizeof(fd_text), "%d", fd);
+        for (size_t i = 0; i < sizeof(digest); i++) {
+            snprintf(source + 2 * i, 3, "%02x", digest[i]);
+        }
+        execl(latc, latc, "emit-aot-v2-shards", directory, fields[2],
+              fields[1], fd_text, source, "--guest", guest, "--tbset", tbset,
+              "--plan-directory", plan, "--translation-config", config,
+              (char *)NULL);
+        fprintf(stderr, "latc: cannot exec direct pack compiler: %s\n", strerror(errno));
+        close(fd);
+        return EXIT_FAILURE;
+    } else if (count == 4 && (materialize || !strcmp(fields[0], "merge-native"))) {
         rc = lat_native_image_merge_private(fields[1], fields[2], fields[3],
                                              sealed_guest_fd, digest, materialize,
                                              error, sizeof(error));
@@ -880,7 +908,7 @@ static int sealed_supervise(int *argc, char **argv, pid_t owner)
                         _exit(EXIT_FAILURE);
                     }
                     if (count != ARRAY_SIZE(fields)) {
-                        _exit(sealed_native_operation(fields, count));
+                        _exit(sealed_native_operation(argv[2], fields, count));
                     }
                     if (!sealed_worker_environment(fields)) {
                         _exit(EXIT_FAILURE);

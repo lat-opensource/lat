@@ -60,6 +60,7 @@ esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/latc-native.XXXXXX")
 sealed_pid=
 private_guest=0
+direct_pack=0
 cleanup()
 {
     if [ -n "$sealed_pid" ]; then
@@ -234,6 +235,12 @@ if [ "$planned" -eq 1 ]; then
                 if [ -n "${LATC_SINGLE_GEN_CONFIG_VERIFY:-}" ] && [ -z "$paired" ]; then
                     private_guest=1
                 fi
+                if [ "$private_guest" -eq 1 ] && [ -n "${LATC_DIRECT_PACK_SOURCES:-}" ] &&
+                   [ "$(wc -l <"$work/parts")" -le 1023 ]; then
+                    direct_pack=1
+                    export LATC_STAGE1_PACK_COMPILER="$latc" LATC_STAGE1_PACK_GUEST="$guest"
+                    export LATC_STAGE1_PACK_TBSET="$tbset" LATC_STAGE1_PACK_PLAN="$plan"
+                fi
                 LATC_STAGE1_PRIVATE_NATIVE=$private_guest \
                     "$shared_stage1" --latc-sealed-stage1-supervise "$work" "$$" \
                     </dev/null >/dev/null &
@@ -278,6 +285,11 @@ if [ "$planned" -eq 1 ]; then
             shard_compile_ns=$((shard_compile_ns + shard_translated - shard_start))
         fi
         if [ -n "$paired" ]; then rm -f "$part"; fi
+        if [ "$direct_pack" -eq 1 ]; then
+            mv "$image" "$work/shard-$index.native"
+            index=$((index + 1))
+            continue
+        fi
         level=0
         while [ -f "$work/level-$level.native" ]; do
             merge_native "$work/level-$level.native" "$image" \
@@ -300,6 +312,17 @@ if [ "$planned" -eq 1 ]; then
     report_timing translation_shards
     if [ "$timing" -eq 1 ]; then
         echo "latc: compile timing source=$timing_source shard_compile_ms=$((shard_compile_ns / 1000000)) shard_merge_ms=$((shard_merge_ns / 1000000))" >&2
+    fi
+    if [ "$direct_pack" -eq 1 ]; then
+        if [ "$status" -eq 0 ]; then
+            "$shared_stage1" --latc-sealed-stage1-request "$work" "$sealed_pid" \
+                emit-module-sources "$index" "$LATC_DIRECT_PACK_SOURCES" \
+                >/dev/null || status=$?
+        fi
+        if [ "$status" -eq 0 ]; then stop_supervisor || status=$?; fi
+        if [ "$status" -eq 0 ]; then echo "latc: direct pack shards=$index" >&2; fi
+        report_timing native_shard_pack
+        exit "$status"
     fi
     merged_output=$output
     if [ "$private_guest" -eq 1 ]; then merged_output=$work/combined.native; fi

@@ -955,12 +955,44 @@ int main(int argc, char **argv)
         }
         return split_tbset(argv[2], argv[3], argv[4]);
     }
-    if (strcmp(argv[1], "emit-aot-v2") == 0) {
+    bool sharded_emit = !strcmp(argv[1], "emit-aot-v2-shards");
+    if (sharded_emit || strcmp(argv[1], "emit-aot-v2") == 0) {
         char error[256] = {0};
         const char *guest = NULL, *tbset = NULL, *plan = NULL, *config = NULL;
-        if (argc > 4 && g_str_has_prefix(argv[4], "--")) {
-            if (argc != 12) { usage(argv[0]); return 2; }
-            for (int i = 4; i < argc; i += 2) {
+        uint8_t sealed_digest[32];
+        int guest_fd = -1;
+        size_t shard_count = 0;
+        int opts = sharded_emit ? 7 : 4;
+        if (sharded_emit) {
+            if (argc != opts + 8 || strlen(argv[6]) != 64) {
+                return 2;
+            }
+            char *end;
+            guint64 count = g_ascii_strtoull(argv[4], &end, 10);
+            if (!count || *end || count > LAT_DIRECT_PACK_MAX_SHARDS) {
+                fprintf(stderr, "latc: invalid direct pack shard count\n");
+                return 2;
+            }
+            shard_count = count;
+            guint64 fd = g_ascii_strtoull(argv[5], &end, 10);
+            if (fd < 3 || *end || fd > INT_MAX ||
+                fcntl((int)fd, F_SETFD, FD_CLOEXEC) < 0) {
+                fprintf(stderr, "latc: invalid direct pack guest descriptor\n");
+                return 2;
+            }
+            guest_fd = fd;
+            for (size_t i = 0; i < sizeof(sealed_digest); i++) {
+                int hi = g_ascii_xdigit_value(argv[6][2 * i]);
+                int lo = g_ascii_xdigit_value(argv[6][2 * i + 1]);
+                if (hi < 0 || lo < 0) {
+                    return 2;
+                }
+                sealed_digest[i] = (hi << 4) | lo;
+            }
+        }
+        if (sharded_emit || (argc > opts && g_str_has_prefix(argv[opts], "--"))) {
+            if (argc != opts + 8) { usage(argv[0]); return 2; }
+            for (int i = opts; i < argc; i += 2) {
                 if (!strcmp(argv[i], "--guest") && !guest) guest = argv[i + 1];
                 else if (!strcmp(argv[i], "--tbset") && !tbset) tbset = argv[i + 1];
                 else if (!strcmp(argv[i], "--plan-directory") && !plan) plan = argv[i + 1];
@@ -1045,8 +1077,22 @@ int main(int argc, char **argv)
                                   G_GINT64_FORMAT "\n", source, cfg_us / 1000);
             }
             gint64 pack_start = cfg_start ? g_get_monotonic_time() : 0;
-            result = lat_aot_v2_emit_module_sources_with_cfg(
-                argv[2], argv[3], &program, digest, error, sizeof(error));
+            if (sharded_emit) {
+                uint8_t config_digest[32];
+                result = -1;
+                if (memcmp(digest, sealed_digest, sizeof(digest))) {
+                    snprintf(error, sizeof(error), "CFG guest differs from sealed guest");
+                } else if (!latc_plan_cfg_config_digest(config, config_digest,
+                                                        error, sizeof(error))) {
+                    result = lat_aot_v2_emit_module_sources_from_shards(
+                        argv[2], shard_count, guest_fd, argv[3], &program, digest,
+                        config_digest, LATC_BUILD_ID, error, sizeof(error));
+                }
+                close(guest_fd);
+            } else {
+                result = lat_aot_v2_emit_module_sources_with_cfg(
+                    argv[2], argv[3], &program, digest, error, sizeof(error));
+            }
             if (cfg_start) {
                 fprintf(stderr, "latc: compile timing source=%s"
                         " emit_tbset_apply_ms=%" G_GINT64_FORMAT

@@ -2764,45 +2764,48 @@ static int emit_assembly(const char *path, const ModulePack *pack,
     return result;
 }
 
-static int emit_module_sources(const char *native_image,
+typedef void (*PopulateModulePack)(ModulePack *pack, void *input);
+
+static void populate_image(ModulePack *pack, void *input)
+{
+    const unsigned char *image = input;
+    const LatNativeImageHeaderV2 *h = input;
+    memcpy(pack->tbs, image + h->tb_table_offset,
+           h->tb_count * sizeof(*pack->tbs));
+    memcpy(pack->relocations, image + h->relocation_offset,
+           h->relocation_count * sizeof(*pack->relocations));
+    memcpy(pack->pc_maps, image + h->pc_map_offset,
+           h->pc_map_count * sizeof(*pack->pc_maps));
+    memset(pack->code, 0, pack->runtime_prefix);
+    memcpy(pack->code + pack->runtime_prefix, image + h->code_offset,
+           h->code_size);
+}
+
+static int emit_module_pack(const LatNativeImageHeaderV2 *original,
+                               PopulateModulePack populate, void *input,
+                               const uint8_t *pe_config,
                                const char *output_directory,
                                const CfgProgram *program,
                                const uint8_t guest_sha256[32],
                                char *error, size_t error_size)
 {
-    gchar *image = NULL;
-    gsize image_size = 0;
-    if (!native_image || !output_directory ||
-        !g_file_get_contents(native_image, &image, &image_size, NULL)) {
-        return fail(error, error_size, "cannot read native image %s",
-                    native_image ? native_image : "(null)");
-    }
-    if (lat_native_image_validate(image, image_size, error, error_size)) {
-        g_free(image);
-        return -1;
-    }
     if (g_mkdir_with_parents(output_directory, 0700)) {
-        g_free(image);
         return fail(error, error_size, "cannot create output directory %s",
                     output_directory);
     }
-    const LatNativeImageHeaderV2 *original = (const void *)image;
     if (original->flags & LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED) {
-        g_free(image);
         return fail(error, error_size,
                     "native configuration replay is not authorized for modules");
     }
     LatNativeImageHeaderV2 adjusted = *original;
     uint64_t prefix = original->code_size >= (UINT64_C(1) << 31) ? 4096 : 0;
     if (original->code_size > SIZE_MAX - prefix) {
-        g_free(image);
         return fail(error, error_size, "native code prefix overflows");
     }
     adjusted.code_size += prefix;
     const LatNativeImageHeaderV2 *header = &adjusted;
     if (program && (!guest_sha256 ||
                     memcmp(header->guest_sha256, guest_sha256, 32))) {
-        g_free(image);
         return fail(error, error_size,
                     "CFG guest digest differs from native image");
     }
@@ -2837,12 +2840,7 @@ static int emit_module_sources(const char *native_image,
         .fallback_indexes = g_hash_table_new_full(
             g_int64_hash, g_int64_equal, g_free, NULL),
     };
-    memcpy(pack.tbs, image + header->tb_table_offset,
-           header->tb_count * sizeof(*pack.tbs));
-    memcpy(pack.relocations, image + header->relocation_offset,
-           header->relocation_count * sizeof(*pack.relocations));
-    memcpy(pack.pc_maps, image + header->pc_map_offset,
-           header->pc_map_count * sizeof(*pack.pc_maps));
+    populate(&pack, input);
     shift_runtime_prefix(&pack);
     for (uint64_t i = 0; i < header->tb_count; i++) {
         const LatNativeTbV1 *tb = &pack.tbs[i];
@@ -2869,8 +2867,6 @@ static int emit_module_sources(const char *native_image,
         pack.relocation_patch_targets[i] = pack.relocation_targets[i];
     }
     allocate_fallback_stubs(&pack);
-    memset(pack.code, 0, prefix);
-    memcpy(pack.code + prefix, image + header->code_offset, original->code_size);
     int all_ranges_valid = all_tb_ranges_valid(&pack);
     pack.preserve_native_layout = header->tu_count != 0;
     if (all_ranges_valid) {
@@ -2908,9 +2904,6 @@ static int emit_module_sources(const char *native_image,
         char *text_path = g_build_filename(output_directory, "text.bin", NULL);
         char *metadata_path = g_build_filename(output_directory, "module.c", NULL);
         char *assembly_path = g_build_filename(output_directory, "module.S", NULL);
-        const uint8_t *pe_config = header->flags & LAT_NATIVE_IMAGE_PE_CONFIG ?
-            (const uint8_t *)image + image_size -
-                header->translation_config_size : NULL;
         if (write_all(text_path, pack.code, header->code_size,
                       error, error_size) ||
             emit_tables(output_directory, &pack, error, error_size) ||
@@ -2944,8 +2937,31 @@ static int emit_module_sources(const char *native_image,
     g_free(pack.pc_maps);
     g_free(pack.relocations);
     g_free(pack.tbs);
-    g_free(image);
     return result;
+}
+
+static int emit_module_sources(const char *native_image,
+                               const char *output_directory,
+                               const CfgProgram *program,
+                               const uint8_t guest_sha256[32],
+                               char *error, size_t error_size)
+{
+    g_autofree gchar *image = NULL;
+    gsize image_size = 0;
+    if (!native_image || !output_directory ||
+        !g_file_get_contents(native_image, &image, &image_size, NULL)) {
+        return fail(error, error_size, "cannot read native image %s",
+                    native_image ? native_image : "(null)");
+    }
+    if (lat_native_image_validate(image, image_size, error, error_size)) {
+        return -1;
+    }
+    const LatNativeImageHeaderV2 *header = (const void *)image;
+    const uint8_t *pe_config = header->flags & LAT_NATIVE_IMAGE_PE_CONFIG ?
+        (const uint8_t *)image + image_size - header->translation_config_size : NULL;
+    return emit_module_pack(header, populate_image, image, pe_config,
+                            output_directory, program, guest_sha256,
+                            error, error_size);
 }
 
 int lat_aot_v2_emit_module_sources(const char *native_image,
@@ -2963,4 +2979,245 @@ int lat_aot_v2_emit_module_sources_with_cfg(
 {
     return emit_module_sources(native_image, output_directory, program,
                                guest_sha256, error, error_size);
+}
+
+typedef struct NativeShard {
+    GMappedFile *mapping;
+    const unsigned char *bytes;
+    const LatNativeImageHeaderV2 *header;
+    const LatNativeTbV1 *tbs;
+    const LatNativeRelocationV1 *relocations;
+    const LatNativePcMapV2 *pc_maps;
+    uint32_t *tb_indexes;
+    uint64_t code_base;
+    uint64_t tu_base;
+    uint64_t next_tb;
+} NativeShard;
+
+typedef struct ShardInput {
+    NativeShard *shards;
+    size_t count;
+} ShardInput;
+
+typedef struct ShardLayout {
+    size_t begin, end;
+    uint64_t size, alignment;
+} ShardLayout;
+
+/* Reproduce the old carry/fold tree. The maximum constant alignment of the
+ * right subtree can shift every leaf in that subtree, not just its first. */
+static bool append_shard_layout(NativeShard *shards, ShardLayout *left,
+                                ShardLayout right)
+{
+    const uint64_t limit = INT64_MAX - 4096;
+    if (left->size > limit - (right.alignment - 1)) {
+        return false;
+    }
+    uint64_t start = (left->size + right.alignment - 1) & ~(right.alignment - 1);
+    if (right.size > limit - start) {
+        return false;
+    }
+    for (size_t i = right.begin; i < right.end; i++) {
+        shards[i].code_base += start;
+    }
+    left->end = right.end;
+    left->size = start + right.size;
+    left->alignment = MAX(left->alignment, right.alignment);
+    return true;
+}
+
+static bool shard_precedes(const NativeShard *a, const NativeShard *b)
+{
+    const LatNativeTbV1 *x = &a->tbs[a->next_tb], *y = &b->tbs[b->next_tb];
+    if (x->guest_pc != y->guest_pc) {
+        return x->guest_pc < y->guest_pc;
+    }
+    if (x->flags != y->flags) {
+        return x->flags < y->flags;
+    }
+    return a < b;
+}
+
+static void populate_shards(ModulePack *pack, void *opaque)
+{
+    ShardInput *input = opaque;
+    NativeShard *shards = input->shards;
+    g_autofree NativeShard **heap = g_new(NativeShard *, input->count);
+    size_t used = 0;
+    for (size_t i = 0; i < input->count; i++) {
+        NativeShard *shard = &shards[i];
+        shard->tb_indexes = g_new(uint32_t, shard->header->tb_count);
+        size_t j = used++;
+        while (j && shard_precedes(shard, heap[(j - 1) / 2])) {
+            heap[j] = heap[(j - 1) / 2];
+            j = (j - 1) / 2;
+        }
+        heap[j] = shard;
+    }
+    /* Stable k-way TB merge builds the physical target index for each shard. */
+    for (uint64_t i = 0; used; i++) {
+        NativeShard *shard = heap[0];
+        uint64_t local = shard->next_tb++;
+        shard->tb_indexes[local] = i;
+        pack->tbs[i] = shard->tbs[local];
+        pack->tbs[i].code_offset += shard->code_base;
+        pack->tbs[i].tu_index += shard->tu_base;
+        if (shard->next_tb == shard->header->tb_count) {
+            shard = heap[--used];
+        }
+        size_t j = 0;
+        while (2 * j + 1 < used) {
+            size_t child = 2 * j + 1;
+            if (child + 1 < used && shard_precedes(heap[child + 1], heap[child])) {
+                child++;
+            }
+            if (!shard_precedes(heap[child], shard)) {
+                break;
+            }
+            heap[j] = heap[child];
+            j = child;
+        }
+        if (used) {
+            heap[j] = shard;
+        }
+    }
+
+    uint64_t reloc = 0, map = 0, cursor = 0;
+    memset(pack->code, 0, pack->runtime_prefix);
+    for (size_t i = 0; i < input->count; i++) {
+        NativeShard *shard = &shards[i];
+        const LatNativeImageHeaderV2 *h = shard->header;
+        uint64_t base = shard->code_base;
+        unsigned char *code = pack->code + pack->runtime_prefix;
+        memset(code + cursor, 0, base - cursor);
+        memcpy(code + base, shard->bytes + h->code_offset, h->code_size);
+        cursor = base + h->code_size;
+        for (uint64_t j = 0; j < h->relocation_count; j++) {
+            LatNativeRelocationV1 r = shard->relocations[j];
+            r.code_offset += base;
+            if (r.kind == LAT_NATIVE_RELOC_IMAGE_DATA) {
+                r.addend += base;
+                r.data_object_offset += base;
+            }
+            if (r.physical_target_plus_one) {
+                r.physical_target_plus_one =
+                    shard->tb_indexes[r.physical_target_plus_one - 1] + 1;
+            }
+            pack->relocations[reloc++] = r;
+        }
+        for (uint64_t j = 0; j < h->pc_map_count; j++) {
+            LatNativePcMapV2 m = shard->pc_maps[j];
+            m.host_offset_begin += base;
+            m.host_offset_end += base;
+            pack->pc_maps[map++] = m;
+        }
+        g_clear_pointer(&shard->tb_indexes, g_free);
+        g_clear_pointer(&shard->mapping, g_mapped_file_unref);
+    }
+}
+
+int lat_aot_v2_emit_module_sources_from_shards(
+    const char *directory, size_t count, int guest_fd,
+    const char *output_directory, const CfgProgram *program,
+    const uint8_t guest_sha256[32], const uint8_t config_sha256[32],
+    const char *build_id, char *error, size_t error_size)
+{
+    if (!directory || !count || count > LAT_DIRECT_PACK_MAX_SHARDS ||
+        !output_directory || !program || !guest_sha256 || !config_sha256 ||
+        !build_id || guest_fd < 0) {
+        return fail(error, error_size, "invalid direct pack arguments");
+    }
+    g_autofree NativeShard *shards = g_new0(NativeShard, count);
+    ShardLayout levels[10] = {{0}}, layout = {0};
+    LatNativeImageHeaderV2 summary = {0};
+    int result = -1;
+    for (size_t i = 0; i < count; i++) {
+        NativeShard *s = &shards[i];
+        g_autofree char *path = g_strdup_printf("%s/shard-%zu.native", directory, i);
+        s->mapping = g_mapped_file_new(path, FALSE, NULL);
+        if (!s->mapping) {
+            fail(error, error_size, "cannot map native shard %zu", i);
+            goto out;
+        }
+        s->bytes = (const void *)g_mapped_file_get_contents(s->mapping);
+        if (lat_native_image_validate_private(s->bytes,
+                g_mapped_file_get_length(s->mapping), guest_fd, guest_sha256,
+                error, error_size)) {
+            goto out;
+        }
+        const LatNativeImageHeaderV2 *h = s->header = (const void *)s->bytes;
+        if (!(h->flags & LAT_NATIVE_IMAGE_CONFIG_SINGLE_GENERATION) ||
+            strcmp(h->lat_build_id, build_id) ||
+            memcmp(h->translation_config_sha256, config_sha256, 32)) {
+            fail(error, error_size, "native shard %zu configuration or build differs", i);
+            goto out;
+        }
+        /* The private validator already matched the guest identity and digest. */
+        if (!i) {
+            summary = *h;
+            summary.tb_count = summary.relocation_count = summary.pc_map_count =
+                summary.tu_count = 0;
+        } else if (summary.flags != h->flags ||
+                   summary.guest_entry != h->guest_entry ||
+                   summary.preferred_guest_base != h->preferred_guest_base ||
+                   !!summary.tu_count != !!h->tu_count) {
+            fail(error, error_size, "native shard %zu layout differs", i);
+            goto out;
+        }
+        if (h->code_size > INT64_MAX - 4096 ||
+            h->tb_count > INT_MAX - summary.tb_count ||
+            h->tu_count > UINT32_MAX - summary.tu_count ||
+            h->relocation_count > UINT_MAX - summary.relocation_count ||
+            h->pc_map_count > UINT_MAX - summary.pc_map_count) {
+            fail(error, error_size, "native shard table counts overflow");
+            goto out;
+        }
+        s->tu_base = summary.tu_count;
+        summary.tb_count += h->tb_count;
+        summary.relocation_count += h->relocation_count;
+        summary.pc_map_count += h->pc_map_count;
+        summary.tu_count += h->tu_count;
+        s->tbs = (const void *)(s->bytes + h->tb_table_offset);
+        s->relocations = (const void *)(s->bytes + h->relocation_offset);
+        s->pc_maps = (const void *)(s->bytes + h->pc_map_offset);
+        uint64_t alignment = 32;
+        for (uint64_t j = 0; j < h->relocation_count; j++) {
+            const LatNativeRelocationV1 *r = &s->relocations[j];
+            if (r->kind == LAT_NATIVE_RELOC_IMAGE_DATA) {
+                alignment = MAX(alignment, r->data_object_alignment);
+            }
+        }
+        ShardLayout right = {i, i + 1, h->code_size, alignment};
+        size_t level = 0;
+        while (levels[level].size) {
+            if (!append_shard_layout(shards, &levels[level], right)) {
+                goto overflow;
+            }
+            right = levels[level];
+            levels[level++].size = 0;
+        }
+        levels[level] = right;
+    }
+    for (size_t i = 0; i < G_N_ELEMENTS(levels); i++) {
+        if (levels[i].size) {
+            if (layout.size && !append_shard_layout(shards, &levels[i], layout)) {
+                goto overflow;
+            }
+            layout = levels[i];
+        }
+    }
+    summary.code_size = layout.size;
+    summary.flags &= ~LAT_NATIVE_IMAGE_PRIVATE_GUEST;
+    ShardInput input = {shards, count};
+    result = emit_module_pack(&summary, populate_shards, &input, NULL,
+                              output_directory, program, guest_sha256,
+                              error, error_size);
+    goto out;
+overflow:
+    fail(error, error_size, "native shard code layout overflows");
+out:
+    for (size_t i = 0; i < count; i++) {
+        g_clear_pointer(&shards[i].mapping, g_mapped_file_unref);
+    }
+    return result;
 }

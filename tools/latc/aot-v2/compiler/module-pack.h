@@ -6,6 +6,9 @@
 
 #include "cfg_program.h"
 
+/* Avoid carry-tree levels with two-digit names in the legacy shell fold. */
+#define LAT_DIRECT_PACK_MAX_SHARDS 1023u
+
 int lat_aot_v2_emit_module_sources(const char *native_image,
                                    const char *output_directory,
                                    char *error, size_t error_size);
@@ -14,5 +17,11 @@ int lat_aot_v2_emit_module_sources_with_cfg(
     const CfgProgram *program, const uint8_t guest_sha256[32],
     char *error, size_t error_size);
 void lat_aot_v2_codegen_digest(const char *build_id, uint8_t digest[32]);
+int lat_aot_v2_emit_module_sources_from_shards(
+    const char *directory, size_t count, int guest_fd,
+    const char *output_directory, const CfgProgram *program,
+    const uint8_t guest_sha256[32], const uint8_t config_sha256[32],
+    const char *build_id,
+    char *error, size_t error_size);
 
 #endif

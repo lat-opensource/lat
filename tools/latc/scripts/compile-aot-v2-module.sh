@@ -69,6 +69,19 @@ if [ "$reuse_cfg" = 1 ] && [ "$write_cfg" != 1 ]; then
 fi
 export LATC_REUSE_PLAN_CFG=$reuse_cfg LATC_WRITE_PLAN_CFG=$write_cfg
 
+direct_pack=${LATC_SINGLE_GEN_DIRECT_PACK:-0}
+case "$direct_pack" in
+    0|1) ;;
+    *) echo 'latc: invalid LATC_SINGLE_GEN_DIRECT_PACK' >&2; exit 2 ;;
+esac
+unset LATC_DIRECT_PACK_SOURCES
+if [ "$direct_pack" -eq 1 ] && [ "$reuse_cfg" -eq 1 ] &&
+   [ -n "${LATC_SINGLE_GEN_CONFIG_VERIFY:-}" ] &&
+   [ -n "${LATC_SINGLE_GEN_PUBLISH_REQUESTS:-}" ] &&
+   [ -z "${LATC_NATIVE_BASE:-}${LATC_NATIVE_BASE_MODULE:-}${LATC_NATIVE_OUTPUT:-}" ]; then
+    export LATC_DIRECT_PACK_SOURCES=$work/sources
+fi
+
 set -- --module
 if [ -z "${LATC_NATIVE_BASE:-}${LATC_NATIVE_BASE_MODULE:-}${LATC_NATIVE_OUTPUT:-}" ]; then
     # The job-private image goes straight to the validating module packer.
@@ -94,7 +107,10 @@ if [ -n "${LATC_NATIVE_BASE:-}" ] &&
     native_image=$work/merged.latnative
 fi
 report_timing module_base_merge
-if [ -n "${LATC_NATIVE_BASE:-}" ]; then
+if [ -d "$work/sources" ]; then
+    "$script_dir/link-aot-v2-module.sh" --prepacked "$latc" "$work/sources" \
+        "$runtime_dir" "$output"
+elif [ -n "${LATC_NATIVE_BASE:-}" ]; then
     "$script_dir/link-aot-v2-module.sh" "$latc" "$native_image" \
         "$runtime_dir" "$output"
 elif [ -n "$tbset" ]; then
