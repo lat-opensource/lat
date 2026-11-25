@@ -792,12 +792,15 @@ static void closure_scan_node(LatcTbClosure *closure, uint64_t pc)
         return;
     }
     size_t cursor = 0;
+    size_t starts[254];
+    unsigned instructions = 0;
     Insn insn = {0};
-    for (unsigned count = 0; count < 254 && cursor < available; count++) {
+    while (instructions < G_N_ELEMENTS(starts) && cursor < available) {
         insn = cfg_decode_insn(elf->data + offset, available, pc, cursor);
         if (!insn.len || insn.len > available - cursor) {
             break;
         }
+        starts[instructions++] = cursor;
         cursor += insn.len;
         if (insn.kind != INSN_NORMAL) {
             break;
@@ -829,21 +832,18 @@ static void closure_scan_node(LatcTbClosure *closure, uint64_t pc)
             .func_addr = pc,
         };
         IjmpResult resolved;
-        size_t at = 0;
-        while (at < cursor) {
-            Insn step = cfg_decode_insn(elf->data + offset, available, pc, at);
-            if (!step.len || step.len > cursor - at) {
-                break;
-            }
+        /* Candidates are increasing instruction starts in this ELF section. */
+        IjmpEntryScan scan = {0};
+        for (unsigned i = 0; i < instructions; i++) {
+            size_t at = starts[i];
             context.func_addr = pc + at;
-            if (ijmp_resolve_bounded_pic_entry(&context,
-                    elf->data + offset + at, available - at, &resolved)) {
+            if (ijmp_resolve_next_bounded_pic_entry(&context,
+                    elf->data + offset + at, available - at, &scan, &resolved)) {
                 for (size_t k = 0; k < resolved.count; k++) {
                     targets[count++] = resolved.targets[k];
                 }
                 break;
             }
-            at += step.len;
         }
     }
     closure->target_count = count;

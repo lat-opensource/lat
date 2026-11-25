@@ -146,6 +146,15 @@ int main(void)
     const uint64_t pic_expected[] = {0x101d, 0x1005, 0x101e, 0x101f};
     check(pic, sizeof(pic), table, G_N_ELEMENTS(table),
           pic_expected, G_N_ELEMENTS(pic_expected));
+    /* A later instruction start, not the node start, is the PIC guard. */
+    unsigned char prefixed_pic[sizeof(pic) + 2] = {0x66, 0x90};
+    memcpy(prefixed_pic + 2, pic, sizeof(pic));
+    prefixed_pic[18] -= 2; /* The RIP-relative table remains at 0x2000. */
+    const int32_t prefixed_table[] = {-0xfe1, -0xfe0, -0xfdf};
+    const uint64_t prefixed_expected[] = {0x101f, 0x1007, 0x1020, 0x1021};
+    check(prefixed_pic, sizeof(prefixed_pic), prefixed_table,
+          G_N_ELEMENTS(prefixed_table), prefixed_expected,
+          G_N_ELEMENTS(prefixed_expected));
     const uint64_t unresolved[] = {0x101d, 0x1005};
     check(pic, sizeof(pic), table, 2, unresolved, G_N_ELEMENTS(unresolved));
     unsigned char wrong_base[sizeof(pic)];
