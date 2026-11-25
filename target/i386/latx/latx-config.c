@@ -619,7 +619,7 @@ void latx_aot_v2_fast_jmp_cache_add(CPUState *cs, int h,
                                     const uint64_t *guest_slots_end,
                                     uint64_t guest_slot_count)
 {
-    CPUX86State *env = &X86_CPU(cs)->env;
+    CPUX86State *env = cs->env_ptr;
     LatxAotV2FastTB *entry = &((LatxAotV2FastTB *)
         env->aot_v2_jmp_cache_ptr)[h];
 
@@ -636,7 +636,8 @@ void latx_aot_v2_fast_jmp_cache_add(CPUState *cs, int h,
 void latx_aot_v2_fast_jmp_cache_set_context(CPUState *cs,
                                             const void *context)
 {
-    qatomic_set(&X86_CPU(cs)->env.aot_v2_current_context, context);
+    CPUX86State *env = cs->env_ptr;
+    qatomic_set(&env->aot_v2_current_context, context);
 }
 
 bool latx_fast_jmp_cache_init(void *env)
