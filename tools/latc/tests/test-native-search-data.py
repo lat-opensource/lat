@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise shared native TU ranges against synthetic AOT records."""
+"""Exercise shared native record preparation against synthetic AOT data."""
 
 import os
 from pathlib import Path
@@ -15,6 +15,8 @@ def main():
     end = source.index("\nstatic int extract_native_pc_maps(", begin)
     strip_begin = source.index("static void strip_process_local_search_data(")
     strip_end = source.index("\n#endif", strip_begin)
+    order_begin = source.index("static gint compare_native_pc_map(")
+    order_end = source.index("\nstatic bool native_tb_target_exists(", order_begin)
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -29,6 +31,10 @@ typedef struct {
     uint64_t tb_cache_offset, tb_cache_size, tu_size, tu_search_addr_offset;
 } aot_tb;
 typedef struct { uint64_t code_offset, code_size, search_offset; } LatNativeTuV1;
+typedef struct {
+    uint64_t guest_pc, host_offset_begin, host_offset_end;
+    uint32_t state_record_offset, flags;
+} LatNativePcMapV2;
 '''
     checks = r'''
 int main(void)
@@ -78,6 +84,31 @@ int main(void)
     }
     assert(native_tu_index_for_offset(tus, UINT64_MAX) == -1);
     g_array_free(tus, TRUE);
+    GArray *maps = g_array_new(FALSE, FALSE, sizeof(LatNativePcMapV2));
+    const LatNativePcMapV2 ordered[] = {
+        {.guest_pc = 3, .host_offset_begin = 8, .host_offset_end = 16},
+        {.guest_pc = 2, .host_offset_begin = 16, .host_offset_end = 24},
+        {.guest_pc = 1, .host_offset_begin = 24, .host_offset_end = 32},
+    };
+    g_array_append_vals(maps, ordered, G_N_ELEMENTS(ordered));
+    sort_native_pc_maps(maps);
+    for (unsigned i = 0; i < G_N_ELEMENTS(ordered); i++)
+        assert(g_array_index(maps, LatNativePcMapV2, i).host_offset_begin ==
+               ordered[i].host_offset_begin);
+    g_array_set_size(maps, 0);
+    const LatNativePcMapV2 unordered[] = {
+        {.guest_pc = 3, .host_offset_begin = 24, .host_offset_end = 32},
+        {.guest_pc = 1, .host_offset_begin = 8, .host_offset_end = 16},
+        {.guest_pc = 2, .host_offset_begin = 16, .host_offset_end = 24},
+    };
+    g_array_append_vals(maps, unordered, G_N_ELEMENTS(unordered));
+    sort_native_pc_maps(maps);
+    for (unsigned i = 0; i < G_N_ELEMENTS(unordered); i++) {
+        assert(g_array_index(maps, LatNativePcMapV2, i).host_offset_begin ==
+               (8 + i * 8));
+        assert(g_array_index(maps, LatNativePcMapV2, i).guest_pc == 1 + i);
+    }
+    g_array_free(maps, TRUE);
     return 0;
 }
 '''
@@ -86,7 +117,8 @@ int main(void)
     with tempfile.TemporaryDirectory(prefix="latc-native-search-") as temp:
         path = Path(temp)
         (path / "test.c").write_text(
-            harness + source[begin:end] + source[strip_begin:strip_end] + checks)
+            harness + source[begin:end] + source[strip_begin:strip_end] +
+            source[order_begin:order_end] + checks)
         subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
             "-std=gnu99", "-Wall", "-Wextra", "-Werror", str(path / "test.c"),
             "-o", str(path / "test"), *flags,

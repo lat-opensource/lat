@@ -103,6 +103,17 @@ static gint compare_native_pc_map(gconstpointer left, gconstpointer right)
     return 0;
 }
 
+static void sort_native_pc_maps(GArray *maps)
+{
+    for (guint i = 1; i < maps->len; i++) {
+        if (compare_native_pc_map(&g_array_index(maps, LatNativePcMapV2, i - 1),
+                                  &g_array_index(maps, LatNativePcMapV2, i)) > 0) {
+            g_array_sort(maps, compare_native_pc_map);
+            return;
+        }
+    }
+}
+
 static bool native_tb_target_exists(const GArray *tbs, uint64_t guest_pc,
                                     uint32_t flags)
 {
@@ -1101,7 +1112,7 @@ static int extract_native_pc_maps(GArray *output, const uint8_t *code,
                 "latc: skipped %zu native TBs without stable PC maps\n",
                 skipped);
     }
-    g_array_sort(output, compare_native_pc_map);
+    sort_native_pc_maps(output);
     for (guint i = 1; i < output->len; i++) {
         const LatNativePcMapV2 *previous = &g_array_index(
             output, LatNativePcMapV2, i - 1);
