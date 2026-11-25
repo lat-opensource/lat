@@ -952,6 +952,8 @@ typedef struct NativeTuRange {
     uint64_t search_begin;
 } NativeTuRange;
 
+static gint compare_native_tu_range(gconstpointer left, gconstpointer right);
+
 static uint32_t native_tb_offset_in_tu(const aot_tb *tb)
 {
 #ifdef CONFIG_LATX_TU
@@ -965,35 +967,70 @@ static uint32_t native_tb_offset_in_tu(const aot_tb *tb)
 static int collect_native_tu_ranges(const aot_tb *tbs, size_t tb_count,
                                     uint64_t code_size,
                                     uint64_t aot_code_offset,
-                                    GHashTable **ranges_out,
-                                    GPtrArray **storage_out)
+                                    GPtrArray **storage_out,
+                                    GArray **tb_range_indexes_out)
 {
-    GHashTable *ranges = g_hash_table_new(g_int64_hash, g_int64_equal);
     GPtrArray *storage = g_ptr_array_new_with_free_func(g_free);
+    GArray *tb_range_indexes = g_array_sized_new(
+        FALSE, FALSE, sizeof(uint32_t), tb_count);
+    GHashTable *fallback_ranges = NULL;
+    bool code_sorted = true;
+    uint64_t previous_tu_begin = 0;
 
     for (size_t i = 0; i < tb_count; i++) {
+        uint64_t tb_begin = tbs[i].tb_cache_offset >= aot_code_offset ?
+            tbs[i].tb_cache_offset - aot_code_offset : 0;
+        uint32_t offset_in_tu = native_tb_offset_in_tu(&tbs[i]);
+        if (tbs[i].tb_cache_offset < aot_code_offset ||
+            tb_begin < offset_in_tu) {
+            code_sorted = false;
+        } else {
+            uint64_t tu_begin = tb_begin - offset_in_tu;
+            if (i && tu_begin < previous_tu_begin) code_sorted = false;
+            previous_tu_begin = tu_begin;
+        }
         if (!tbs[i].is_first_tb) {
             continue;
         }
         if (tbs[i].tb_cache_offset < aot_code_offset ||
-            native_tb_offset_in_tu(&tbs[i])) {
+            offset_in_tu) {
             goto fail;
         }
-        uint64_t begin = tbs[i].tb_cache_offset - aot_code_offset;
-        uint64_t end = begin + tbs[i].tu_size;
-        if (begin > code_size || end < begin || end > code_size ||
-            g_hash_table_contains(ranges, &begin)) {
+        uint64_t end = tb_begin + tbs[i].tu_size;
+        if (tb_begin > code_size || end < tb_begin || end > code_size) {
             goto fail;
         }
         NativeTuRange *range = g_new(NativeTuRange, 1);
         *range = (NativeTuRange) {
-            .begin = begin,
+            .begin = tb_begin,
             .end = end,
             .search_begin = end,
         };
         g_ptr_array_add(storage, range);
-        g_hash_table_insert(ranges, &range->begin, range);
     }
+    for (guint i = 1; i < storage->len; i++) {
+        if (compare_native_tu_range(&g_ptr_array_index(storage, i - 1),
+                                    &g_ptr_array_index(storage, i)) > 0) {
+            g_ptr_array_sort(storage, compare_native_tu_range);
+            break;
+        }
+    }
+    for (guint i = 1; i < storage->len; i++) {
+        if (compare_native_tu_range(&g_ptr_array_index(storage, i - 1),
+                                    &g_ptr_array_index(storage, i)) == 0) {
+            goto fail;
+        }
+    }
+    if (!code_sorted) fallback_ranges =
+        g_hash_table_new(g_int64_hash, g_int64_equal);
+    if (fallback_ranges) {
+        for (guint i = 0; i < storage->len; i++) {
+            NativeTuRange *range = g_ptr_array_index(storage, i);
+            g_hash_table_insert(fallback_ranges, &range->begin,
+                                GUINT_TO_POINTER(i + 1));
+        }
+    }
+    guint range_cursor = 0;
     for (size_t i = 0; i < tb_count; i++) {
         if (tbs[i].tb_cache_offset < aot_code_offset) {
             goto fail;
@@ -1003,25 +1040,49 @@ static int collect_native_tu_ranges(const aot_tb *tbs, size_t tb_count,
             goto fail;
         }
         uint64_t tu_begin = tb_begin - native_tb_offset_in_tu(&tbs[i]);
-        NativeTuRange *range = g_hash_table_lookup(ranges, &tu_begin);
+        guint range_index = G_MAXUINT;
+        NativeTuRange *range = NULL;
+        if (code_sorted) {
+            while (range_cursor < storage->len) {
+                NativeTuRange *candidate = g_ptr_array_index(
+                    storage, range_cursor);
+                if (tu_begin < candidate->end) break;
+                range_cursor++;
+            }
+            if (range_cursor < storage->len) {
+                range = g_ptr_array_index(storage, range_cursor);
+                range_index = range_cursor;
+            }
+        } else {
+            range_index = GPOINTER_TO_UINT(g_hash_table_lookup(
+                fallback_ranges, &tu_begin));
+            if (range_index) {
+                range_index--;
+                range = g_ptr_array_index(storage, range_index);
+            }
+        }
         uint64_t tb_end = tb_begin + tbs[i].tb_cache_size;
         bool has_search_data = (tbs[i].bool_flags & IS_TU_TB) ||
                                tbs[i].tu_search_addr_offset;
         uint64_t search_begin = has_search_data ?
             tb_begin + tbs[i].tu_search_addr_offset : tb_end;
-        if (!range || tb_end < tb_begin || tb_end > range->end ||
+        if (!range || range->begin != tu_begin ||
+            tb_end < tb_begin || tb_end > range->end ||
             search_begin < tb_begin || search_begin > range->end) {
             goto fail;
         }
         range->search_begin = MIN(range->search_begin, search_begin);
+        g_array_append_val(tb_range_indexes, range_index);
     }
-    *ranges_out = ranges;
+    if (fallback_ranges) g_hash_table_destroy(fallback_ranges);
     *storage_out = storage;
+    *tb_range_indexes_out = tb_range_indexes;
     return 0;
 
 fail:
-    g_hash_table_destroy(ranges);
+    if (fallback_ranges) g_hash_table_destroy(fallback_ranges);
     g_ptr_array_free(storage, TRUE);
+    g_array_free(tb_range_indexes, TRUE);
     return -1;
 }
 
@@ -1037,7 +1098,6 @@ static gint compare_native_tu_range(gconstpointer left, gconstpointer right)
 
 static int extract_native_tus(GArray *output, GPtrArray *storage)
 {
-    g_ptr_array_sort(storage, compare_native_tu_range);
     for (guint i = 0; i < storage->len; i++) {
         const NativeTuRange *range = g_ptr_array_index(storage, i);
         LatNativeTuV1 tu = {
@@ -1077,7 +1137,9 @@ static int extract_native_pc_maps(GArray *output, const uint8_t *code,
                                   const aot_segment *segments,
                                   const aot_tb *tbs, size_t tb_count,
                                   uint64_t aot_code_offset,
-                                  uint64_t load_bias, GHashTable *ranges)
+                                  uint64_t load_bias,
+                                  const GPtrArray *tu_ranges,
+                                  const GArray *tb_range_indexes)
 {
     size_t skipped = 0;
     for (size_t j = 0; j < tb_count; j++) {
@@ -1087,8 +1149,10 @@ static int extract_native_pc_maps(GArray *output, const uint8_t *code,
             return -1;
         }
         uint64_t code_offset = tbs[j].tb_cache_offset - aot_code_offset;
-        uint64_t tu_begin = code_offset - native_tb_offset_in_tu(&tbs[j]);
-        const NativeTuRange *range = g_hash_table_lookup(ranges, &tu_begin);
+        guint range_index = g_array_index(
+            tb_range_indexes, uint32_t, j);
+        if (range_index >= tu_ranges->len) return -1;
+        const NativeTuRange *range = g_ptr_array_index(tu_ranges, range_index);
         uint64_t guest_pc = segment->details.seg_begin +
                             tbs[j].offset_in_segment;
         if (!range || guest_pc < load_bias) {
@@ -1210,6 +1274,7 @@ int latc_native_export(const char *path, const char *guest_path,
     RelocationOffsetSet relocation_offsets = {0};
     GArray *native_pc_maps = NULL;
     GArray *native_tus = NULL;
+    g_autoptr(GArray) tb_range_indexes = NULL;
     uint8_t *native_code = NULL;
     GByteArray *constant_data = g_byte_array_new();
     GHashTable *constant_offsets = g_hash_table_new(g_direct_hash, g_direct_equal);
@@ -1280,12 +1345,11 @@ int latc_native_export(const char *path, const char *guest_path,
     }
     {
         g_autoptr(GPtrArray) storage = NULL;
-        g_autoptr(GHashTable) ranges = NULL;
         if (collect_native_tu_ranges(tbs, tb_count, code_size, aot_code_offset,
-                                     &ranges, &storage) ||
+                                     &storage, &tb_range_indexes) ||
             extract_native_pc_maps(native_pc_maps, native_code, code_size,
                 header, segments, tbs, tb_count, aot_code_offset,
-                guest_load_bias, ranges) ||
+                guest_load_bias, storage, tb_range_indexes) ||
             extract_native_tus(native_tus, storage)) {
             fprintf(stderr, "latc: cannot export stable native PC map\n");
             goto out;
@@ -1316,8 +1380,8 @@ int latc_native_export(const char *path, const char *guest_path,
             fprintf(stderr, "latc: native TB %zu code range is invalid\n", i);
             goto out;
         }
-        int tu_index = native_tu_index_for_offset(native_tus, code_offset);
-        if (tu_index < 0) {
+        guint tu_index = g_array_index(tb_range_indexes, uint32_t, i);
+        if (tu_index >= native_tus->len) {
             fprintf(stderr, "latc: native TB %zu is outside a TU\n", i);
             goto out;
         }

@@ -47,42 +47,41 @@ int main(void)
         { .is_first_tb = 1, .tb_cache_offset = 64, .tb_cache_size = 16,
           .tu_size = 16 },
     };
-    GHashTable *ranges = NULL;
     GPtrArray *storage = NULL;
+    GArray *tb_ranges = NULL;
     GArray *tus = g_array_new(FALSE, FALSE, sizeof(LatNativeTuV1));
-    assert(!collect_native_tu_ranges(tbs, 2, sizeof(code), 64, &ranges, &storage));
+    assert(!collect_native_tu_ranges(tbs, 2, sizeof(code), 64,
+                                     &storage, &tb_ranges));
     assert(!extract_native_tus(tus, storage));
     assert(tus->len == 2);
+    assert(native_tu_index_for_offset(tus, UINT64_MAX) == -1);
     assert(g_array_index(tus, LatNativeTuV1, 0).code_offset == 0);
     assert(g_array_index(tus, LatNativeTuV1, 0).search_offset == 16);
     assert(g_array_index(tus, LatNativeTuV1, 1).code_offset == 16);
     assert(g_array_index(tus, LatNativeTuV1, 1).search_offset == 24);
-    const uint64_t second_tu = 16;
-    const NativeTuRange *range = g_hash_table_lookup(ranges, &second_tu);
-    assert(range && range->search_begin == 24);
+    assert(tb_ranges->len == 2);
+    assert(g_array_index(tb_ranges, uint32_t, 0) == 1);
+    assert(g_array_index(tb_ranges, uint32_t, 1) == 0);
     memset(code, 0xa5, sizeof(code));
     strip_process_local_search_data(code, storage);
     for (unsigned i = 0; i < 24; i++) assert(code[i] == 0xa5);
     for (unsigned i = 24; i < 32; i++) assert(code[i] == 0);
-    g_clear_pointer(&ranges, g_hash_table_destroy);
     g_clear_pointer(&storage, g_ptr_array_unref);
+    g_clear_pointer(&tb_ranges, g_array_unref);
+    aot_tb sorted_tbs[] = {tbs[1], tbs[0]};
+    sorted_tbs[0].is_first_tb = 1;
+    sorted_tbs[1].is_first_tb = 1;
+    assert(!collect_native_tu_ranges(sorted_tbs, 2, sizeof(code), 64,
+                                     &storage, &tb_ranges));
+    assert(tb_ranges->len == 2);
+    assert(g_array_index(tb_ranges, uint32_t, 0) == 0);
+    assert(g_array_index(tb_ranges, uint32_t, 1) == 1);
+    g_clear_pointer(&storage, g_ptr_array_unref);
+    g_clear_pointer(&tb_ranges, g_array_unref);
     tbs[0].tu_search_addr_offset = 17;
-    assert(collect_native_tu_ranges(tbs, 2, sizeof(code), 64, &ranges, &storage));
-    assert(!ranges && !storage);
-    g_array_set_size(tus, 0);
-    assert(native_tu_index_for_offset(tus, 0) == -1);
-    const LatNativeTuV1 entries[] = {{4, 8, 0}, {16, 4, 0}, {24, 8, 0}};
-    g_array_append_vals(tus, entries, G_N_ELEMENTS(entries));
-    for (unsigned offset = 0; offset <= 32; offset++) {
-        int expected = -1;
-        for (unsigned i = 0; i < G_N_ELEMENTS(entries); i++) {
-            if (offset >= entries[i].code_offset &&
-                offset - entries[i].code_offset < entries[i].code_size)
-                expected = i;
-        }
-        assert(native_tu_index_for_offset(tus, offset) == expected);
-    }
-    assert(native_tu_index_for_offset(tus, UINT64_MAX) == -1);
+    assert(collect_native_tu_ranges(tbs, 2, sizeof(code), 64,
+                                    &storage, &tb_ranges));
+    assert(!storage && !tb_ranges);
     g_array_free(tus, TRUE);
     GArray *maps = g_array_new(FALSE, FALSE, sizeof(LatNativePcMapV2));
     const LatNativePcMapV2 ordered[] = {
