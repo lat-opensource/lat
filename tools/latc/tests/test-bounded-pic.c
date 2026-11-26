@@ -159,11 +159,16 @@ static void test_inbound(void)
             Insn in = cfg_decode_insn(stream, sizeof(stream), base, off);
             next.func_addr = in.addr;
             IjmpResult ref, cached;
+            memset(&ref, 0x5a, sizeof(ref));
+            memset(&cached, 0xa5, sizeof(cached));
             bool valid = ijmp_resolve_bounded_pic_entry(&next, stream + off,
                 sizeof(stream) - off, &ref);
             assert(ijmp_resolve_next_bounded_pic_entry(&next, stream + off,
                 sizeof(stream) - off, &scan, &cached) == valid);
-            assert(!memcmp(&ref, &cached, sizeof(ref)));
+            assert(ref.count == cached.count && ref.table_addr == cached.table_addr);
+            assert(!memcmp(ref.targets, cached.targets,
+                           ref.count * sizeof(ref.targets[0])));
+            if (!valid) assert(!ref.count && !ref.table_addr);
             if (off == prefix) assert(valid);
             assert(in.len && in.len <= sizeof(stream) - off);
             off += in.len;
@@ -265,8 +270,9 @@ static void test_masked_relational_pic(void)
     assert(out.count == 3 && out.table_addr == 0x2000);
     assert(out.targets[0] == 0x3008 && out.targets[2] == 0x3000);
     for (size_t size = 0; size < 37; size++) {
+        memset(&out, 0xa5, sizeof(out));
         assert(!ijmp_resolve_bounded_pic_entry(&ctx, code, size, &out));
-        assert(!out.count);
+        assert(!out.count && !out.table_addr);
     }
     sections[0].writable = true;
     assert(!ijmp_resolve_bounded_pic_entry(&ctx, code, sizeof(code), &out));

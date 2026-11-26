@@ -387,8 +387,9 @@ int main(void)
     assert(result.count == 2 && result.targets[0] == 0x3000 &&
            result.targets[1] == 0x3010 && result.table_addr == 0x2000);
     for (size_t size = 0; size < sizeof(code); size++) {
+        memset(&result, 0xa5, sizeof(result));
         assert(!ijmp_resolve_cfi_entry(&ctx, code, size, &result));
-        assert(!result.count);
+        assert(!result.count && !result.table_addr);
     }
     for (size_t byte = 1; byte < sizeof(code); byte++) {
         IjmpInbound inbound = {.source = 0x9000, .target = 0x1000 + byte};

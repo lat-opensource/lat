@@ -88,6 +88,7 @@ typedef struct {
 
 typedef struct {
     uint64_t table_addr;
+    /* Only the first count entries are valid. */
     uint64_t targets[IJMP_MAX_TARGETS];
     size_t count;
 } IjmpResult;

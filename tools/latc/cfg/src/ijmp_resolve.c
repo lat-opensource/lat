@@ -695,6 +695,12 @@ static bool add_target(IjmpResult *out, uint64_t target)
     return true;
 }
 
+static void clear_entry_result(IjmpResult *out)
+{
+    out->count = 0;
+    out->table_addr = 0;
+}
+
 static bool resolve_qword_table(const IjmpContext *ctx, const uint8_t *func,
                                 size_t func_size, size_t ijmp_off,
                                 IjmpResult *out)
@@ -1393,7 +1399,7 @@ bool ijmp_resolve_cfi_entry(const IjmpContext *ctx, const uint8_t *code,
                             size_t size, IjmpResult *out)
 {
     if (!out) return false;
-    memset(out, 0, sizeof(*out));
+    clear_entry_result(out);
     if (!ctx || !code || !ctx->inbound_complete ||
         !ctx->read_immutable_pointer || size > UINT64_MAX - ctx->func_addr)
         return false;
@@ -2110,7 +2116,6 @@ static bool pic_masked_entry(const IjmpContext *ctx, const uint8_t *code,
             regs[second.dst] = (PicConcrete) {b, PIC_INDEX};
             if (!pic_masked_path(&local, code, size, first.len + second.len,
                                  jump, regs, out)) {
-                memset(out, 0, sizeof(*out));
                 return false;
             }
         }
@@ -2152,14 +2157,14 @@ static size_t scan_next_entry_jump(IjmpEntryScan *scan, const uint8_t *code,
 bool ijmp_resolve_next_bounded_pic_entry(const IjmpContext *ctx,
     const uint8_t *code, size_t size, IjmpEntryScan *scan, IjmpResult *out)
 {
-    memset(out, 0, sizeof(*out));
+    clear_entry_result(out);
     if (!ctx->inbound_complete) {
         return false;
     }
     if (pic_masked_entry(ctx, code, size, out)) {
         return true;
     }
-    memset(out, 0, sizeof(*out));
+    clear_entry_result(out);
     int reg;
     uint32_t bound;
     bool wide;
