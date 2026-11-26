@@ -340,9 +340,7 @@ static void __attribute__((__constructor__)) x86tomisp_ir1_init(void)
 bool ir1_static_export_rejected(const IR1_INST *ir1)
 {
 #ifdef CONFIG_LATX_AOT
-    return aot_parallel_translate && getenv("LATC_EMIT_AOT") &&
-        getenv("LATC_NATIVE_STATIC_CHECK") &&
-        getenv("LATC_NATIVE_ALLOW_MISSING") &&
+    return aot_static_export_mode == AOT_STATIC_EXPORT_ALLOW_MISSING &&
         ir1_static_vector_rejection(ir1->info, CODEIS64);
 #else
     return false;
@@ -402,8 +400,7 @@ ADDRX ir1_disasm(IR1_INST *ir1, uint8_t *addr, ADDRX t_pc, int ir1_num,
     }
 
 #ifdef CONFIG_LATX_AOT
-    if (aot_parallel_translate && getenv("LATC_EMIT_AOT") &&
-        getenv("LATC_NATIVE_STATIC_CHECK")) {
+    if (aot_static_export_mode != AOT_STATIC_EXPORT_DISABLED) {
         const char *reason = ir1_static_vector_rejection(info, CODEIS64);
         if (reason) {
             fprintf(stderr, "latc: unsupported static instruction pc=0x%"
@@ -412,7 +409,7 @@ ADDRX ir1_disasm(IR1_INST *ir1, uint8_t *addr, ADDRX t_pc, int ir1_num,
                 fprintf(stderr, "%02x", info->bytes[i]);
             }
             fprintf(stderr, "\n");
-            if (!getenv("LATC_NATIVE_ALLOW_MISSING")) {
+            if (aot_static_export_mode == AOT_STATIC_EXPORT_STRICT) {
                 exit(EXIT_FAILURE);
             }
         }

@@ -1119,7 +1119,20 @@ typedef struct AotTranslateWorker {
     aot_rel *relocations;
     int relocation_count;
     bool register_thread;
+    AotStaticExportMode static_export_mode;
 } AotTranslateWorker;
+
+static int translate_aot_segments(seg_info **segments, int segment_count,
+                                  CPUState *cpu, tb_tmp_message *messages,
+                                  AotStaticExportMode static_export_mode)
+{
+    aot_parallel_translate = true;
+    aot_static_export_mode = static_export_mode;
+    int count = translate_lib(segments, 0, segment_count, cpu, messages);
+    aot_static_export_mode = AOT_STATIC_EXPORT_DISABLED;
+    aot_parallel_translate = false;
+    return count;
+}
 
 static void *aot_translate_worker(void *opaque)
 {
@@ -1130,14 +1143,12 @@ static void *aot_translate_worker(void *opaque)
         latx_lsenv_init_translation_thread(worker->cpu->env_ptr);
         gitcapstone_thread_init();
     }
-    aot_parallel_translate = true;
     clear_rel_table();
-    worker->tb_count = translate_lib(worker->segment_ptrs, 0,
-                                     worker->segment_count, worker->cpu,
-                                     worker->messages);
+    worker->tb_count = translate_aot_segments(worker->segment_ptrs,
+        worker->segment_count, worker->cpu, worker->messages,
+        worker->static_export_mode);
     worker->tbs = ts_vector;
     worker->relocations = aot_rel_table_release(&worker->relocation_count);
-    aot_parallel_translate = false;
     if (worker->register_thread) {
         rcu_unregister_thread();
     }
@@ -1232,15 +1243,19 @@ static int parallel_translate_lib(seg_info **segments, int segment_count,
                                   CPUState *cpu, bool use_threads,
                                   tb_tmp_message *messages)
 {
+    /* The sealed Stage1 child configures these flags before translating. */
+    AotStaticExportMode static_export_mode = AOT_STATIC_EXPORT_DISABLED;
+    if (getenv("LATC_EMIT_AOT") && getenv("LATC_NATIVE_STATIC_CHECK")) {
+        static_export_mode = getenv("LATC_NATIVE_ALLOW_MISSING") ?
+            AOT_STATIC_EXPORT_ALLOW_MISSING : AOT_STATIC_EXPORT_STRICT;
+    }
     int threads = use_threads ? configured_aot_threads() : 1;
     int first_tb = segments[0]->first_tb_id;
     int last_tb = segments[segment_count - 1]->last_tb_id;
     int total = last_tb - first_tb + 1;
     if (threads == 1 || total < 4096) {
-        aot_parallel_translate = true;
-        int count = translate_lib(segments, 0, segment_count, cpu,
-                                  messages);
-        aot_parallel_translate = false;
+        int count = translate_aot_segments(segments, segment_count, cpu,
+                                           messages, static_export_mode);
         tb_vector = ts_vector;
         return count;
     }
@@ -1279,6 +1294,7 @@ static int parallel_translate_lib(seg_info **segments, int segment_count,
             worker->cpu = &worker->cpu_copy->parent_obj;
         }
         worker->messages = messages;
+        worker->static_export_mode = static_export_mode;
         worker->segments = g_new0(seg_info, segment_count);
         worker->segment_ptrs = g_new0(seg_info *, segment_count);
         for (int j = 0; j < segment_count; j++) {

@@ -35,6 +35,7 @@ __thread TranslationBlock **ts_vector;
 __thread seg_info *curr_seg;
 __thread int in_pre_translate;
 __thread bool aot_parallel_translate;
+__thread AotStaticExportMode aot_static_export_mode;
 
 static inline void aot_translation_lock(void)
 {
@@ -553,9 +554,8 @@ static TranslationBlock* create_static_tb(CPUState *cpu, target_ulong pc,
 
     target_disasm(tb, max_insns);
 
-    if (!tb->icount && aot_parallel_translate && getenv("LATC_EMIT_AOT") &&
-        getenv("LATC_NATIVE_STATIC_CHECK") &&
-        getenv("LATC_NATIVE_ALLOW_MISSING")) {
+    if (!tb->icount &&
+        aot_static_export_mode == AOT_STATIC_EXPORT_ALLOW_MISSING) {
         free(tb->s_data);
         free(tb);
         return NULL;

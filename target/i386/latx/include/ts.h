@@ -45,4 +45,11 @@ uint64 translate_lib(seg_info **seg_info_vector, int begin_id,
 extern __thread TranslationBlock **ts_vector;
 extern __thread int in_pre_translate;
 extern __thread bool aot_parallel_translate;
+
+typedef enum AotStaticExportMode {
+    AOT_STATIC_EXPORT_DISABLED,
+    AOT_STATIC_EXPORT_STRICT,
+    AOT_STATIC_EXPORT_ALLOW_MISSING,
+} AotStaticExportMode;
+extern __thread AotStaticExportMode aot_static_export_mode;
 #endif
