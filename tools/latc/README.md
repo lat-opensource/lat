@@ -696,11 +696,14 @@ Both are subphases of `translation_shards_ms`, not additional elapsed time.
 Statistics and timing events expose terminal sources and ignored late requests
 and keys.
 
-In the default single-generation cold mode, the runner registers missing
-x86-64 ELF and PE32+ sources and its effective translation configuration
-with the daemon, without collecting or submitting runtime TB keys. The
-daemon snapshots sources at registration and starts static enumeration and
-compilation after the session closes (or at an explicit flush barrier).
+In the default single-generation cold mode, the runner executes in JIT
+and marks x86-64 ELF and PE32+ paths with its effective translation
+configuration. It does not hash whole source files, snapshot them, or
+collect or submit runtime TB keys. On session close (or explicit flush),
+the daemon reopens the recorded paths and uses the existing source
+admission, static enumeration and compilation flow. Paths are assumed
+stable until then. `LATX_AOT_V2_COLD_PATH_MARKS=0` selects the old
+fd-based registration for diagnostics.
 With a `--flush-only` daemon, run an explicit flush after the session.
 PE discovery follows file-backed entry points, exports, exception table
 entries, TLS callbacks and statically known successors. It does not infer

@@ -69,9 +69,12 @@ enum LatcdOperation {
     /* Source and sealed config, no TBSET. request_id is the session token;
      * sequence is its currently attached participant token. */
     LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE = 22,
+    /* Sealed NUL-delimited absolute paths and sealed config, no source fd. */
+    LATCD_OP_MARK_SINGLE_SESSION_PATHS = 23,
 };
 
 #define LATCD_MAX_STATIC_GROUP 32u
+#define LATCD_COLD_PATH_BYTES 65536u
 
 typedef struct LatcdStaticGroupEntry {
     char source_sha256[64];

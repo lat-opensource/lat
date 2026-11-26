@@ -36,6 +36,7 @@ static int latcd_client_operation_timeout(uint32_t operation)
         operation == LATCD_OP_SUBMIT_SINGLE_KEYS ||
         operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS ||
         operation == LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE ||
+        operation == LATCD_OP_MARK_SINGLE_SESSION_PATHS ||
         operation == LATCD_OP_SUBMIT_STATIC_KEYS) {
         name = "LATX_AOT_V2_SUBMIT_TIMEOUT_MS";
         fallback = 5000;
@@ -346,6 +347,15 @@ int latcd_client_session_heartbeat(const char *socket_path,
 {
     return exchange(socket_path, -1, -1, LATCD_OP_SESSION_HEARTBEAT, 0,
                     session_id, participant_id, NULL, NULL, error, error_size);
+}
+
+int latcd_client_mark_single_paths(const char *socket_path, int paths_fd,
+    int config_fd, uint64_t session_id, uint64_t participant_id,
+    char *error, size_t error_size)
+{
+    return exchange_config(socket_path, paths_fd, -1, config_fd,
+        LATCD_OP_MARK_SINGLE_SESSION_PATHS, LATCD_PRIORITY_LIBRARY,
+        session_id, participant_id, NULL, NULL, error, error_size);
 }
 
 int latcd_client_session_detach(const char *socket_path, uint64_t session_id,

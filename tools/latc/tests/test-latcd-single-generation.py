@@ -3,6 +3,7 @@
 
 import configparser
 from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -36,6 +37,7 @@ def main():
     for key in ("LATCD_SINGLE_GENERATION", "LATCD_STATIC_GROUP_BOOST",
                 "LATCD_SINGLE_GEN_DIRECT_PACK", "LATC_SINGLE_GEN_DIRECT_PACK",
                 "LATX_AOT_V2_SINGLE_GEN_COLD",
+                "LATX_AOT_V2_COLD_PATH_MARKS",
                 "LATX_AOT_V2_SINGLE_GEN_READ_ONLY", "LATX_AOT_V2_PRECOMPILE",
                 "LATCD_TRUSTED_CACHE_IDENTITIES", "LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES"):
         env.pop(key, None)
@@ -122,8 +124,11 @@ def main():
         stats = json.loads(stats_path.read_text())
         assert stats["deferred_sources"] == stats["session_participants"] == 1, stats
         assert stats["queued"] == stats["compiled"] == 0, stats
+        assert stats["cold_path_marks"] == 1, stats
+        assert stats["source_snapshots"] == stats["deferred_bytes"] == 0, stats
         assert not current(single).exists()
         assert not list(single.rglob("*.tbset"))
+        assert not list((single / ".tmp").glob("source-*"))
         session_request(14, session_id, holder)
         deadline = time.monotonic() + 45
         while json.loads(stats_path.read_text())["compiled"] != 1:
@@ -242,6 +247,47 @@ def main():
     run("effective", [runner, "--latc-translation-config-single",
                        "--latc-translation-config-out", effective,
                        "-L", rootfs, rootfs / guest.name], env)
+
+    def mark_paths(data, sid, participant, seal=True):
+        fds = [os.memfd_create(name, os.MFD_ALLOW_SEALING)
+               for name in ("paths", "effective")]
+        try:
+            for fd, payload, immutable in zip(fds, (data, effective.read_bytes()), (seal, True)):
+                os.write(fd, payload)
+                if immutable:
+                    fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
+                                fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
+                connection.settimeout(5)
+                connection.connect(str(sock))
+                connection.sendmsg([struct.pack("=IHHIIQQ", 0x4c415444, 2, 32,
+                                               23, 100, sid, participant)],
+                                   [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("ii", *fds))])
+                reply = connection.recv(264)
+            return struct.unpack_from("=i", reply, 8)[0]
+        finally:
+            for fd in fds:
+                os.close(fd)
+
+    path_cache = work / "paths"
+    with serve("paths", path_cache):
+        sid, participant = 0xa07, 0x01
+        absent = os.fsencode(work / "absent") + b"\0"
+        assert mark_paths(absent, sid, participant) == 1
+        session_request(12, sid, participant)
+        assert mark_paths(absent, sid, participant, seal=False) == 1
+        assert mark_paths(absent[:-1], sid, participant) == 1
+        assert mark_paths(absent + b"relative\0", sid, participant) == 1
+        stats_path = work / "paths.json"
+        assert json.loads(stats_path.read_text())["cold_path_marks"] == 0
+        assert mark_paths(absent + absent, sid, participant) == 0
+        stats = json.loads(stats_path.read_text())
+        assert stats["cold_path_marks"] == stats["deferred_sources"] == 1, stats
+        assert stats["source_snapshots"] == stats["cold_path_failures"] == 0, stats
+        flush("missing-path", ok=False)
+        assert json.loads(stats_path.read_text())["cold_path_failures"] == 1
+        assert not list(path_cache.glob("*.current"))
+
     static = work / "static.tbset"
     run("static", [latc, "emit-static-tbset", guest, "-o", static,
                    "--translation-config", effective], env)

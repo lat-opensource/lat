@@ -196,6 +196,11 @@ typedef struct LatcdEffectiveConfig {
     uint8_t digest[32];
 } LatcdEffectiveConfig;
 
+typedef struct LatcdColdPath {
+    char *path;
+    LatcdEffectiveConfig effective;
+} LatcdColdPath;
+
 typedef struct LatcdOfflinePlan {
     char *directory;
     char *output;
@@ -286,6 +291,7 @@ typedef struct LatcdSessionParticipant {
 typedef struct LatcdSession {
     GHashTable *participants;
     GHashTable *sources;
+    GHashTable *cold_paths;
     int64_t empty_since_us;
     int64_t closed_at_us;
     uint64_t attaches;
@@ -326,6 +332,7 @@ typedef struct LatcdService {
     GHashTable *journal_receipts;
     GHashTable *sessions;
     GHashTable *deferred;
+    GHashTable *cold_paths;
     pthread_t *workers;
     int stopping;
     uint64_t next_sequence;
@@ -334,6 +341,8 @@ typedef struct LatcdService {
     uint64_t deduplicated;
     uint64_t source_snapshots;
     uint64_t source_reuses;
+    uint64_t cold_path_marks;
+    uint64_t cold_path_failures;
     uint64_t cache_hits;
     uint64_t compiled;
     uint64_t failed;
@@ -5105,6 +5114,7 @@ static void session_free(gpointer opaque)
     if (!session) return;
     g_hash_table_destroy(session->participants);
     g_hash_table_destroy(session->sources);
+    g_hash_table_destroy(session->cold_paths);
     g_free(session);
 }
 
@@ -5157,6 +5167,8 @@ static void write_stats_locked(LatcdService *service)
         ",\"active_jobs\":%u,\"running_sources\":%u,\"workers\":%u"
         ",\"source_snapshots\":%" PRIu64
         ",\"source_reuses\":%" PRIu64
+        ",\"cold_path_marks\":%" PRIu64
+        ",\"cold_path_failures\":%" PRIu64
         ",\"max_cache_bytes\":%" PRIu64
         ",\"session_attaches\":%" PRIu64
         ",\"session_heartbeats\":%" PRIu64
@@ -5180,13 +5192,15 @@ static void write_stats_locked(LatcdService *service)
         g_hash_table_size(service->active),
         g_hash_table_size(service->running_sources), service->config->workers,
         service->source_snapshots, service->source_reuses,
+        service->cold_path_marks, service->cold_path_failures,
         service->config->max_cache_bytes,
         service->session_attaches, service->session_heartbeats,
         service->session_detaches, service->session_leases_expired,
         service->session_close_events, service->sessions_active,
         service->sessions_closed,
         session_participant_count_locked(service),
-        service->deferred ? g_hash_table_size(service->deferred) : 0,
+        (service->deferred ? g_hash_table_size(service->deferred) : 0) +
+        (service->cold_paths ? g_hash_table_size(service->cold_paths) : 0),
         service->deferred_bytes,
         service->single_generation,
         single_generation_complete_count_locked(service),
@@ -5904,6 +5918,8 @@ static LatcdSession *session_get_or_create_locked(LatcdService *service,
             g_int64_hash, g_int64_equal, g_free, g_free);
         session->sources = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                   g_free, NULL);
+        session->cold_paths = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                     g_free, NULL);
         session->empty_since_us = now;
         g_hash_table_insert(service->sessions, session_key_new(id), session);
         service->sessions_active++;
@@ -6633,7 +6649,8 @@ static void service_defer_request_locked(
         deferred->source_identity = *identity;
         deferred->tbset = tbset;
         deferred->tbset_canonical = tbset_canonical;
-        deferred->source_only = request->operation == LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE;
+        deferred->source_only = request->operation == LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE ||
+                                request->operation == LATCD_OP_MARK_SINGLE_SESSION_PATHS;
         deferred->single_static_requests = deferred->source_only;
         if (effective) {
             deferred->effective = *effective;
@@ -6672,7 +6689,8 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
                                  LatcdResponseV2 *response)
 {
     response_init(response, request->request_id);
-    bool source_only = request->operation == LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE;
+    bool resolved_path = request->operation == LATCD_OP_MARK_SINGLE_SESSION_PATHS;
+    bool source_only = resolved_path || request->operation == LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE;
     if (service->single_generation && !effective) {
         response->status = LATCD_STATUS_INVALID_MODULE;
         g_strlcpy(response->message, "single-generation cache requires effective configuration",
@@ -6798,8 +6816,8 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         LatcdJob *deferred = g_hash_table_lookup(service->deferred, pending_key);
         if (source_only) {
             LatcdSession *session = session_lookup_locked(service, request->request_id);
-            if (!session || session->closed ||
-                !session_participant_lookup_locked(session, request->sequence)) {
+            if (!resolved_path && (!session || session->closed ||
+                !session_participant_lookup_locked(session, request->sequence))) {
                 response->status = LATCD_STATUS_BAD_REQUEST;
                 g_strlcpy(response->message, "source registration requires a live participant",
                           sizeof(response->message));
@@ -7007,7 +7025,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
          (!effective || !g_hash_table_contains(service->active, key))) ||
         (effective && g_hash_table_contains(service->deferred, key))) {
         service_defer_request_locked(
-            service, session_request ? request->request_id : 0,
+            service, session_request && !resolved_path ? request->request_id : 0,
             key, source_key, &identity,
             snapshot, tbset, tbset_canonical, source_size, accepted_sequence,
             request_arrived_at_us, tbset_changed, request, effective,
@@ -7182,6 +7200,170 @@ static int service_queue_request(LatcdService *service, int source_fd, int tbset
     return service_queue_request_configured(service, source_fd, tbset_fd,
                                             journal_config_path,
                                             request, NULL, NULL, response);
+}
+
+static void cold_path_free(gpointer opaque)
+{
+    LatcdColdPath *mark = opaque;
+    g_bytes_unref(mark->effective.bytes);
+    g_free(mark->path);
+    g_free(mark);
+}
+
+static void mark_cold_paths(LatcdService *service, int paths_fd, int config_fd,
+                            const LatcdRequestV2 *request, LatcdResponseV2 *response)
+{
+    response_init(response, request->request_id);
+    LatcdEffectiveConfig effective = {0};
+    if (configured_request_identity(service, config_fd, &effective, response)) return;
+    g_autoptr(GBytes) config = effective.bytes;
+    const int required = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK;
+    int seals = fcntl(paths_fd, F_GET_SEALS);
+    struct stat st;
+    response->status = LATCD_STATUS_BAD_REQUEST;
+    g_strlcpy(response->message, "invalid sealed cold path list", sizeof(response->message));
+    if (seals < 0 || (seals & required) != required || fstat(paths_fd, &st) ||
+        st.st_size <= 0 || st.st_size > LATCD_COLD_PATH_BYTES) return;
+    size_t size = st.st_size;
+    g_autofree char *bytes = g_malloc(size);
+    if (pread(paths_fd, bytes, size, 0) != (ssize_t)size) return;
+    g_autoptr(GHashTable) paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    char digest[65];
+    digest_hex(effective.digest, digest);
+    for (size_t pos = 0; pos < size;) {
+        const char *path = bytes + pos;
+        const char *end = memchr(path, 0, size - pos);
+        if (!end || path[0] != '/' || end - path < 2 || end - path >= PATH_MAX) return;
+        g_hash_table_insert(paths, g_strdup_printf("%s:%s", digest, path), (gpointer)path);
+        pos += end - path + 1;
+    }
+
+    pthread_mutex_lock(&service->lock);
+    LatcdSession *session = session_lookup_locked(service, request->request_id);
+    if (!session || session->closed ||
+        !session_participant_lookup_locked(session, request->sequence)) {
+        g_strlcpy(response->message, "path registration requires a live participant",
+                  sizeof(response->message));
+        goto out;
+    }
+    GHashTableIter iterator;
+    gpointer key, path;
+    unsigned count = g_hash_table_size(service->cold_paths);
+    g_hash_table_iter_init(&iterator, paths);
+    while (g_hash_table_iter_next(&iterator, &key, NULL)) {
+        count += !g_hash_table_contains(service->cold_paths, key);
+    }
+    if (count > LATCD_MAX_DEFERRED_SOURCES) {
+        service->queue_full++;
+        response->status = LATCD_STATUS_QUEUE_FULL;
+        g_strlcpy(response->message, "cold path capacity exhausted", sizeof(response->message));
+        goto out;
+    }
+    g_hash_table_iter_init(&iterator, paths);
+    while (g_hash_table_iter_next(&iterator, &key, &path)) {
+        if (!g_hash_table_contains(service->cold_paths, key)) {
+            LatcdColdPath *mark = g_new0(LatcdColdPath, 1);
+            mark->path = g_strdup(path);
+            mark->effective = effective;
+            g_bytes_ref(config);
+            g_hash_table_insert(service->cold_paths, g_strdup(key), mark);
+            service->cold_path_marks++;
+        }
+        if (!g_hash_table_contains(session->cold_paths, key)) {
+            g_hash_table_add(session->cold_paths, g_strdup(key));
+        }
+    }
+    response->status = LATCD_STATUS_OK;
+    g_strlcpy(response->message, "cold paths marked", sizeof(response->message));
+    write_stats_locked(service);
+out:
+    pthread_mutex_unlock(&service->lock);
+}
+
+static bool cold_path_held_locked(LatcdService *service, const char *key)
+{
+    GHashTableIter iterator;
+    gpointer value;
+    g_hash_table_iter_init(&iterator, service->sessions);
+    while (g_hash_table_iter_next(&iterator, NULL, &value)) {
+        LatcdSession *session = value;
+        if (!session->closed && g_hash_table_contains(session->cold_paths, key)) return true;
+    }
+    return false;
+}
+
+static unsigned release_cold_paths(LatcdService *service, bool flush, const char *only_path)
+{
+    g_autoptr(GPtrArray) ready = g_ptr_array_new_with_free_func(cold_path_free);
+    GHashTableIter iterator;
+    gpointer key, value;
+    pthread_mutex_lock(&service->lock);
+    g_hash_table_iter_init(&iterator, service->cold_paths);
+    while (g_hash_table_iter_next(&iterator, &key, &value)) {
+        LatcdColdPath *mark = value;
+        if ((!flush && cold_path_held_locked(service, key)) ||
+            (only_path && strcmp(only_path, mark->path))) continue;
+        g_hash_table_iter_steal(&iterator);
+        g_free(key);
+        g_ptr_array_add(ready, mark);
+    }
+    pthread_mutex_unlock(&service->lock);
+
+    unsigned failures = 0;
+    const LatcdRequestV2 request = {
+        .operation = LATCD_OP_MARK_SINGLE_SESSION_PATHS,
+        .priority = LATCD_PRIORITY_LIBRARY,
+    };
+    for (guint i = 0; i < ready->len; i++) {
+        const LatcdColdPath *mark = g_ptr_array_index(ready, i);
+        LatcdResponseV2 response;
+        int fd = open(mark->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) {
+            fprintf(stderr, "latcd: cannot open marked cold source %s: %s\n",
+                    mark->path, strerror(errno));
+            failures++;
+            continue;
+        }
+        /* Use the existing fd-based admission and publication checks. */
+        service_queue_request_configured(service, fd, -1, NULL, &request,
+                                         &mark->effective, NULL, &response);
+        close(fd);
+        if (response.status != LATCD_STATUS_OK) {
+            fprintf(stderr, "latcd: cannot admit marked cold source %s: %s\n",
+                    mark->path, response.message);
+            failures++;
+        }
+    }
+    if (failures) {
+        pthread_mutex_lock(&service->lock);
+        service->cold_path_failures += failures;
+        write_stats_locked(service);
+        pthread_mutex_unlock(&service->lock);
+    }
+    return failures;
+}
+
+static bool flush_cold_paths(LatcdService *service, int source_fd,
+                             const LatcdRequestV2 *request, LatcdResponseV2 *response)
+{
+    char path[PATH_MAX];
+    const char *only_path = NULL;
+    if (request->operation == LATCD_OP_FLUSH_SOURCE) {
+        char link[32];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", source_fd);
+        ssize_t n = readlink(link, path, sizeof(path));
+        if (n <= 0 || n >= (ssize_t)sizeof(path)) return false;
+        path[n] = '\0';
+        only_path = path;
+    }
+    unsigned failed = release_cold_paths(service, true, only_path);
+    if (failed || (!only_path && service->cold_path_failures)) {
+        response->status = LATCD_STATUS_COMPILE_FAILED;
+        g_strlcpy(response->message, "marked cold source admission failed",
+                  sizeof(response->message));
+        return true;
+    }
+    return false;
 }
 
 static void configured_submit_request(LatcdService *service, int source_fd,
@@ -8302,6 +8484,8 @@ static int run_service(const LatcdConfig *config)
                                            g_free, session_free),
         .deferred = g_hash_table_new_full(g_str_hash, g_str_equal,
                                            g_free, NULL),
+        .cold_paths = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                            g_free, cold_path_free),
         .workers = g_new0(pthread_t, config->workers),
         .stopping = 0,
         .next_sequence = 0,
@@ -8360,6 +8544,7 @@ static int run_service(const LatcdConfig *config)
         g_hash_table_destroy(service.static_barriers);
         g_hash_table_destroy(service.journal_receipts);
         g_hash_table_destroy(service.deferred);
+        g_hash_table_destroy(service.cold_paths);
         g_hash_table_destroy(service.sessions);
         return 1;
     }
@@ -8422,6 +8607,10 @@ static int run_service(const LatcdConfig *config)
         if (closed_sessions) {
             fprintf(stderr, "latcd: closed %u idle session%s\n",
                     closed_sessions, closed_sessions == 1 ? "" : "s");
+            release_cold_paths(&service, false, NULL);
+            pthread_mutex_lock(&service.lock);
+            schedule_ready_deferred_locked(&service);
+            pthread_mutex_unlock(&service.lock);
         }
         int available = poll(channels, channel_count, 250);
         if (available < 0 && errno == EINTR) {
@@ -8555,6 +8744,8 @@ static int run_service(const LatcdConfig *config)
                     }
                 }
             }
+        } else if (request.operation == LATCD_OP_MARK_SINGLE_SESSION_PATHS) {
+            mark_cold_paths(&service, source, effective, &request, &response);
         } else if (request.operation == LATCD_OP_SUBMIT_SINGLE_KEYS ||
                    request.operation == LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS ||
                    request.operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS ||
@@ -8642,6 +8833,8 @@ static int run_service(const LatcdConfig *config)
                        journal_queue_receipts(config, &service, journal_build,
                                               journal_codegen, true, &response)) {
                 /* Never freeze a generation that missed a committed journal. */
+            } else if (flush_cold_paths(&service, source, &request, &response)) {
+                /* Report path admission failures before waiting for compilation. */
             } else {
                 LatcdFlushRequest *flush = g_new0(LatcdFlushRequest, 1);
                 flush->client_fd = client;
@@ -8724,6 +8917,7 @@ static int run_service(const LatcdConfig *config)
     g_hash_table_destroy(service.static_barriers);
     g_hash_table_destroy(service.journal_receipts);
     g_hash_table_destroy(service.deferred);
+    g_hash_table_destroy(service.cold_paths);
     g_hash_table_destroy(service.sessions);
     g_free(worker_args);
     g_free(service.workers);

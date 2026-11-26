@@ -29,6 +29,9 @@ int latcd_client_precompile_single_source(const char *socket_path, int source_fd
 int latcd_client_register_single_source(const char *socket_path, int source_fd,
     int config_fd, uint64_t session_id, uint64_t participant_id,
     char *error, size_t error_size);
+int latcd_client_mark_single_paths(const char *socket_path, int paths_fd,
+    int config_fd, uint64_t session_id, uint64_t participant_id,
+    char *error, size_t error_size);
 
 /* Lifecycle operations are intentionally separate from compiler work. They use
  * short bounded timeouts and failures are non-fatal to the runner. */

@@ -270,6 +270,7 @@ static bool pe_source_has_active_instance_locked(
     const LatAotV2PeSourceMapping *source);
 static void sync_pe_manifest(uint64_t guest_pc, bool filter_pc);
 static void drain_cold_pe_sources(void);
+static void drain_cold_path_marks(void);
 static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source);
 static bool collect_live_pe_exec_ranges_locked(
     const LatAotV2PeSourceMapping *source, LatAotGuestRangeV2 *ranges,
@@ -339,6 +340,9 @@ static bool aot_v2_collect_only;
 static bool key_journal_enabled;
 static bool key_bitmap_enabled;
 static bool pe_source_only_cold;
+static bool cold_path_marks;
+static GHashTable *cold_marked_paths;
+static GQueue cold_pending_paths = G_QUEUE_INIT;
 static _Atomic bool pending_cold_pe_sources;
 static _Atomic uint64_t bitmap_commits;
 static int key_journal_config_fd = -1;
@@ -608,6 +612,7 @@ static void session_fork_child(void)
 void latc_aot_v2_session_detach(void)
 {
     int64_t detach_started_at_us = g_get_monotonic_time();
+    if (cold_path_marks) latc_aot_v2_drain_mmaps();
 #ifndef CONFIG_LOONGARCH_NEW_WORLD
     submit_runtime_tbsets();
 #endif
@@ -1082,6 +1087,9 @@ void latc_aot_v2_consume_environment(void)
                          g_strcmp0(getenv("LATX_AOT_V2_KEY_BITMAP"), "1") == 0;
     pe_source_only_cold = lat_aot_single_generation_cold() && !key_bitmap_enabled &&
                           !getenv("LATX_AOT_V2_COLLECT_PE_ONLY");
+    cold_path_marks = pe_source_only_cold && !aot_v2_strict && !aot_v2_reject_miss &&
+        !getenv("LATC_STRICT_FILE_AOT") && !getenv("LATX_AOT_V2_PRECOMPILE") &&
+        g_strcmp0(getenv("LATX_AOT_V2_COLD_PATH_MARKS"), "0") != 0;
     cached_trace_tb_pc = getenv("LATC_TRACE_TB_PC");
     cached_trace_tb_mask = getenv("LATC_TRACE_TB_MASK");
     cached_trace_key = getenv("LATC_TRACE_KEY");
@@ -1724,7 +1732,8 @@ void latc_aot_v2_report_stats(void)
         return;
     }
     latc_bundle_flush_stats();
-    drain_cold_pe_sources();
+    if (cold_path_marks) latc_aot_v2_drain_mmaps();
+    else drain_cold_pe_sources();
     submit_runtime_tbsets();
     write_stats_snapshot();
     if (!getenv("LATX_AOT_V2_REPORT")) return;
@@ -3328,6 +3337,70 @@ static bool register_cold_source(int source_fd, const uint8_t source[32])
     return result == 0;
 }
 
+static void mark_cold_path(int fd)
+{
+    char name[32], path[PATH_MAX];
+    snprintf(name, sizeof(name), "/proc/self/fd/%d", fd);
+    ssize_t size = readlink(name, path, sizeof(path));
+    if (size <= 1 || size >= (ssize_t)sizeof(path) || path[0] != '/') return;
+    path[size] = '\0';
+
+    pthread_mutex_lock(&elf_tracker_lock);
+    if (!cold_marked_paths) {
+        cold_marked_paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+    if (!g_hash_table_contains(cold_marked_paths, path)) {
+        char *marked = g_strdup(path);
+        g_hash_table_add(cold_marked_paths, marked);
+        g_queue_push_tail(&cold_pending_paths, marked);
+    }
+    pthread_mutex_unlock(&elf_tracker_lock);
+}
+
+static void drain_cold_path_marks(void)
+{
+    if (!single_cold_config || have_mmap_lock()) return;
+
+    for (;;) {
+        g_autoptr(GByteArray) batch = g_byte_array_new();
+        unsigned count = 0;
+        pthread_mutex_lock(&elf_tracker_lock);
+        while (!g_queue_is_empty(&cold_pending_paths)) {
+            const char *path = g_queue_peek_head(&cold_pending_paths);
+            size_t size = strlen(path) + 1;
+            if (batch->len + size > LATCD_COLD_PATH_BYTES) break;
+            g_byte_array_append(batch, (const guint8 *)path, size);
+            g_queue_pop_head(&cold_pending_paths);
+            count++;
+        }
+        pthread_mutex_unlock(&elf_tracker_lock);
+        if (!count) return;
+
+        char error[256] = "cannot attach source registration session";
+        if (session_ensure_attached()) {
+            pthread_mutex_lock(&session_state_lock);
+            uint64_t id = session_id, participant = session_participant_id;
+            pthread_mutex_unlock(&session_state_lock);
+            g_autoptr(GBytes) paths = g_byte_array_free_to_bytes(g_steal_pointer(&batch));
+            int paths_fd = sealed_config_fd("latc-cold-paths", paths, error, sizeof(error));
+            int config_fd = paths_fd >= 0 ? sealed_config_fd("latc-single-config",
+                single_cold_config, error, sizeof(error)) : -1;
+            int result = config_fd < 0 ? -1 : latcd_client_mark_single_paths(
+                lat_aot_socket_path(), paths_fd, config_fd, id, participant,
+                error, sizeof(error));
+            if (config_fd >= 0) close(config_fd);
+            if (paths_fd >= 0) close(paths_fd);
+            if (!result) {
+                atomic_fetch_add(&source_registrations, count);
+                continue;
+            }
+        }
+        atomic_fetch_add(&source_registration_failures, count);
+        fprintf(stderr, "latx: cold AOT path registration failed (%u paths): %s\n",
+                count, error);
+    }
+}
+
 static void drain_cold_pe_sources(void)
 {
     if (!pe_source_only_cold || !single_cold_config || have_mmap_lock() ||
@@ -3553,6 +3626,15 @@ static void drain_mappings(void)
 
 void latc_aot_v2_drain_mmaps(void)
 {
+    if (cold_path_marks) {
+        if (single_cold_config && !have_mmap_lock() && getenv("LATX_AOT_V2_PE_MANIFEST")) {
+            mmap_lock();
+            sync_pe_manifest(0, false);
+            mmap_unlock();
+        }
+        drain_cold_path_marks();
+        return;
+    }
     drain_mappings();
     drain_cold_pe_sources();
 }
@@ -3683,6 +3765,10 @@ static void note_pe_image(int fd, uint64_t guest_start,
         snprintf(error, sizeof(error), "mapped PE header mismatch");
         errno = ENOEXEC;
         inspected = -1;
+    }
+    if (!inspected && cold_path_marks) {
+        mark_cold_path(fd);
+        return;
     }
     if (!inspected) {
         uint8_t digest[32];
@@ -3966,6 +4052,18 @@ void latc_aot_v2_note_mmap(int fd, uint64_t guest_start,
                            uint64_t mapping_size, uint64_t file_offset)
 {
     if (!latc_aot_v2_mapping_enabled()) {
+        close(fd);
+        return;
+    }
+    if (cold_path_marks) {
+        Elf64_Ehdr header;
+        if (pread(fd, &header, sizeof(header), 0) == sizeof(header) &&
+            !memcmp(header.e_ident, ELFMAG, SELFMAG) &&
+            header.e_ident[EI_CLASS] == ELFCLASS64 &&
+            header.e_ident[EI_DATA] == ELFDATA2LSB && header.e_machine == EM_X86_64 &&
+            (header.e_type == ET_DYN || header.e_type == ET_EXEC)) {
+            mark_cold_path(fd);
+        }
         close(fd);
         return;
     }
@@ -6302,6 +6400,11 @@ resume:
 
 int latc_aot_v2_prepare(CPUArchState *env)
 {
+    if (cold_path_marks) {
+        session_initialize();
+        latc_aot_v2_drain_mmaps();
+        return 0;
+    }
     if (key_bitmap_enabled) {
         const char *cache = lat_aot_cache_path();
         if (getenv("LATX_AOT_V2_PRECOMPILE") || getenv("LATC_STRICT_AOT_COLLECT") ||
@@ -6560,7 +6663,7 @@ bool latc_aot_v2_note_cached_miss(const LatcAotV2Target *target)
 bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
                              uint32_t cflags, LatcAotV2Target *result)
 {
-    if (!latc_aot_v2_mapping_enabled()) {
+    if (cold_path_marks || !latc_aot_v2_mapping_enabled()) {
         return false;
     }
     /* Global disable must miss before registry and configuration work. */
