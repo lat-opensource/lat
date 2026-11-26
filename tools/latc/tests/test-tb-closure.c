@@ -98,13 +98,19 @@ static void check(const unsigned char *code, size_t size,
         {.start = 0x1000, .selected = true, .semantic_flags = 3},
         {.start = 0x1001, .selected = false, .semantic_flags = 3},
     };
-    CfgExecRange range = {.start = 0x1000, .size = size};
+    CfgExecRange ranges[] = {{.start = 0x1000, .size = size}, {0}};
     CfgProgram program = {.tbs = roots, .tb_count = G_N_ELEMENTS(roots),
-        .exec_ranges = &range, .exec_range_count = 1};
+        .exec_ranges = ranges, .exec_range_count = 1};
     GArray *full = discover(path, &program, SIZE_MAX, 1024);
     g_assert_cmpuint(full->len, ==, count);
     if (count) g_assert_cmpmem(full->data, count * sizeof(uint64_t),
                               expected, count * sizeof(uint64_t));
+    /* Preserve the executable union, but put the diamond join in the hash. */
+    if (size > 4) {
+        ranges[0].size -= 2;
+        ranges[1] = (CfgExecRange){.start = 0x1000 + size - 2, .size = 2};
+        program.exec_range_count = G_N_ELEMENTS(ranges);
+    }
     for (size_t work = 1; work <= 7; work++) {
         for (size_t batch = 1; batch <= 3; batch++) {
             GArray *sliced = discover(path, &program, work, batch);

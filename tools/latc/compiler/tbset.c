@@ -711,7 +711,10 @@ struct LatcTbClosure {
     const CfgProgram *program;
     IjmpSection *sections;
     size_t section_count;
-    GHashTable *seen;
+    uint8_t *seen_bits;
+    uint64_t seen_start;
+    uint64_t seen_size;
+    GHashTable *seen_sparse;
     GHashTable *noreturn_calls;
     GArray *pending;
     guint next_node;
@@ -721,11 +724,54 @@ struct LatcTbClosure {
     bool failed;
 };
 
+static void closure_init_seen(LatcTbClosure *closure)
+{
+    const CfgProgram *program = closure->program;
+    const CfgExecRange *dense = NULL;
+    const uint64_t max_bitmap_bytes = UINT64_C(64) << 20;
+    /* Index one executable range, not the virtual gaps between ranges. */
+    for (size_t i = 0; i < program->exec_range_count; i++) {
+        const CfgExecRange *range = &program->exec_ranges[i];
+        if (range->size && range->size <= 8 * max_bitmap_bytes &&
+            (!dense || range->size > dense->size)) {
+            dense = range;
+        }
+    }
+    if (dense) {
+        closure->seen_bits = g_try_malloc0((dense->size + 7) / 8);
+        if (closure->seen_bits) {
+            closure->seen_start = dense->start;
+            closure->seen_size = dense->size;
+        }
+    }
+    closure->seen_sparse = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+                                                g_free, NULL);
+}
+
+static bool closure_mark_seen(LatcTbClosure *closure, uint64_t pc)
+{
+    if (pc >= closure->seen_start &&
+        pc - closure->seen_start < closure->seen_size) {
+        uint64_t offset = pc - closure->seen_start;
+        uint8_t *byte = &closure->seen_bits[offset / 8];
+        uint8_t mask = 1u << (offset % 8);
+        if (*byte & mask) return false;
+        *byte |= mask;
+        return true;
+    }
+    if (g_hash_table_contains(closure->seen_sparse, &pc)) return false;
+    uint64_t *key = g_new(uint64_t, 1);
+    *key = pc;
+    g_hash_table_add(closure->seen_sparse, key);
+    return true;
+}
+
 void latc_tb_closure_free(LatcTbClosure *closure)
 {
     if (closure) {
         g_array_free(closure->pending, TRUE);
-        g_hash_table_destroy(closure->seen);
+        g_free(closure->seen_bits);
+        g_hash_table_destroy(closure->seen_sparse);
         g_clear_pointer(&closure->noreturn_calls, g_hash_table_destroy);
         free(closure->sections);
         elf_free(&closure->elf);
@@ -745,8 +791,7 @@ LatcTbClosure *latc_tb_closure_new(const char *path, const CfgProgram *program,
     closure->program = program;
     closure->sections = elf_build_ijmp_sections(&closure->elf,
                                                &closure->section_count);
-    closure->seen = g_hash_table_new_full(g_int64_hash, g_int64_equal,
-                                         g_free, NULL);
+    closure_init_seen(closure);
     closure->pending = g_array_new(FALSE, FALSE, sizeof(uint64_t));
     for (size_t i = 0; i < program->tb_count; i++) {
         const CfgTb *tb = &program->tbs[i];
@@ -760,16 +805,13 @@ LatcTbClosure *latc_tb_closure_new(const char *path, const CfgProgram *program,
             g_hash_table_add(closure->noreturn_calls, call);
         }
         if (tb->selected && (tb->semantic_flags & CFG_TB_PARALLEL) &&
-            !g_hash_table_contains(closure->seen, &tb->start)) {
+            closure_mark_seen(closure, tb->start)) {
             if (closure->pending->len == G_MAXUINT) {
                 fail(error, error_size, "direct TB closure queue too large");
                 latc_tb_closure_free(closure);
                 return NULL;
             }
-            uint64_t *key = g_new(uint64_t, 1);
-            *key = tb->start;
-            g_hash_table_add(closure->seen, key);
-            g_array_append_val(closure->pending, *key);
+            g_array_append_val(closure->pending, tb->start);
         }
     }
     return closure;
@@ -879,7 +921,7 @@ int latc_tb_closure_advance(LatcTbClosure *closure, size_t work_budget,
         uint64_t target = closure->targets[closure->next_target++];
         work_budget--;
         if (!cfg_program_address_is_executable(closure->program, target) ||
-            g_hash_table_contains(closure->seen, &target)) {
+            !closure_mark_seen(closure, target)) {
             continue;
         }
         if (closure->pending->len == G_MAXUINT) {
@@ -887,9 +929,6 @@ int latc_tb_closure_advance(LatcTbClosure *closure, size_t work_budget,
             g_array_free(added, TRUE);
             return fail(error, error_size, "direct TB closure queue too large");
         }
-        uint64_t *key = g_new(uint64_t, 1);
-        *key = target;
-        g_hash_table_add(closure->seen, key);
         g_array_append_val(closure->pending, target);
         CfgTb tb = {
             .start = target,
