@@ -410,16 +410,24 @@ def main():
                    "LATC_TBPLAN_BATCH_SIZE": "1", "LATC_SINGLE_GEN_CONFIG_VERIFY": str(effective),
                    "LATC_SINGLE_GEN_PUBLISH_REQUESTS": str(static)}
     modules = []
+    build_ids = set()
     for label, options in (("disabled", {"LATC_SINGLE_GEN_DIRECT_PACK": "0"}),
-                           ("default", {})):
+                           ("default", {}), ("repeated", {})):
         target = work / f"compare-{label}" / "module.so"
         target.parent.mkdir()
         compiled = run(f"direct-compare-{label}",
                        [compile_script, latc, runner, guest, runtime, target, static],
                        {**compile_env, **options})
-        assert (b"direct pack shards=" in compiled.stderr) == (label == "default")
-        modules.append(target.read_bytes())
-    assert modules[0] == modules[1]
+        assert (b"direct pack shards=" in compiled.stderr) == (label != "disabled")
+        notes = run(f"direct-notes-{label}", ["readelf", "-n", target], env).stdout
+        ids = re.findall(rb"Build ID: ([0-9a-f]{40})$", notes, re.MULTILINE)
+        assert len(ids) == 1 and ids[0] not in build_ids, notes
+        build_ids.add(ids[0])
+        build_id = bytes.fromhex(ids[0].decode("ascii"))
+        payload = target.read_bytes()
+        assert payload.count(build_id) == 1
+        modules.append(payload.replace(build_id, bytes(len(build_id))))
+    assert modules[0] == modules[1] == modules[2]
     rejected = run("direct-corrupt", [compile_script, shim, runner, guest, runtime, broken, static],
                    compile_env, ok=False)
     assert b"native image is truncated" in rejected.stderr, rejected.stderr

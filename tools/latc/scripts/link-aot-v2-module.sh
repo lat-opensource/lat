@@ -92,6 +92,18 @@ fi
     step_end=$(date +%s%N)
     report_duration module_text_compile "$step_start" "$step_end"
     step_start=$step_end
+    build_id=sha1
+    if [ "$prepacked" -eq 1 ]; then
+        # Single-generation caches verify the final module SHA-256 separately.
+        # Keep a 20-byte debug ID without making ld hash the whole module.
+        random_bytes=$(od -An -v -N20 -tx1 /dev/urandom)
+        random_id=$(printf '%s' "$random_bytes" | tr -d '[:space:]')
+        if [ "${#random_id}" -ne 40 ]; then
+            echo 'latc: could not generate module GNU Build ID' >&2
+            exit 1
+        fi
+        build_id=0x$random_id
+    fi
     # Linker relaxation changes local-dispatch windows and PC-map offsets.
     "${CC:-cc}" -shared -nostdlib -Wl,--no-relax \
       -Wl,-z,defs -Wl,-z,now -Wl,-z,relro -Wl,-z,separate-code \
@@ -101,7 +113,7 @@ fi
       -Wl,--unique=.rodata.lat.local \
       -Wl,--unique=.data.rel.ro.lat.module \
       -Wl,--version-script="$script_dir/../aot-v2/compiler/module.map" \
-      -Wl,--build-id=sha1 -L"$runtime_dir" -Wl,--no-as-needed \
+      -Wl,--build-id="$build_id" -L"$runtime_dir" -Wl,--no-as-needed \
       -l:liblat-aot-runtime.so.2 -o "$output" module-meta.o module-text.o
     step_end=$(date +%s%N)
     report_duration module_linker "$step_start" "$step_end"
