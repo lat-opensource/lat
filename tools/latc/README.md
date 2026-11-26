@@ -657,8 +657,8 @@ keys before TB publication, without synchronous daemon submission on exit.
 After the program and its children exit, run `latcd --flush-all` on that
 cache's daemon socket. A live producer lease causes flush to fail rather
 than freeze an incomplete generation. This mode does not support startup
-precompile or the diagnostic collection overrides; ordinary launches keep
-their existing collection mode.
+precompile or the diagnostic collection overrides; it is not needed for
+the default file-only cold run described below.
 
 Configured `latcd --precompile-manifest` defaults to reusing the largest root's
 offline discovery CFG for shard planning on a single-generation, flush-only
@@ -693,14 +693,18 @@ Both are subphases of `translation_shards_ms`, not additional elapsed time.
 Statistics and timing events expose terminal sources and ignored late requests
 and keys.
 
-In the default single-generation cold mode, the runner registers missing ELF
-sources and its effective translation configuration with the daemon. It does
-not collect or submit runtime TB keys for these ELF sources. PE sources
-still use observed keys, and the opt-in local bitmap mode remains unchanged.
-The daemon snapshots ELF sources at
-registration and starts static enumeration and compilation after the session
-closes (or at an explicit flush barrier). The offline precompile commands and
-explicit mapping-time `LATX_AOT_V2_PRECOMPILE=1` remain separate entry points.
+In the default single-generation cold mode, the runner registers missing
+x86-64 ELF and PE32+ sources and its effective translation configuration
+with the daemon, without collecting or submitting runtime TB keys. The
+daemon snapshots sources at registration and starts static enumeration and
+compilation after the session closes (or at an explicit flush barrier).
+With a `--flush-only` daemon, run an explicit flush after the session.
+PE discovery follows file-backed entry points, exports, exception table
+entries, TLS callbacks and statically known successors. It does not infer
+arbitrary indirect targets or cover anonymous or modified code. The local
+bitmap and PE-only diagnostic collection overrides retain their behavior.
+The offline precompile commands and explicit mapping-time
+`LATX_AOT_V2_PRECOMPILE=1` remain separate entry points.
 Setting `LATCD_SINGLE_GENERATION=0` retains runtime key collection.
 
 After a runner session closes, the queued source set is scheduled as a finite

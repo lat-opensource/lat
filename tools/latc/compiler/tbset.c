@@ -1024,7 +1024,10 @@ static int tbset_apply(const char *path, const char *source_path,
         (!strcmp(selection, "exact") || !strcmp(selection, "exact-static"));
     bool static_input = input_static ||
         (selection && !strcmp(selection, "exact-static"));
-    if (pe.section_count && (!exact_selection || static_input || discovery)) {
+    const char *effective = pe.section_count && static_input ?
+                            getenv("LATC_SINGLE_GEN_CONFIG_VERIFY") : NULL;
+    if (pe.section_count && (!exact_selection || discovery ||
+                             (static_input && (!effective || !*effective)))) {
         lat_tb_key_set_destroy(&set);
         return fail(error, error_size,
                     "PE compilation requires an explicit exact TB set");
@@ -1246,6 +1249,30 @@ int latc_tbset_prepare_discovery(const char *path, const char *source_path,
                         digest, NULL, true, static_input, error, error_size);
 }
 
+static int write_static_keys(const char *path, LatTbKeySet *set,
+                             size_t *written, char *error, size_t error_size)
+{
+    if (lat_tb_key_set_sort_unique(set, error, error_size)) return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+                  0600);
+    if (fd < 0) {
+        if (error && error_size) {
+            snprintf(error, error_size, "cannot open static TB key set: %s",
+                     strerror(errno));
+        }
+        return -1;
+    }
+    int result = lat_tb_key_set_write_fd(fd, set, error, error_size);
+    if (!result && fsync(fd)) {
+        result = fail(error, error_size, "cannot synchronize static TB key set");
+    }
+    if (close(fd) && !result) {
+        result = fail(error, error_size, "cannot close static TB key set");
+    }
+    if (!result && written) *written = set->count;
+    return result;
+}
+
 int latc_tbset_write_static(const char *path, const char *source_path,
                             const CfgProgram *program,
                             size_t *written, char *error, size_t error_size)
@@ -1293,31 +1320,160 @@ int latc_tbset_write_static(const char *path, const char *source_path,
         fprintf(stderr, "latc: static candidates excluded=%zu reason=build-disabled-avx512\n",
                 excluded);
     }
-    if (lat_tb_key_set_sort_unique(&set, error, error_size)) {
-        lat_tb_key_set_destroy(&set);
-        return -1;
-    }
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
-                  0600);
-    if (fd < 0) {
-        lat_tb_key_set_destroy(&set);
-        if (error && error_size) {
-            snprintf(error, error_size, "cannot open static TB key set: %s",
-                     strerror(errno));
-        }
-        return -1;
-    }
-    int result = lat_tb_key_set_write_fd(fd, &set, error, error_size);
-    if (!result && fsync(fd)) {
-        result = fail(error, error_size,
-                      "cannot synchronize static TB key set");
-    }
-    if (close(fd) && !result) {
-        result = fail(error, error_size, "cannot close static TB key set");
-    }
-    if (!result && written) {
-        *written = set.count;
-    }
+    int result = write_static_keys(path, &set, written, error, error_size);
     lat_tb_key_set_destroy(&set);
     return result;
+}
+
+typedef struct {
+    const uint8_t *data;
+    LatPeImageV2 image;
+    GHashTable *seen;
+    GArray *pending;
+    bool full;
+} PeStaticDiscovery;
+
+static uint32_t pe_u32(const uint8_t *p)
+{
+    uint32_t value;
+    memcpy(&value, p, sizeof(value));
+    return GUINT32_FROM_LE(value);
+}
+
+static uint64_t pe_u64(const uint8_t *p)
+{
+    uint64_t value;
+    memcpy(&value, p, sizeof(value));
+    return GUINT64_FROM_LE(value);
+}
+
+static const uint8_t *pe_static_data(const PeStaticDiscovery *pe, uint64_t rva,
+                                    size_t size)
+{
+    uint64_t offset;
+    return lat_pe_image_data_offset_v2(&pe->image, rva, size, &offset) ?
+           pe->data + offset : NULL;
+}
+
+static void pe_static_queue(PeStaticDiscovery *pe, uint64_t rva)
+{
+    if (pe->full || !rva || rva >= pe->image.image_size ||
+        g_hash_table_contains(pe->seen, GUINT_TO_POINTER((uint32_t)rva)) ||
+        !lat_pe_image_exec_offset_v2(&pe->image, rva, NULL, NULL)) return;
+    if (pe->pending->len == LAT_AOT_V2_TBSET_RECORD_LIMIT) {
+        pe->full = true;
+        return;
+    }
+    uint32_t next = rva;
+    g_hash_table_add(pe->seen, GUINT_TO_POINTER(next));
+    g_array_append_val(pe->pending, next);
+}
+
+static uint32_t pe_static_directory(const PeStaticDiscovery *pe, unsigned i,
+                                    uint32_t *size)
+{
+    /* The PE parser already bounds the optional header and its directory count. */
+    const uint8_t *optional = pe->data + pe->image.nt_offset + 24;
+    if (i >= pe_u32(optional + 108)) return 0;
+    const uint8_t *entry = optional + 112 + i * 8;
+    *size = pe_u32(entry + 4);
+    return pe_u32(entry);
+}
+
+static void pe_static_roots(PeStaticDiscovery *pe)
+{
+    pe_static_queue(pe, pe->image.entry_rva);
+    uint32_t size = 0, rva = pe_static_directory(pe, 0, &size);
+    const uint8_t *dir = rva && size >= 40 ? pe_static_data(pe, rva, 40) : NULL;
+    if (dir) {
+        uint32_t count = pe_u32(dir + 20);
+        const uint8_t *table = count <= LAT_AOT_V2_TBSET_RECORD_LIMIT ?
+            pe_static_data(pe, pe_u32(dir + 28), (size_t)count * 4) : NULL;
+        for (uint32_t i = 0; table && i < count && !pe->full; i++) {
+            uint32_t target = pe_u32(table + (size_t)i * 4);
+            /* An RVA into the export directory denotes a forwarded name. */
+            if (target < rva || target - rva >= size) pe_static_queue(pe, target);
+        }
+    }
+    rva = pe_static_directory(pe, 3, &size);
+    dir = rva && size % 12 == 0 && size / 12 <= LAT_AOT_V2_TBSET_RECORD_LIMIT ?
+        pe_static_data(pe, rva, size) : NULL;
+    for (size_t i = 0; dir && i < size && !pe->full; i += 12) {
+        uint32_t begin = pe_u32(dir + i), end = pe_u32(dir + i + 4);
+        size_t available;
+        if (end > begin && lat_pe_image_exec_offset_v2(&pe->image, begin, NULL,
+                &available) && end - begin <= available) pe_static_queue(pe, begin);
+    }
+    rva = pe_static_directory(pe, 9, &size);
+    dir = rva && size >= 40 ? pe_static_data(pe, rva, 40) : NULL;
+    if (!dir) return;
+    uint64_t base = pe->image.preferred_base;
+    uint64_t table = pe_u64(dir + 24);
+    if (!table || table < base || table - base >= pe->image.image_size) return;
+    for (uint32_t i = 0; i < LAT_AOT_V2_TBSET_RECORD_LIMIT && !pe->full; i++) {
+        const uint8_t *entry = pe_static_data(pe, table - base + (uint64_t)i * 8, 8);
+        uint64_t callback = entry ? pe_u64(entry) : 0;
+        if (!callback || callback < base || callback - base >= pe->image.image_size) break;
+        pe_static_queue(pe, callback - base);
+    }
+}
+
+int latc_tbset_write_static_pe(const char *path, const char *source_path,
+                              size_t *written, char *error, size_t error_size)
+{
+    g_autoptr(GMappedFile) file = g_mapped_file_new(source_path, FALSE, NULL);
+    if (!file) return fail(error, error_size, "cannot map PE source");
+    PeStaticDiscovery pe = { .data = (const uint8_t *)g_mapped_file_get_contents(file) };
+    size_t size = g_mapped_file_get_length(file);
+    if (lat_pe_image_parse_v2(pe.data, size, &pe.image, error, error_size)) return -1;
+    g_autoptr(GHashTable) seen = g_hash_table_new(g_direct_hash, g_direct_equal);
+    g_autoptr(GArray) pending = g_array_new(FALSE, FALSE, sizeof(uint32_t));
+    g_autoptr(GArray) keys = g_array_new(FALSE, FALSE, sizeof(LatTbKey));
+    pe.seen = seen;
+    pe.pending = pending;
+    pe_static_roots(&pe);
+    for (guint i = 0; i < pending->len && !pe.full; i++) {
+        uint32_t start = g_array_index(pending, uint32_t, i);
+        uint64_t offset;
+        size_t available;
+        if (!lat_pe_image_exec_offset_v2(&pe.image, start, &offset, &available)) continue;
+        const uint8_t *code = pe.data + offset;
+        size_t cursor = 0;
+        bool supported = true;
+        for (unsigned n = 0; n < 254 && cursor < available; n++) {
+            Insn in = cfg_decode_insn(code, available, start, cursor);
+            if (!in.len || in.len > available - cursor ||
+                !cfg_insn_valid(code + cursor, in.len)) {
+                supported = false;
+                break;
+            }
+            if (cfg_insn_requires_avx512(code + cursor, in.len)) supported = false;
+            cursor += in.len;
+            if (in.has_target) pe_static_queue(&pe, in.target);
+            if (in.kind == INSN_NORMAL) {
+                if (n == 253) pe_static_queue(&pe, start + cursor);
+                continue;
+            }
+            if (in.kind == INSN_CALL || in.kind == INSN_ICALL ||
+                in.kind == INSN_JCC || in.kind == INSN_SYSCALL) {
+                pe_static_queue(&pe, start + cursor);
+            }
+            break;
+        }
+        if (supported && cursor) {
+            LatTbKey key = { .guest_rva = start,
+                            .flags = CFG_TB_CODE64 | CFG_TB_PARALLEL };
+            g_array_append_val(keys, key);
+        }
+    }
+    if (pe.full || !keys->len) {
+        return fail(error, error_size, pe.full ? "too many PE static candidates" :
+                    "no supported PE static candidates");
+    }
+    LatTbKeySet set = { .count = keys->len, .keys = (LatTbKey *)keys->data };
+    g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
+    g_checksum_update(sum, pe.data, size);
+    gsize length = sizeof(set.source_sha256);
+    g_checksum_get_digest(sum, set.source_sha256, &length);
+    return write_static_keys(path, &set, written, error, error_size);
 }

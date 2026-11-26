@@ -269,6 +269,7 @@ static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
 static bool pe_source_has_active_instance_locked(
     const LatAotV2PeSourceMapping *source);
 static void sync_pe_manifest(uint64_t guest_pc, bool filter_pc);
+static void drain_cold_pe_sources(void);
 static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source);
 static bool collect_live_pe_exec_ranges_locked(
     const LatAotV2PeSourceMapping *source, LatAotGuestRangeV2 *ranges,
@@ -337,6 +338,8 @@ static bool aot_v2_reject_miss;
 static bool aot_v2_collect_only;
 static bool key_journal_enabled;
 static bool key_bitmap_enabled;
+static bool pe_source_only_cold;
+static _Atomic bool pending_cold_pe_sources;
 static _Atomic uint64_t bitmap_commits;
 static int key_journal_config_fd = -1;
 static GBytes *pe_submission_config;
@@ -1077,6 +1080,8 @@ void latc_aot_v2_consume_environment(void)
                           getenv("LATX_AOT_V2_KEY_JOURNAL") != NULL;
     key_bitmap_enabled = lat_aot_single_generation_cold() &&
                          g_strcmp0(getenv("LATX_AOT_V2_KEY_BITMAP"), "1") == 0;
+    pe_source_only_cold = lat_aot_single_generation_cold() && !key_bitmap_enabled &&
+                          !getenv("LATX_AOT_V2_COLLECT_PE_ONLY");
     cached_trace_tb_pc = getenv("LATC_TRACE_TB_PC");
     cached_trace_tb_mask = getenv("LATC_TRACE_TB_MASK");
     cached_trace_key = getenv("LATC_TRACE_KEY");
@@ -1719,6 +1724,7 @@ void latc_aot_v2_report_stats(void)
         return;
     }
     latc_bundle_flush_stats();
+    drain_cold_pe_sources();
     submit_runtime_tbsets();
     write_stats_snapshot();
     if (!getenv("LATX_AOT_V2_REPORT")) return;
@@ -1862,6 +1868,7 @@ void latc_aot_v2_report_stats(void)
 
 void latc_aot_v2_flush_pending_keys(void)
 {
+    drain_cold_pe_sources();
     submit_runtime_tbsets();
 }
 
@@ -2113,12 +2120,14 @@ static LatAotV2ModuleStats *add_pe_module_stats(
         stats->key_exec_ranges[i].end = info->exec_ranges[i].end -
             info->guest_base;
     }
-    stats->committed_tbset = g_hash_table_new_full(tbset_entry_hash,
-                                                 tbset_entry_equal, g_free, NULL);
-    stats->jit_tbset = g_hash_table_new_full(tbset_entry_hash,
-                                             tbset_entry_equal, g_free, NULL);
-    stats->pending_tbset = g_hash_table_new_full(tbset_entry_hash,
-                                                 tbset_entry_equal, g_free, NULL);
+    if (!pe_source_only_cold) {
+        stats->committed_tbset = g_hash_table_new_full(tbset_entry_hash,
+                                                      tbset_entry_equal, g_free, NULL);
+        stats->jit_tbset = g_hash_table_new_full(tbset_entry_hash,
+                                                tbset_entry_equal, g_free, NULL);
+        stats->pending_tbset = g_hash_table_new_full(tbset_entry_hash,
+                                                    tbset_entry_equal, g_free, NULL);
+    }
     memcpy(stats->source_sha256, info->source_sha256,
            sizeof(stats->source_sha256));
     atomic_store(&stats->guest_begin, info->exec_ranges[0].begin);
@@ -2129,6 +2138,9 @@ static LatAotV2ModuleStats *add_pe_module_stats(
     stats->next = atomic_load_explicit(&module_stats, memory_order_relaxed);
     atomic_store_explicit(&module_stats, stats, memory_order_release);
     atomic_fetch_add_explicit(&module_stats_count, 1, memory_order_release);
+    if (pe_source_only_cold && stats->source_fd >= 0) {
+        atomic_store_explicit(&pending_cold_pe_sources, true, memory_order_release);
+    }
     return stats;
 }
 
@@ -2806,7 +2818,7 @@ static void sync_lookup_pe_manifest(target_ulong guest_pc)
 
 void latc_aot_v2_note_jit_key(target_ulong guest_pc, uint32_t cflags)
 {
-    if (key_bitmap_enabled || !latc_aot_v2_mapping_enabled()) {
+    if (key_bitmap_enabled || pe_source_only_cold || !latc_aot_v2_mapping_enabled()) {
         return;
     }
     if (pe_source_for_pc(guest_pc, NULL) &&
@@ -2951,7 +2963,7 @@ static int tbset_entry_compare(gconstpointer left, gconstpointer right)
 
 static bool submit_runtime_tbsets(void)
 {
-    if (key_bitmap_enabled) return true;
+    if (key_bitmap_enabled || pe_source_only_cold) return true;
     const char *socket = lat_aot_socket_path();
     bool cold = lat_aot_single_generation_cold();
     if (!socket || !*socket || (cold && !single_cold_config)) return true;
@@ -3316,6 +3328,25 @@ static bool register_cold_source(int source_fd, const uint8_t source[32])
     return result == 0;
 }
 
+static void drain_cold_pe_sources(void)
+{
+    if (!pe_source_only_cold || !single_cold_config || have_mmap_lock() ||
+        aot_v2_strict || aot_v2_reject_miss || getenv("LATC_STRICT_FILE_AOT") ||
+        !atomic_exchange_explicit(&pending_cold_pe_sources, false,
+                                  memory_order_acq_rel)) return;
+
+    /* Mapping discovery runs under mmap_lock; submit only after releasing it. */
+    for (LatAotV2ModuleStats *stats = atomic_load_explicit(
+             &module_stats, memory_order_acquire); stats; stats = stats->next) {
+        if (!stats->pe_image || stats->source_fd < 0 ||
+            atomic_load(&stats->state) != LAT_AOT_V2_MODULE_MISSING ||
+            atomic_exchange(&stats->cold_source_registered, true)) continue;
+        if (!register_cold_source(stats->source_fd, stats->source_sha256)) {
+            atomic_store(&stats->cold_source_registered, false);
+        }
+    }
+}
+
 static int precompile_source(int source_fd, char *error, size_t error_size)
 {
     pthread_mutex_lock(&submission_lock);
@@ -3523,6 +3554,7 @@ static void drain_mappings(void)
 void latc_aot_v2_drain_mmaps(void)
 {
     drain_mappings();
+    drain_cold_pe_sources();
 }
 
 static bool read_mapped_guest_bytes(uint64_t addr, void *buffer, size_t len)

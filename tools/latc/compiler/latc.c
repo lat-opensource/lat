@@ -35,7 +35,7 @@ static void usage(const char *name)
 {
     fprintf(stderr, "usage:\n"
             "  %s analyze [--json] X86_ELF\n"
-            "  %s emit-static-tbset X86_ELF -o FILE [--translation-config FILE]\n"
+            "  %s emit-static-tbset X86_IMAGE -o FILE [--translation-config FILE]\n"
             "  %s compile X86_IMAGE -o OUTPUT --runner RUNNER [--tbset FILE]"
             " [--tbset-ignore-outside-exec] [--aot FILE] [--ranges-only]\n"
             "  %s inspect [--json] BUNDLE\n", name, name, name, name);
@@ -581,15 +581,26 @@ static int emit_static_tbset(const char *input, const char *output,
         fprintf(stderr, "latc: %s\n", error);
         return 1;
     }
-    if (cfg_analyze_elf(input, &options, &program, error, sizeof(error))) {
+    int fd = open(input, O_RDONLY | O_CLOEXEC);
+    bool pe = fd >= 0 && lat_pe_image_has_magic_fd_v2(fd);
+    if (fd >= 0) close(fd);
+    size_t written = 0;
+    int result;
+    if (pe) {
+        if (!config_path) {
+            fprintf(stderr, "latc: PE static discovery requires an effective translation configuration\n");
+            return 1;
+        }
+        result = latc_tbset_write_static_pe(output, input, &written,
+                                           error, sizeof(error));
+    } else if (cfg_analyze_elf(input, &options, &program, error, sizeof(error))) {
         fprintf(stderr, "latc: %s\n", error[0] ? error : "analysis failed");
         return 1;
+    } else {
+        result = latc_tbset_write_static(output, input, &program, &written,
+                                        error, sizeof(error));
+        cfg_program_destroy(&program);
     }
-    size_t written = 0;
-    int result = latc_tbset_write_static(output, input, &program,
-                                         &written,
-                                         error, sizeof(error));
-    cfg_program_destroy(&program);
     if (result) {
         fprintf(stderr, "latc: %s\n", error);
         return 1;
@@ -1015,7 +1026,8 @@ int main(int argc, char **argv)
             CfgAnalyzeOptions options = {.resolve_jump_tables = true};
             uint8_t digest[32], applied_digest[32], tbset_digest[32];
             const char *selection = getenv("LATC_TBSET_SELECTION");
-            bool exact = !plan && tbset && selection && !strcmp(selection, "exact");
+            bool exact = !plan && tbset && selection &&
+                (!strcmp(selection, "exact") || !strcmp(selection, "exact-static"));
             int fd = exact ? open(guest, O_RDONLY | O_CLOEXEC) : -1;
             bool pe = fd >= 0 && lat_pe_image_has_magic_fd_v2(fd);
             if (fd >= 0) close(fd);

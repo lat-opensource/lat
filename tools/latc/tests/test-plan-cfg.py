@@ -24,6 +24,47 @@ def success(args, env=None):
     return result
 
 
+def check_pe_static_discovery(latc, root, config):
+    # PE32+ image with an executable section not named .text.
+    data = bytearray(0x600)
+    data[:2] = b'MZ'
+    struct.pack_into('<I', data, 0x3c, 0x80)
+    struct.pack_into('<4sHH12xHH', data, 0x80, b'PE\0\0', 0x8664, 2, 0xf0, 2)
+    opt = 0x98
+    base = 0x140000000
+    struct.pack_into('<H', data, opt, 0x20b)
+    struct.pack_into('<I', data, opt + 16, 0x1000)
+    struct.pack_into('<Q', data, opt + 24, base)
+    struct.pack_into('<II', data, opt + 56, 0x3000, 0x200)
+    struct.pack_into('<I', data, opt + 108, 16)
+    for index, rva, size in ((0, 0x2000, 0x80), (3, 0x2100, 12), (9, 0x2140, 40)):
+        struct.pack_into('<II', data, opt + 112 + index * 8, rva, size)
+    section = opt + 0xf0
+    struct.pack_into('<8s4I12xI', data, section, b'.exec', 0x200, 0x1000,
+                     0x200, 0x200, 0x60000020)
+    struct.pack_into('<8s4I12xI', data, section + 40, b'.meta', 0x200, 0x2000,
+                     0x200, 0x400, 0x40000040)
+    data[0x200:0x20a] = bytes.fromhex('e84b000000 7502 c3 cc c3')
+    for entry in (0x210, 0x220, 0x230, 0x240, 0x250):
+        data[entry] = 0xc3
+    struct.pack_into('<I4xI', data, 0x414, 3, 0x2028)
+    struct.pack_into('<III', data, 0x428, 0x1010, 0x2050, 0x2190)
+    struct.pack_into('<III', data, 0x500, 0x1020, 0x1021, 0x2190)
+    struct.pack_into('<Q', data, 0x558, base + 0x2180)
+    struct.pack_into('<Q', data, 0x580, base + 0x1030)
+    image = root / 'static.exe'
+    output = root / 'static-pe.tbset'
+    image.write_bytes(data)
+    args = [latc, 'emit-static-tbset', image, '-o', output]
+    assert run(args).returncode and not output.exists()
+    success(args + ['--translation-config', config])
+    result = output.read_bytes()
+    assert result[16:48] == hashlib.sha256(data).digest()
+    assert list(KEY.iter_unpack(result[64:])) == [
+        (rva, 3, 0) for rva in (0x1000, 0x1005, 0x1007, 0x1009,
+                                0x1010, 0x1020, 0x1030, 0x1050)]
+
+
 def check_offline_worker(latc, guest, probe, root, config, config_env, raw_data):
     original_config = config.read_bytes()
     other_config = root / 'other-effective-config'
@@ -97,6 +138,7 @@ def main():
         root = Path(temporary)
         config = root / 'config'
         success([probe, 'make-config', config])
+        check_pe_static_discovery(latc, root, config)
         input_set = root / 'input.tbset'
         success([latc, 'emit-static-tbset', guest, '-o', input_set])
         data = input_set.read_bytes()

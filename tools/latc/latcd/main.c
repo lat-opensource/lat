@@ -1602,10 +1602,10 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     close(fd);
     g_autofree char *pe_target_config = pe && !effective_path ?
         pe_config_path(config, digest) : NULL;
-    if (pe && (!tbset || static_tbset ||
+    if (pe && ((!tbset && !(enumerate_only && effective_path)) || static_tbset ||
                (pe_target_config && access(pe_target_config, R_OK)))) {
         return fail(error, error_size,
-                    "PE compilation requires observed keys and a validated target configuration");
+                    "PE compilation requires exact keys or configured static discovery");
     }
     const char *arguments[] = {
         config->compiler, "compile-module", source,
@@ -1664,7 +1664,8 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     char *closure_environment = g_strdup_printf(
         "LATC_TBSET_CLOSURE_LIMIT=%s", closure_limit);
-    const char *selection = pe ? "exact" : getenv("LATC_TBSET_SELECTION");
+    const char *selection = pe ? (single_static_requests ? "exact-static" : "exact") :
+                                 getenv("LATC_TBSET_SELECTION");
     char *selection_environment = g_strdup_printf("LATC_TBSET_SELECTION=%s",
         selection && *selection ? selection : "bounded");
     g_autofree char *pe_config_environment = pe_target_config ?
