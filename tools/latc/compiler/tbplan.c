@@ -370,7 +370,8 @@ static int tbplan_write(const char *source, const char *input, const char *direc
     }
     discovery_us = latc_cfg_timing_elapsed(discovery_start);
     gint64 closure_start = cfg_start ? g_get_monotonic_time() : 0;
-    closure = latc_tb_closure_new(source, &program, error, error_size);
+    closure = latc_tb_closure_new(source, &program, options.root_workers,
+                                 error, error_size);
     if (!closure) goto out;
     bool done = false;
     while (!done) {

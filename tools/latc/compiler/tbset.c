@@ -725,6 +725,20 @@ static int select_all_parallel_cfg(CfgProgram *program, size_t template_count,
     return 0;
 }
 
+enum {
+    CLOSURE_SCAN_MAX_WORKERS = 8,
+    CLOSURE_SCAN_GRAIN = 128,
+    CLOSURE_SCAN_BATCH = 8192,
+};
+
+typedef struct {
+    union {
+        uint64_t direct[2];
+        uint64_t *extended;
+    } targets;
+    unsigned count;
+} ClosureScanResult;
+
 struct LatcTbClosure {
     ElfFile elf;
     const CfgProgram *program;
@@ -737,6 +751,9 @@ struct LatcTbClosure {
     GHashTable *noreturn_calls;
     GArray *pending;
     guint next_node;
+    unsigned workers;
+    ClosureScanResult *scanned;
+    guint scan_next, scan_count;
     uint64_t targets[IJMP_MAX_TARGETS + 2];
     unsigned target_count;
     unsigned next_target;
@@ -788,6 +805,12 @@ static bool closure_mark_seen(LatcTbClosure *closure, uint64_t pc)
 void latc_tb_closure_free(LatcTbClosure *closure)
 {
     if (closure) {
+        for (guint i = closure->scan_next; i < closure->scan_count; i++) {
+            if (closure->scanned[i].count > 2) {
+                g_free(closure->scanned[i].targets.extended);
+            }
+        }
+        g_free(closure->scanned);
         g_array_free(closure->pending, TRUE);
         g_free(closure->seen_bits);
         g_hash_table_destroy(closure->seen_sparse);
@@ -799,6 +822,7 @@ void latc_tb_closure_free(LatcTbClosure *closure)
 }
 
 LatcTbClosure *latc_tb_closure_new(const char *path, const CfgProgram *program,
+                                  unsigned workers,
                                   char *error, size_t error_size)
 {
     if (!path || !program) {
@@ -808,6 +832,7 @@ LatcTbClosure *latc_tb_closure_new(const char *path, const CfgProgram *program,
     LatcTbClosure *closure = g_new0(LatcTbClosure, 1);
     elf_load(path, &closure->elf);
     closure->program = program;
+    closure->workers = MIN(workers, CLOSURE_SCAN_MAX_WORKERS);
     closure->sections = elf_build_ijmp_sections(&closure->elf,
                                                &closure->section_count);
     closure_init_seen(closure);
@@ -836,21 +861,20 @@ LatcTbClosure *latc_tb_closure_new(const char *path, const CfgProgram *program,
     return closure;
 }
 
-/* Save a node's entire successor list before consuming any target budget. */
-static void closure_scan_node(LatcTbClosure *closure, uint64_t pc)
+static unsigned closure_scan_node(const LatcTbClosure *closure, uint64_t pc,
+                                   uint64_t *targets)
 {
     const ElfFile *elf = &closure->elf;
     unsigned section;
     uint64_t offset;
-    closure->target_count = closure->next_target = 0;
     if (!elf_find_exec_section_for_range(elf, pc, 1, &section) ||
         !elf_function_file_offset(elf, pc, 1, section, &offset)) {
-        return;
+        return 0;
     }
     const Elf64_Shdr *sh = &elf->sh[section];
     size_t available = sh->sh_size - (pc - sh->sh_addr);
     if (offset > elf->size || available > elf->size - offset) {
-        return;
+        return 0;
     }
     size_t cursor = 0;
     size_t starts[254];
@@ -868,9 +892,8 @@ static void closure_scan_node(LatcTbClosure *closure, uint64_t pc)
         }
     }
     if (!cursor) {
-        return;
+        return 0;
     }
-    uint64_t *targets = closure->targets;
     unsigned count = 0;
     if (insn.has_target) {
         targets[count++] = insn.target;
@@ -907,7 +930,89 @@ static void closure_scan_node(LatcTbClosure *closure, uint64_t pc)
             }
         }
     }
-    closure->target_count = count;
+    return count;
+}
+
+typedef struct {
+    const LatcTbClosure *closure;
+    const uint64_t *pcs;
+    ClosureScanResult *results;
+    guint count;
+} ClosureScanTask;
+
+static gpointer closure_scan_task(gpointer opaque)
+{
+    ClosureScanTask *task = opaque;
+    uint64_t targets[IJMP_MAX_TARGETS + 2];
+    for (guint i = 0; i < task->count; i++) {
+        ClosureScanResult *result = &task->results[i];
+        unsigned count = closure_scan_node(task->closure, task->pcs[i], targets);
+        result->count = count;
+        uint64_t *out = result->targets.direct;
+        if (count > 2) {
+            out = g_new(uint64_t, count);
+            result->targets.extended = out;
+        }
+        memcpy(out, targets, count * sizeof(*out));
+    }
+    return NULL;
+}
+
+static void closure_scan_pending(LatcTbClosure *closure, size_t work_budget)
+{
+    guint count = MIN(MIN(work_budget, CLOSURE_SCAN_BATCH),
+                      closure->pending->len - closure->next_node);
+    unsigned workers = MIN(closure->workers, count / CLOSURE_SCAN_GRAIN);
+    if (workers < 2) return;
+    if (!closure->scanned) {
+        closure->scanned = g_try_new(ClosureScanResult, CLOSURE_SCAN_BATCH);
+        if (!closure->scanned) {
+            closure->workers = 1;
+            return;
+        }
+    }
+    /* Until every scan joins, the queued PCs and proof inputs are read-only.
+     * Only the consumer below changes the frontier or spends work credits. */
+    const uint64_t *pcs = &g_array_index(closure->pending, uint64_t,
+                                        closure->next_node);
+    ClosureScanTask tasks[CLOSURE_SCAN_MAX_WORKERS];
+    GThread *threads[CLOSURE_SCAN_MAX_WORKERS] = {0};
+    for (unsigned i = 0; i < workers; i++) {
+        guint first = i * count / workers;
+        guint end = (i + 1) * count / workers;
+        tasks[i] = (ClosureScanTask){closure, pcs + first,
+                                     closure->scanned + first, end - first};
+        if (i) {
+            threads[i] = g_thread_try_new("latc-closure", closure_scan_task,
+                                            &tasks[i], NULL);
+        }
+    }
+    for (unsigned i = 0; i < workers; i++) {
+        if (threads[i]) g_thread_join(threads[i]);
+        else closure_scan_task(&tasks[i]);
+    }
+    closure->scan_next = 0;
+    closure->scan_count = count;
+}
+
+/* Hand off the complete successor list before consuming any target budget. */
+static void closure_load_node(LatcTbClosure *closure, size_t work_budget)
+{
+    if (closure->workers > 1 && closure->scan_next == closure->scan_count) {
+        closure_scan_pending(closure, work_budget);
+    }
+    uint64_t pc = g_array_index(closure->pending, uint64_t, closure->next_node++);
+    closure->next_target = 0;
+    if (closure->scan_next == closure->scan_count) {
+        closure->target_count = closure_scan_node(closure, pc, closure->targets);
+        return;
+    }
+    const ClosureScanResult *result = &closure->scanned[closure->scan_next++];
+    closure->target_count = result->count;
+    const uint64_t *targets = result->count > 2 ? result->targets.extended :
+                                                result->targets.direct;
+    memcpy(closure->targets, targets, result->count * sizeof(*targets));
+    if (result->count > 2) g_free(result->targets.extended);
 }
 
 int latc_tb_closure_advance(LatcTbClosure *closure, size_t work_budget,
@@ -931,9 +1036,7 @@ int latc_tb_closure_advance(LatcTbClosure *closure, size_t work_budget,
             if (closure->next_node == closure->pending->len) {
                 break;
             }
-            uint64_t pc = g_array_index(closure->pending, uint64_t,
-                                        closure->next_node++);
-            closure_scan_node(closure, pc);
+            closure_load_node(closure, work_budget);
             work_budget--;
             continue;
         }
@@ -979,7 +1082,7 @@ static int close_parallel_targets(const char *path, CfgProgram *program,
     if (!budget) {
         return 0;
     }
-    LatcTbClosure *closure = latc_tb_closure_new(path, program,
+    LatcTbClosure *closure = latc_tb_closure_new(path, program, 1,
                                                error, error_size);
     if (!closure) return -1;
     CfgTb *added = NULL;

@@ -16,6 +16,7 @@ int latc_tbset_source_flags(const char *source, uint32_t *flags,
  * proves the frontier is empty. Total session memory grows with discovery. */
 LatcTbClosure *latc_tb_closure_new(const char *source_path,
                                   const CfgProgram *program,
+                                  unsigned workers,
                                   char *error, size_t error_size);
 int latc_tb_closure_advance(LatcTbClosure *closure, size_t work_budget,
                              size_t target_budget, CfgTb **targets,

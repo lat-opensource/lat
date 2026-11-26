@@ -50,10 +50,10 @@ static char *fixture(const unsigned char *code, size_t size,
 }
 
 static GArray *discover(const char *path, const CfgProgram *program,
-                        size_t work, size_t batch)
+                        unsigned workers, size_t work, size_t batch)
 {
     char error[256];
-    LatcTbClosure *closure = latc_tb_closure_new(path, program,
+    LatcTbClosure *closure = latc_tb_closure_new(path, program, workers,
                                                 error, sizeof(error));
     g_assert_nonnull(closure);
     GArray *result = g_array_new(FALSE, FALSE, sizeof(uint64_t));
@@ -101,7 +101,7 @@ static void check(const unsigned char *code, size_t size,
     CfgExecRange ranges[] = {{.start = 0x1000, .size = size}, {0}};
     CfgProgram program = {.tbs = roots, .tb_count = G_N_ELEMENTS(roots),
         .exec_ranges = ranges, .exec_range_count = 1};
-    GArray *full = discover(path, &program, SIZE_MAX, 1024);
+    GArray *full = discover(path, &program, 1, SIZE_MAX, 1024);
     g_assert_cmpuint(full->len, ==, count);
     if (count) g_assert_cmpmem(full->data, count * sizeof(uint64_t),
                               expected, count * sizeof(uint64_t));
@@ -113,7 +113,7 @@ static void check(const unsigned char *code, size_t size,
     }
     for (size_t work = 1; work <= 7; work++) {
         for (size_t batch = 1; batch <= 3; batch++) {
-            GArray *sliced = discover(path, &program, work, batch);
+            GArray *sliced = discover(path, &program, 1, work, batch);
             g_assert_cmpuint(sliced->len, ==, full->len);
             if (count) g_assert_cmpmem(sliced->data, count * sizeof(uint64_t),
                                       full->data, count * sizeof(uint64_t));
@@ -121,6 +121,56 @@ static void check(const unsigned char *code, size_t size,
         }
     }
     g_array_free(full, TRUE);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_free(path);
+}
+
+static void check_parallel(const uint8_t *pic, size_t pic_size,
+                            const int32_t *table, size_t table_count)
+{
+    enum { second = 64, filler = 128, filler_count = 256 };
+    uint8_t code[filler + filler_count];
+    memset(code, 0xc3, sizeof(code));
+    memcpy(code, pic, pic_size);
+    memcpy(code + second, pic, pic_size);
+    code[second + 16] -= second; /* Keep the second dispatch's table at 0x2000. */
+    char *path = fixture(code, sizeof(code), table, table_count);
+    CfgTb roots[2 + filler_count];
+    for (size_t i = 0; i < filler_count; i++) {
+        roots[i] = (CfgTb){.start = 0x1000 + filler + i, .selected = true,
+                           .semantic_flags = CFG_TB_CODE64 | CFG_TB_PARALLEL};
+    }
+    roots[filler_count + 1] = roots[0];
+    roots[0].start = 0x1000;
+    roots[filler_count] = roots[0];
+    roots[filler_count].start += second;
+    CfgExecRange range = {.start = 0x1000, .size = sizeof(code)};
+    CfgProgram program = {.tbs = roots, .tb_count = G_N_ELEMENTS(roots),
+                           .exec_ranges = &range, .exec_range_count = 1};
+    GArray *serial = discover(path, &program, 1, SIZE_MAX, 1024);
+    g_assert_cmpuint(serial->len, >, 4);
+    const size_t budgets[][2] = {{SIZE_MAX, 1024}, {SIZE_MAX, 1}, {257, 3}, {1, 1}};
+    for (size_t i = 0; i < G_N_ELEMENTS(budgets); i++) {
+        GArray *parallel = discover(path, &program, 2, budgets[i][0], budgets[i][1]);
+        g_assert_cmpuint(parallel->len, ==, serial->len);
+        g_assert_cmpmem(parallel->data, parallel->len * sizeof(uint64_t),
+                        serial->data, serial->len * sizeof(uint64_t));
+        g_array_free(parallel, TRUE);
+    }
+    /* Stop while a buffered dispatch still owns an out-of-line target list. */
+    char error[128];
+    LatcTbClosure *partial = latc_tb_closure_new(path, &program, 2, error, sizeof(error));
+    CfgTb *targets;
+    size_t count;
+    bool done;
+    g_assert_nonnull(partial);
+    g_assert_cmpint(latc_tb_closure_advance(partial, SIZE_MAX, 1,
+        &targets, &count, &done, error, sizeof(error)), ==, 0);
+    g_assert_cmpuint(count, ==, 1);
+    g_assert_false(done);
+    g_free(targets);
+    latc_tb_closure_free(partial);
+    g_array_free(serial, TRUE);
     g_assert_cmpint(g_unlink(path), ==, 0);
     g_free(path);
 }
@@ -152,6 +202,7 @@ int main(void)
     const uint64_t pic_expected[] = {0x101d, 0x1005, 0x101e, 0x101f};
     check(pic, sizeof(pic), table, G_N_ELEMENTS(table),
           pic_expected, G_N_ELEMENTS(pic_expected));
+    check_parallel(pic, sizeof(pic), table, G_N_ELEMENTS(table));
     /* A later instruction start, not the node start, is the PIC guard. */
     unsigned char prefixed_pic[sizeof(pic) + 2] = {0x66, 0x90};
     memcpy(prefixed_pic + 2, pic, sizeof(pic));
