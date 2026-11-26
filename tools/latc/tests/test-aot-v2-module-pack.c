@@ -1478,7 +1478,8 @@ static int write_large_guest_table_fixture(const char *path,
         code[i * 3 + 2] = 0x03400000u;
         relocations[i] = (LatNativeRelocationV1) {
             .code_offset = i * 3 * sizeof(uint32_t),
-            .addend = 0x401000 + i * 8,
+            /* Entries 0 and 1 differ only above the low 32 bits. */
+            .addend = i == 1 ? INT64_C(0x100401000) : 0x401000 + i * 8,
             .kind = LAT_NATIVE_RELOC_GUEST_ADDRESS,
             .slots = 3,
         };
@@ -2058,6 +2059,8 @@ int main(void)
                          "LAT_AOT_MODULE_TWO_LEVEL_GUEST_SLOTS") ||
         !g_file_get_contents(slots_path, &slots, &slots_size, NULL) ||
         slots_size != 65537 * sizeof(LatAotGuestSlotV2) ||
+        ((LatAotGuestSlotV2 *)slots)[0].guest_rva != 0x1000 ||
+        ((LatAotGuestSlotV2 *)slots)[1].guest_rva != UINT64_C(0x100001000) ||
         ((LatAotGuestSlotV2 *)slots)[65536].guest_rva != 0x81000 ||
         ((LatAotGuestSlotV2 *)slots)[65536].fp_offset != -16 ||
         ((LatAotGuestSlotV2 *)slots)[65536].reserved != 0) {

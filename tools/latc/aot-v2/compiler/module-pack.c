@@ -63,7 +63,8 @@ typedef struct ModulePack {
     bool local_dispatch_sentinel;
     GArray *code_order;
     GArray *guest_rvas;
-    GHashTable *guest_rva_indexes;
+    uint32_t *guest_rva_indexes;
+    size_t guest_rva_capacity;
     int three_level_guest_slots;
     uint64_t runtime_trampolines;
     uint64_t runtime_prefix;
@@ -1024,6 +1025,7 @@ static void reorder_profiled_code(ModulePack *pack, const CfgProgram *program)
 }
 
 static int guest_slot(ModulePack *pack, uint64_t guest_rva);
+static int find_guest_slot(const ModulePack *pack, uint64_t guest_rva);
 static int patch_address(uint32_t *instructions, uint32_t slots,
                          uint64_t patch, uint64_t target);
 static int patch_absolute_guest_address(uint32_t *instructions,
@@ -1191,7 +1193,10 @@ static void select_supported_tbs(ModulePack *pack)
             }
         }
         g_array_set_size(pack->guest_rvas, 0);
-        g_hash_table_remove_all(pack->guest_rva_indexes);
+        if (pack->guest_rva_indexes) {
+            memset(pack->guest_rva_indexes, 0,
+                   pack->guest_rva_capacity * sizeof(*pack->guest_rva_indexes));
+        }
         pack->three_level_guest_slots = 0;
         if (pack->header->flags & LAT_NATIVE_IMAGE_PIE) {
             for (uint64_t i = 0; i < pack->header->relocation_count; i++) {
@@ -1204,11 +1209,16 @@ static void select_supported_tbs(ModulePack *pack)
                 if (owner < 0 || !pack->supported[owner]) {
                     continue;
                 }
-                if ((uint64_t)relocation->addend <
-                        pack->header->preferred_guest_base ||
-                    relocation->addend < 0 ||
-                    guest_slot(pack, (uint64_t)relocation->addend -
-                               pack->header->preferred_guest_base) < 0) {
+                int slot = -1;
+                if (relocation->addend >= 0 &&
+                    (uint64_t)relocation->addend >= pack->header->preferred_guest_base) {
+                    slot = guest_slot(pack, (uint64_t)relocation->addend -
+                                           pack->header->preferred_guest_base);
+                }
+                /* For guest relocations this scratch entry stores the guest
+                 * slot, not a TB index. Recompute it each selection pass. */
+                pack->relocation_patch_targets[i] = slot;
+                if (slot < 0) {
                     pack->supported[owner] = 0;
                     changed = 1;
                 }
@@ -1225,9 +1235,8 @@ static void select_supported_tbs(ModulePack *pack)
             if (pack->local_size) {
                 uint64_t local_rva = pack->local_base -
                                      pack->header->preferred_guest_base;
-                gpointer existing = g_hash_table_lookup(
-                    pack->guest_rva_indexes, &local_rva);
-                if (!existing && pack->guest_rvas->len ==
+                int existing = find_guest_slot(pack, local_rva);
+                if (existing < 0 && pack->guest_rvas->len ==
                         LAT_AOT_V2_TWO_LEVEL_GUEST_ADDRESS_LIMIT) {
                     pack->local_size = 0;
                 } else if (guest_slot(pack, local_rva) < 0) {
@@ -1632,22 +1641,56 @@ static int patch_noreturn_target(uint32_t *instructions, uint32_t slots,
     return 0;
 }
 
+static size_t guest_slot_probe(const ModulePack *pack, uint64_t rva)
+{
+    const uint64_t *keys = (const void *)pack->guest_rvas->data;
+    size_t mask = pack->guest_rva_capacity - 1;
+    size_t bucket = tb_hash_slot(rva, 0, mask);
+    uint32_t index;
+    while ((index = pack->guest_rva_indexes[bucket]) && keys[index - 1] != rva) {
+        bucket = (bucket + 1) & mask;
+    }
+    return bucket;
+}
+
+static int find_guest_slot(const ModulePack *pack, uint64_t guest_rva)
+{
+    if (!pack->guest_rva_capacity) return -1;
+    return (int)pack->guest_rva_indexes[guest_slot_probe(pack, guest_rva)] - 1;
+}
+
+static void grow_guest_slots(ModulePack *pack)
+{
+    size_t capacity = pack->guest_rva_capacity ? pack->guest_rva_capacity * 2 : 64;
+    size_t mask = capacity - 1;
+    uint32_t *indexes = g_new0(uint32_t, capacity);
+    const uint64_t *keys = (const void *)pack->guest_rvas->data;
+    for (guint i = 0; i < pack->guest_rvas->len; i++) {
+        size_t bucket = tb_hash_slot(keys[i], 0, mask);
+        while (indexes[bucket]) bucket = (bucket + 1) & mask;
+        indexes[bucket] = i + 1;
+    }
+    g_free(pack->guest_rva_indexes);
+    pack->guest_rva_indexes = indexes;
+    pack->guest_rva_capacity = capacity;
+}
+
 static int guest_slot(ModulePack *pack, uint64_t guest_rva)
 {
-    gpointer found = g_hash_table_lookup(pack->guest_rva_indexes, &guest_rva);
-    if (found) {
-        return (int)GPOINTER_TO_UINT(found) - 1;
-    }
+    if (!pack->guest_rva_capacity) grow_guest_slots(pack);
+    size_t bucket = guest_slot_probe(pack, guest_rva);
+    uint32_t found = pack->guest_rva_indexes[bucket];
+    if (found) return (int)found - 1;
     if (pack->guest_rvas->len >= LAT_AOT_V2_GUEST_ADDRESS_LIMIT) {
         return -1;
     }
-    uint64_t *key = g_new(uint64_t, 1);
-    *key = guest_rva;
+    if (pack->guest_rvas->len >= pack->guest_rva_capacity / 2) {
+        grow_guest_slots(pack);
+        bucket = guest_slot_probe(pack, guest_rva);
+    }
+    pack->guest_rva_indexes[bucket] = pack->guest_rvas->len + 1;
     g_array_append_val(pack->guest_rvas, guest_rva);
-    guint index = pack->guest_rvas->len - 1;
-    g_hash_table_insert(pack->guest_rva_indexes, key,
-                        GUINT_TO_POINTER(index + 1));
-    return (int)index;
+    return (int)pack->guest_rvas->len - 1;
 }
 
 /*
@@ -1749,7 +1792,8 @@ static int patch_absolute_guest_address(uint32_t *instructions,
 }
 
 static int patch_guest_address(ModulePack *pack,
-                               const LatNativeRelocationV1 *relocation)
+                               const LatNativeRelocationV1 *relocation,
+                               int slot)
 {
     if (relocation->addend < 0 ||
         (uint64_t)relocation->addend < pack->header->preferred_guest_base) {
@@ -1761,8 +1805,6 @@ static int patch_guest_address(ModulePack *pack,
         return patch_absolute_guest_address(instructions, relocation->slots,
                                             target);
     }
-    uint64_t guest_rva = target - pack->header->preferred_guest_base;
-    int slot = guest_slot(pack, guest_rva);
     if (slot < 0 || relocation->slots < 2 || relocation->slots > 3 ||
         (pack->three_level_guest_slots && relocation->slots < 3)) {
         return -1;
@@ -1899,7 +1941,8 @@ static int patch_relocations(ModulePack *pack, char *error, size_t error_size)
                                           relocation->code_offset);
         int result = -1;
         if (relocation->kind == LAT_NATIVE_RELOC_GUEST_ADDRESS) {
-            result = patch_guest_address(pack, relocation);
+            result = patch_guest_address(pack, relocation,
+                                         pack->relocation_patch_targets[i]);
         } else if (relocation->kind == LAT_NATIVE_RELOC_GUEST_ABSOLUTE) {
             result = patch_absolute_guest_address(
                 instructions, relocation->slots, relocation->addend);
@@ -2385,7 +2428,9 @@ static int prepare_local_dispatch(ModulePack *pack)
             .kind = LAT_NATIVE_RELOC_GUEST_ADDRESS,
             .slots = MAX(pack->local_base_words, 2u),
         };
-        if (patch_guest_address(pack, &relocation)) {
+        int slot = (pack->header->flags & LAT_NATIVE_IMAGE_PIE) ?
+            find_guest_slot(pack, pack->local_base - pack->header->preferred_guest_base) : -1;
+        if (patch_guest_address(pack, &relocation, slot)) {
             return -1;
         }
     }
@@ -2778,14 +2823,13 @@ static int emit_assembly(const char *path, const ModulePack *pack,
             0x03400000u, 0x03400000u, 0x03400000u, 0x03400000u,
         };
         if (pack->header->flags & LAT_NATIVE_IMAGE_PIE) {
-            gpointer found = g_hash_table_lookup(pack->guest_rva_indexes,
-                                                 &rva);
-            if (!found) {
+            int found = find_guest_slot(pack, rva);
+            if (found < 0) {
                 fprintf(file, ".Llat_aot_fallback_%llu:\nbreak 0\n",
                         (unsigned long long)i);
                 continue;
             }
-            uint32_t slot = (uint32_t)GPOINTER_TO_UINT(found) - 1;
+            uint32_t slot = found;
             uint32_t page = slot / LAT_AOT_V2_GUEST_PAGE_SLOT_COUNT;
             uint32_t entry = slot % LAT_AOT_V2_GUEST_PAGE_SLOT_COUNT;
             uint32_t root = pack->three_level_guest_slots ?
@@ -2972,8 +3016,6 @@ static int emit_module_pack(const LatNativeImageHeaderV2 *original,
                                         sizeof(const LatNativeTbV1 *),
                                         header->tb_count),
         .guest_rvas = g_array_new(FALSE, FALSE, sizeof(uint64_t)),
-        .guest_rva_indexes = g_hash_table_new_full(
-            g_int64_hash, g_int64_equal, g_free, NULL),
         .runtime_trampolines = (header->code_size + 3) & ~(uint64_t)3,
         .runtime_prefix = prefix,
         .fallback_relocations = g_new0(uint64_t, header->relocation_count),
@@ -3057,7 +3099,7 @@ static int emit_module_pack(const LatNativeImageHeaderV2 *original,
         g_free(metadata_path);
         g_free(assembly_path);
     }
-    g_hash_table_destroy(pack.guest_rva_indexes);
+    g_free(pack.guest_rva_indexes);
     g_array_free(pack.guest_rvas, TRUE);
     g_array_free(pack.code_order, TRUE);
     g_free(pack.pc_map_owners);
