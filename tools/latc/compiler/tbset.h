@@ -42,7 +42,7 @@ int latc_tbset_prepare_discovery(const char *path, const char *source_path,
                                   char *error, size_t error_size);
 
 int latc_tbset_write_static(const char *path, const char *source_path,
-                            const CfgProgram *program,
+                            const CfgProgram *program, uint64_t sequence,
                             size_t *written, char *error, size_t error_size);
 int latc_tbset_write_static_pe(const char *path, const char *source_path,
                               size_t *written, char *error, size_t error_size);

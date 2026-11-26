@@ -144,6 +144,31 @@ def main():
         data = input_set.read_bytes()
         cfg_env = {**env, 'LATC_WRITE_PLAN_CFG': '1'}
         check_offline_worker(latc, guest, probe, root, config, cfg_env, data)
+        source_input, source_plan = root / 'source.tbset', root / 'source-plan'
+        source_args = [latc, 'plan-source-tbset', guest, source_input, source_plan,
+                       '--translation-config', config, '--sequence']
+        assert run(source_args + ['0'], cfg_env).returncode == 2
+        assert not source_input.exists() and not source_plan.exists()
+        success(source_args + ['17'], cfg_env)
+        assert source_input.read_bytes() == data[:56] + struct.pack('<Q', 17) + data[64:]
+        source_ref = root / 'source-ref'
+        success([latc, 'plan-tbset', guest, source_input, source_ref,
+                 '--translation-config', config], cfg_env)
+        assert sorted(p.name for p in source_plan.iterdir()) == sorted(
+            p.name for p in source_ref.iterdir())
+        for reference in source_ref.iterdir():
+            assert (source_plan / reference.name).read_bytes() == reference.read_bytes()
+        assert run([latc, 'list-offline-tbplan', guest, input_set, source_plan,
+                    config], cfg_env).returncode == 1
+        success([latc, 'list-offline-tbplan', guest, source_input, source_plan,
+                 config], cfg_env)
+        assert run(source_args + ['18'], cfg_env).returncode == 1
+        assert source_input.read_bytes() == data[:56] + struct.pack('<Q', 17) + data[64:]
+        failed_input = root / 'failed.tbset'
+        failed = run([latc, 'plan-source-tbset', guest, failed_input, source_plan,
+                      '--translation-config', config, '--sequence', '17'], cfg_env)
+        assert failed.returncode == 1 and not failed_input.exists()
+        assert not list(root.glob('source-plan.staging.*'))
         # Keep just the entry key so apply still has bounded/static work to do.
         elf = guest.read_bytes()
         entry, phoff = struct.unpack_from('<QQ', elf, 24)

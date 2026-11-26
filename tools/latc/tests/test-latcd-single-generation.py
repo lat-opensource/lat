@@ -36,6 +36,7 @@ def main():
            "LATX_AOT_V2_REPORT": "1"}
     for key in ("LATCD_SINGLE_GENERATION", "LATCD_STATIC_GROUP_BOOST",
                 "LATCD_SINGLE_GEN_DIRECT_PACK", "LATC_SINGLE_GEN_DIRECT_PACK",
+                "LATC_WRITE_PLAN_CFG", "LATC_REUSE_PLAN_CFG", "LATC_TBSET_SELECTION",
                 "LATX_AOT_V2_SINGLE_GEN_COLD",
                 "LATX_AOT_V2_COLD_PATH_MARKS",
                 "LATX_AOT_V2_SINGLE_GEN_READ_ONLY", "LATX_AOT_V2_PRECOMPILE",
@@ -141,13 +142,45 @@ def main():
         assert not current(single).exists()
         assert not list(single.rglob("*.tbset"))
         assert not list((single / ".tmp").glob("source-*"))
+        assert b"mode=static-plan" not in (work / "default.daemon.log").read_bytes()
         session_request(14, session_id, holder)
         deadline = time.monotonic() + 45
         while json.loads(stats_path.read_text())["compiled"] != 1:
             assert time.monotonic() < deadline, stats_path.read_text()
             time.sleep(0.02)
         published = assert_pair(single)
-    assert (work / "default.daemon.log").read_bytes().count(b"mode=static-discovery status=ok") == 1
+    default_log = (work / "default.daemon.log").read_bytes()
+    assert default_log.count(b"mode=static-plan status=ok") == 1, default_log
+    assert default_log.count(b"using offline plan source=") == 1, default_log
+    assert default_log.count(b"mode=full") == 1, default_log
+    assert b"mode=static-discovery" not in default_log, default_log
+
+    fallback = work / "cold-no-cfg"
+    with serve("cold-no-cfg", fallback, LATC_REUSE_PLAN_CFG="0", LATCD_COMPILE_TIMING="1"):
+        cold_env = guest_env(fallback)
+        assert run("cold-no-cfg-guest", [runner, guest], cold_env).stdout == jit
+        flush("cold-no-cfg-flush")
+        assert_pair(fallback)
+    fallback_log = (work / "cold-no-cfg.daemon.log").read_bytes()
+    assert fallback_log.count(b"mode=static-discovery status=ok") == 1, fallback_log
+    assert b"mode=static-plan" not in fallback_log, fallback_log
+
+    failed_plan = work / "failed-cold-plan"
+    broken_plan = work / "fail-source-plan-latc"
+    broken_plan.write_text("#!/bin/sh\nset -eu\n"
+                           'if [ "$1" = plan-source-tbset ]; then\n'
+                           '    mkdir "$4.staging.failed"\n'
+                           '    touch "$3" "$4.staging.failed/base.cfg"\n'
+                           '    exit 1\n'
+                           'fi\n'
+                           f'exec {shlex.quote(str(latc))} "$@"\n')
+    broken_plan.chmod(0o700)
+    with serve("failed-cold-plan", failed_plan, compiler=broken_plan, LATCD_COMPILE_TIMING="1"):
+        run("failed-cold-guest", [runner, guest], guest_env(failed_plan))
+        flush("failed-cold-flush", ok=False)
+    assert b"mode=static-plan status=failed" in (work / "failed-cold-plan.daemon.log").read_bytes()
+    assert all(path.name == ".latcd.lock" for path in failed_plan.rglob("*") if path.is_file())
+    assert not list(failed_plan.rglob("single-plan-*"))
 
     def warm(label):
         trace = work / (label + ".trace")

@@ -1298,11 +1298,11 @@ static int write_static_keys(const char *path, LatTbKeySet *set, uint32_t flags,
 }
 
 int latc_tbset_write_static(const char *path, const char *source_path,
-                            const CfgProgram *program,
+                            const CfgProgram *program, uint64_t sequence,
                             size_t *written, char *error, size_t error_size)
 {
     uint64_t load_base;
-    LatTbKeySet set = {0};
+    LatTbKeySet set = {.sequence = sequence};
     if (!path || !source_path || !program ||
         source_identity(source_path, set.source_sha256, &load_base, NULL,
                         error, error_size)) {

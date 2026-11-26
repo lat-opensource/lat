@@ -54,7 +54,7 @@ static void check_pic_cases(const char *guest, const char *input)
     g_assert_cmpint(static_fd, >=, 0);
     close(static_fd);
     size_t written;
-    g_assert_cmpint(latc_tbset_write_static(static_path, guest, &program,
+    g_assert_cmpint(latc_tbset_write_static(static_path, guest, &program, 0,
         &written, error, sizeof(error)), ==, 0);
     LatTbKeySet static_keys;
     g_assert_cmpint(lat_tb_key_set_read_file(static_path, NULL, &static_keys,

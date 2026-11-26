@@ -70,6 +70,9 @@ static void usage(const char *name)
     fprintf(stderr, "  %s plan-offline-tbset X86_ELF TBSET DIRECTORY RAW_TBSET"
                     " --translation-config FILE --gate-timeout-ms N"
                     " [--batch-size N] [--work-budget N]\n", name);
+    fprintf(stderr, "  %s plan-source-tbset X86_ELF TBSET DIRECTORY"
+                    " --translation-config FILE --sequence N"
+                    " [--batch-size N] [--work-budget N]\n", name);
     fprintf(stderr, "  %s list-tbplan X86_ELF DIRECTORY\n", name);
     fprintf(stderr, "  %s validate-tbplan-module X86_ELF DIRECTORY MODULE\n", name);
     fprintf(stderr, "  %s validate-module-replacement OLD_MODULE NEW_MODULE\n",
@@ -627,7 +630,7 @@ static int emit_static_tbset(const char *input, const char *output,
         fprintf(stderr, "latc: %s\n", error[0] ? error : "analysis failed");
         return 1;
     } else {
-        result = latc_tbset_write_static(output, input, &program, &written,
+        result = latc_tbset_write_static(output, input, &program, 0, &written,
                                         error, sizeof(error));
         cfg_program_destroy(&program);
     }
@@ -658,15 +661,17 @@ int main(int argc, char **argv)
         return 2;
     }
     bool offline_plan = !strcmp(argv[1], "plan-offline-tbset");
-    if (offline_plan || !strcmp(argv[1], "plan-tbset")) {
+    bool source_plan = !strcmp(argv[1], "plan-source-tbset");
+    if (offline_plan || source_plan || !strcmp(argv[1], "plan-tbset")) {
         int option_start = offline_plan ? 6 : 5;
         if (argc < option_start) { usage(argv[0]); return 2; }
         bool static_input = false;
         const char *config_path = NULL;
         size_t batch = 65536, work = 20000;
         int gate_timeout_ms = 0;
+        uint64_t sequence = 0;
         for (int i = option_start; i < argc; i++) {
-            if (!offline_plan && !strcmp(argv[i], "--static")) static_input = true;
+            if (!offline_plan && !source_plan && !strcmp(argv[i], "--static")) static_input = true;
             else if (!strcmp(argv[i], "--translation-config") &&
                      i + 1 < argc && !config_path) config_path = argv[++i];
             else if (offline_plan && !strcmp(argv[i], "--gate-timeout-ms") &&
@@ -677,6 +682,13 @@ int main(int argc, char **argv)
                 long value = strtol(text, &end, 10);
                 if (errno || *end || value <= 0 || value > INT_MAX) return 2;
                 gate_timeout_ms = value;
+            } else if (source_plan && !strcmp(argv[i], "--sequence") &&
+                       i + 1 < argc && !sequence) {
+                const char *text = argv[++i];
+                char *end;
+                errno = 0;
+                sequence = strtoull(text, &end, 10);
+                if (errno || !g_ascii_isdigit(*text) || *end || !sequence) return 2;
             } else if ((!strcmp(argv[i], "--batch-size") ||
                       !strcmp(argv[i], "--work-budget")) && i + 1 < argc) {
                 bool is_batch = !strcmp(argv[i], "--batch-size");
@@ -691,13 +703,19 @@ int main(int argc, char **argv)
         }
         char error[256] = {0};
         int result;
-        if (offline_plan) {
-            if (!config_path || !gate_timeout_ms) { usage(argv[0]); return 2; }
+        if (offline_plan || source_plan) {
+            if (!config_path || (offline_plan ? !gate_timeout_ms : !sequence)) {
+                usage(argv[0]);
+                return 2;
+            }
             uint8_t config_digest[32];
             result = read_static_tbset_config(config_path, config_digest, error, sizeof(error));
-            if (!result)
+            if (!result && offline_plan)
                 result = latc_tbplan_write_offline(argv[2], argv[3], argv[4], argv[5],
                     batch, work, config_path, config_digest, gate_timeout_ms, error, sizeof(error));
+            else if (!result)
+                result = latc_tbplan_write_source(argv[2], argv[3], argv[4], batch,
+                    work, config_path, config_digest, sequence, error, sizeof(error));
         } else {
             result = latc_tbplan_write(argv[2], argv[3], argv[4], static_input,
                                        batch, work, config_path, error, sizeof(error));

@@ -53,7 +53,7 @@ static void check(const char *fixture, const unsigned char vector[6],
     g_assert_cmpint(cfg_analyze_elf(guest, &options, &program,
         error, sizeof(error)), ==, 0);
     size_t written;
-    g_assert_cmpint(latc_tbset_write_static(static_path, guest, &program,
+    g_assert_cmpint(latc_tbset_write_static(static_path, guest, &program, 0,
         &written, error, sizeof(error)), ==, 0);
     LatTbKeySet keys;
     g_assert_cmpint(lat_tb_key_set_read_file(static_path, NULL, &keys,

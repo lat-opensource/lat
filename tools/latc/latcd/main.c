@@ -220,6 +220,11 @@ typedef struct LatcdOfflinePlan {
     _Atomic bool *reserved;
 } LatcdOfflinePlan;
 
+typedef struct LatcdSourcePlan {
+    const char *directory;
+    uint64_t sequence;
+} LatcdSourcePlan;
+
 typedef struct LatcdSingleEviction {
     char source[65];
     uint64_t sequence;
@@ -1649,7 +1654,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
                         const char *base_native, const char *base_module,
                         const char *output_native,
                         const char *output, const uint8_t digest[32], const char *prepared_plan,
-                        bool enumerate_only,
+                        const LatcdSourcePlan *source_plan,
                         char *error, size_t error_size)
 {
     if (validate_toolchain(config, error, error_size)) {
@@ -1664,6 +1669,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     close(fd);
     g_autofree char *pe_target_config = pe && !effective_path ?
         pe_config_path(config, digest) : NULL;
+    bool enumerate_only = source_plan && !source_plan->directory;
     if (pe && ((!tbset && !(enumerate_only && effective_path)) || static_tbset ||
                (pe_target_config && access(pe_target_config, R_OK)))) {
         return fail(error, error_size,
@@ -1683,6 +1689,19 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         config->compiler, "emit-static-tbset", source, "-o", output,
         "--translation-config", effective_path, NULL,
     };
+    const char *plan_batch_size = getenv("LATC_TBPLAN_BATCH_SIZE");
+    char sequence_text[32];
+    if (source_plan && source_plan->directory) {
+        snprintf(sequence_text, sizeof(sequence_text), "%" PRIu64, source_plan->sequence);
+    }
+    const char *plan_source[] = {
+        config->compiler, "plan-source-tbset", source, output,
+        source_plan ? source_plan->directory : NULL,
+        "--translation-config", effective_path, "--sequence", sequence_text,
+        "--batch-size", plan_batch_size ? plan_batch_size : "262144", NULL,
+    };
+    const char **argv = !source_plan ? arguments :
+                        source_plan->directory ? plan_source : enumerate;
     char *library_path = g_strdup_printf("LD_LIBRARY_PATH=%s",
                                          config->runtime_dir);
     const char *compile_tmpdir = getenv("LATCD_COMPILE_TMPDIR");
@@ -1737,7 +1756,6 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         g_strdup_printf("LATC_SCRIPT_DIR=%s", script_dir) : NULL;
     const char *disable_local_dispatch =
         getenv("LATC_DISABLE_LOCAL_DISPATCH");
-    const char *plan_batch_size = getenv("LATC_TBPLAN_BATCH_SIZE");
     g_autofree char *plan_batch_size_environment = plan_batch_size ?
         g_strdup_printf("LATC_TBPLAN_BATCH_SIZE=%s", plan_batch_size) : NULL;
     const char *reuse_stage1 = getenv("LATC_REUSE_STAGE1_BUNDLE");
@@ -1747,7 +1765,8 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (!stage1_mode || !*stage1_mode) stage1_mode = "ranges";
     char *stage1_mode_environment = g_strdup_printf(
         "LATC_STAGE1_CFG_MODE=%s", stage1_mode);
-    const char *write_cfg = pe ? NULL : getenv("LATC_WRITE_PLAN_CFG");
+    const char *write_cfg = pe ? NULL : source_plan && source_plan->directory ? "1" :
+                            getenv("LATC_WRITE_PLAN_CFG");
     g_autofree char *write_cfg_environment = write_cfg ?
         g_strdup_printf("LATC_WRITE_PLAN_CFG=%s", write_cfg) : NULL;
     const char *reuse_cfg = pe ? NULL : getenv("LATC_REUSE_PLAN_CFG");
@@ -1829,8 +1848,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
 #endif
         }
         compiler_limits(config);
-        execve(config->compiler, (char *const *)(enumerate_only ? enumerate : arguments),
-               (char *const *)environment);
+        execve(config->compiler, (char *const *)argv, (char *const *)environment);
         _exit(127);
     }
     if (child < 0) {
@@ -1891,7 +1909,8 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     if (compile_timing) {
         bool ok = WIFEXITED(status) && !WEXITSTATUS(status);
-        const char *mode = enumerate_only ? "static-discovery" : static_tbset ? "static" :
+        const char *mode = source_plan ?
+            (source_plan->directory ? "static-plan" : "static-discovery") : static_tbset ? "static" :
             (base_native || base_module ? "incremental" : "initial");
         fprintf(stderr,
                 "latcd: timing compiler source=%s mode=%s status=%s "
@@ -4175,6 +4194,23 @@ static bool offline_plan_live(const LatcdOfflinePlan *plan)
     return g_get_monotonic_time() < plan->expires && !offline_client_gone(plan->client);
 }
 
+static bool source_plan_enabled(const char *snapshot)
+{
+    const char *selection = getenv("LATC_TBSET_SELECTION");
+    const char *write_cfg = getenv("LATC_WRITE_PLAN_CFG");
+    const char *reuse_cfg = getenv("LATC_REUSE_PLAN_CFG");
+    /* Match the planned-module defaults, without masking invalid overrides. */
+    if ((write_cfg && *write_cfg && strcmp(write_cfg, "1")) ||
+        (reuse_cfg && *reuse_cfg && strcmp(reuse_cfg, "1")) ||
+        !g_strcmp0(selection, "exact") || !g_strcmp0(selection, "exact-static"))
+        return false;
+    int fd = open(snapshot, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool pe = lat_pe_image_has_magic_fd_v2(fd);
+    close(fd);
+    return !pe;
+}
+
 static const char *offline_plan_build(LatcdOfflinePlan *plan, const char *tbset,
                                       uint64_t sequence, const char *source,
                                       const LatTbKeySet *requests)
@@ -4220,6 +4256,9 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
     g_autofree char *effective_path = NULL;
     g_autofree char *request_path = NULL;
     g_autofree char *static_path = NULL;
+    g_autofree char *plan_root = NULL;
+    g_autofree char *plan_path = NULL;
+    LatcdSourcePlan source_plan = {.sequence = sequence};
     LatTbKeySet requests = {0};
     int status = LATCD_STATUS_BAD_REQUEST;
     memcpy(response->source_sha256, source, 32);
@@ -4232,35 +4271,54 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
         goto done;
     }
     if (job->source_only) {
-        static_path = g_build_filename(temporary, "single-static-XXXXXX", NULL);
-        int static_fd = g_mkstemp_full(static_path, O_RDWR | O_CLOEXEC, 0600);
-        if (static_fd < 0 || close(static_fd)) {
-            fail(error, sizeof(error), "cannot stage static TB set: %s", strerror(errno));
-            status = LATCD_STATUS_IO_ERROR;
-            goto done;
+        status = LATCD_STATUS_IO_ERROR;
+        if (source_plan_enabled(snapshot)) {
+            plan_root = g_build_filename(temporary, "single-plan-XXXXXX", NULL);
+            if (!g_mkdtemp(plan_root)) {
+                g_clear_pointer(&plan_root, g_free);
+                fail(error, sizeof(error), "cannot stage static plan: %s", strerror(errno));
+                goto done;
+            }
+            static_path = g_build_filename(plan_root, "input.tbset", NULL);
+            plan_path = g_build_filename(plan_root, "plan", NULL);
+            source_plan.directory = plan_path;
+        } else {
+            static_path = g_build_filename(temporary, "single-static-XXXXXX", NULL);
+            int static_fd = g_mkstemp_full(static_path, O_RDWR | O_CLOEXEC, 0600);
+            if (static_fd < 0 || close(static_fd)) {
+                fail(error, sizeof(error), "cannot stage static TB set: %s", strerror(errno));
+                goto done;
+            }
         }
         if (run_compiler(config, worker_index, job->compiler_threads, job->competing,
                 snapshot, NULL, false, effective_path, NULL, false,
-                NULL, NULL, NULL, static_path, source, NULL, true,
+                NULL, NULL, NULL, static_path, source, NULL, &source_plan,
                 error, sizeof(error))) {
             status = LATCD_STATUS_COMPILE_FAILED;
             goto done;
         }
         tbset = static_path;
     }
+    status = LATCD_STATUS_BAD_REQUEST;
     uint32_t key_flags = source_key_flags(job->pe32);
     if (lat_tb_key_set_read_file_mode(tbset, source, NULL, key_flags, &requests,
                                      error, sizeof(error)) ||
         !requests.count) goto done;
+    if (plan_path && requests.sequence != sequence) {
+        fail(error, sizeof(error), "static plan TB set does not match the admitted sequence");
+        goto done;
+    }
     bool first_canonical_set = requests.sequence == 1;
     requests.sequence = sequence;
     status = LATCD_STATUS_IO_ERROR;
-    request_path = g_build_filename(temporary, "single-requests-XXXXXX", NULL);
-    int fd = g_mkstemp_full(request_path, O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0) goto done;
-    int write_result = lat_tb_key_set_write_fd_mode(fd, &requests, key_flags,
-                                                    error, sizeof(error));
-    if (close(fd) || write_result) goto done;
+    if (!plan_path) {
+        request_path = g_build_filename(temporary, "single-requests-XXXXXX", NULL);
+        int fd = g_mkstemp_full(request_path, O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) goto done;
+        int write_result = lat_tb_key_set_write_fd_mode(fd, &requests, key_flags,
+                                                        error, sizeof(error));
+        if (close(fd) || write_result) goto done;
+    }
     /* The compiler may create, truncate or unlink its output. Reserve a
      * directory, not an output filename another worker can reuse.
      */
@@ -4272,25 +4330,26 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
         goto done;
     }
     module = g_build_filename(stage, "module.so", NULL);
-    const char *prepared = first_canonical_set ? offline_plan_build(
+    const char *prepared = plan_path ? plan_path : first_canonical_set ? offline_plan_build(
         job->offline_plan, tbset, sequence, job->source_key, &requests) : NULL;
     if (!prepared) g_clear_pointer(&job->offline_plan, offline_plan_free);
     if (stop_requested) goto done;
     job->compiler_attempts++;
     if (run_compiler(config, worker_index, job->compiler_threads, job->competing,
-            snapshot, tbset, false, effective_path, request_path,
+            snapshot, tbset, false, effective_path, request_path ? request_path : tbset,
             job->single_static_requests, NULL, NULL,
-            NULL, module, source, prepared, false, error, sizeof(error))) {
+            NULL, module, source, prepared, NULL, error, sizeof(error))) {
         status = LATCD_STATUS_COMPILE_FAILED;
         goto done;
     }
     g_clear_pointer(&job->offline_plan, offline_plan_free);
     /* Keep the canonical input until commit, but retire compiler-only files. */
-    if (unlink(request_path) || unlink(effective_path) || unlink(snapshot) ||
+    if ((request_path && unlink(request_path)) || unlink(effective_path) || unlink(snapshot) ||
         (g_strcmp0(tbset, job->tbset) && unlink(tbset))) {
         fail(error, sizeof(error), "cannot retire single-generation compiler scratch: %s", strerror(errno));
         goto done;
     }
+    offline_remove_directory(plan_root);
     job->single_evictions = g_array_new(FALSE, FALSE, sizeof(LatcdSingleEviction));
     status = commit_single_module(config, temporary, module, &requests, &job->effective,
                                   job->single_evictions, error, sizeof(error));
@@ -4301,6 +4360,7 @@ done:
     if (request_path) unlink(request_path);
     if (effective_path) unlink(effective_path);
     if (static_path) unlink(static_path);
+    offline_remove_directory(plan_root);
     lat_tb_key_set_destroy(&requests);
     response->status = status;
     g_strlcpy(response->message, error[0] ? error : "single-generation staging failed",
@@ -4662,7 +4722,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
                                        compiler_threads, competing, snapshot,
                                        compile_tbset, static_tbset, NULL, NULL, false,
                                        base_native, base_module, native,
-                                       module, digest, NULL, false, error, sizeof(error));
+                                       module, digest, NULL, NULL, error, sizeof(error));
     if (compiler_result) {
         if (!base_native) {
             status = LATCD_STATUS_COMPILE_FAILED;
@@ -4694,7 +4754,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
                                        full_compile_tbset, static_tbset, NULL, NULL, false,
-                                       NULL, NULL, native, module, digest, NULL, false,
+                                       NULL, NULL, native, module, digest, NULL, NULL,
                                        error, sizeof(error));
         if (compiler_result) {
             status = LATCD_STATUS_COMPILE_FAILED;
@@ -4737,7 +4797,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
                                        full_compile_tbset, static_tbset, NULL, NULL, false,
-                                       NULL, NULL, native, module, digest, NULL, false,
+                                       NULL, NULL, native, module, digest, NULL, NULL,
                                        error, sizeof(error));
         if (compiler_result) {
             status = LATCD_STATUS_COMPILE_FAILED;
