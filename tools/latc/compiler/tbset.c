@@ -1330,7 +1330,6 @@ typedef struct {
     LatPeImageV2 image;
     GHashTable *seen;
     GArray *pending;
-    bool full;
 } PeStaticDiscovery;
 
 static uint32_t pe_u32(const uint8_t *p)
@@ -1357,13 +1356,9 @@ static const uint8_t *pe_static_data(const PeStaticDiscovery *pe, uint64_t rva,
 
 static void pe_static_queue(PeStaticDiscovery *pe, uint64_t rva)
 {
-    if (pe->full || !rva || rva >= pe->image.image_size ||
+    if (!rva || rva >= pe->image.image_size ||
         g_hash_table_contains(pe->seen, GUINT_TO_POINTER((uint32_t)rva)) ||
         !lat_pe_image_exec_offset_v2(&pe->image, rva, NULL, NULL)) return;
-    if (pe->pending->len == LAT_AOT_V2_TBSET_RECORD_LIMIT) {
-        pe->full = true;
-        return;
-    }
     uint32_t next = rva;
     g_hash_table_add(pe->seen, GUINT_TO_POINTER(next));
     g_array_append_val(pe->pending, next);
@@ -1387,18 +1382,19 @@ static void pe_static_roots(PeStaticDiscovery *pe)
     const uint8_t *dir = rva && size >= 40 ? pe_static_data(pe, rva, 40) : NULL;
     if (dir) {
         uint32_t count = pe_u32(dir + 20);
-        const uint8_t *table = count <= LAT_AOT_V2_TBSET_RECORD_LIMIT ?
-            pe_static_data(pe, pe_u32(dir + 28), (size_t)count * 4) : NULL;
-        for (uint32_t i = 0; table && i < count && !pe->full; i++) {
+        uint64_t length = (uint64_t)count * 4;
+        const uint8_t *table = length <= SIZE_MAX ?
+            pe_static_data(pe, pe_u32(dir + 28), length) : NULL;
+        for (uint32_t i = 0; table && i < count; i++) {
             uint32_t target = pe_u32(table + (size_t)i * 4);
             /* An RVA into the export directory denotes a forwarded name. */
             if (target < rva || target - rva >= size) pe_static_queue(pe, target);
         }
     }
     rva = pe_static_directory(pe, 3, &size);
-    dir = rva && size % 12 == 0 && size / 12 <= LAT_AOT_V2_TBSET_RECORD_LIMIT ?
+    dir = rva && size % 12 == 0 ?
         pe_static_data(pe, rva, size) : NULL;
-    for (size_t i = 0; dir && i < size && !pe->full; i += 12) {
+    for (size_t i = 0; dir && i < size; i += 12) {
         uint32_t begin = pe_u32(dir + i), end = pe_u32(dir + i + 4);
         size_t available;
         if (end > begin && lat_pe_image_exec_offset_v2(&pe->image, begin, NULL,
@@ -1410,8 +1406,8 @@ static void pe_static_roots(PeStaticDiscovery *pe)
     uint64_t base = pe->image.preferred_base;
     uint64_t table = pe_u64(dir + 24);
     if (!table || table < base || table - base >= pe->image.image_size) return;
-    for (uint32_t i = 0; i < LAT_AOT_V2_TBSET_RECORD_LIMIT && !pe->full; i++) {
-        const uint8_t *entry = pe_static_data(pe, table - base + (uint64_t)i * 8, 8);
+    for (uint64_t at = table - base; at < pe->image.image_size; at += 8) {
+        const uint8_t *entry = pe_static_data(pe, at, 8);
         uint64_t callback = entry ? pe_u64(entry) : 0;
         if (!callback || callback < base || callback - base >= pe->image.image_size) break;
         pe_static_queue(pe, callback - base);
@@ -1432,7 +1428,7 @@ int latc_tbset_write_static_pe(const char *path, const char *source_path,
     pe.seen = seen;
     pe.pending = pending;
     pe_static_roots(&pe);
-    for (guint i = 0; i < pending->len && !pe.full; i++) {
+    for (guint i = 0; i < pending->len; i++) {
         uint32_t start = g_array_index(pending, uint32_t, i);
         uint64_t offset;
         size_t available;
@@ -1466,10 +1462,7 @@ int latc_tbset_write_static_pe(const char *path, const char *source_path,
             g_array_append_val(keys, key);
         }
     }
-    if (pe.full || !keys->len) {
-        return fail(error, error_size, pe.full ? "too many PE static candidates" :
-                    "no supported PE static candidates");
-    }
+    if (!keys->len) return fail(error, error_size, "no supported PE static candidates");
     LatTbKeySet set = { .count = keys->len, .keys = (LatTbKey *)keys->data };
     g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
     g_checksum_update(sum, pe.data, size);

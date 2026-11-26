@@ -17,6 +17,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define TB_KEY_FILE_RECORDS_MAX \
+    (((size_t)G_MAXSSIZE - sizeof(LatTbKeyFileHeader)) / sizeof(LatTbKey))
+
 static int fail(char *error, size_t error_size, const char *format, ...)
 {
     if (error && error_size) {
@@ -57,7 +60,7 @@ int lat_tb_key_set_sort_unique(LatTbKeySet *set,
                                char *error, size_t error_size)
 {
     if (!set || (set->count && !set->keys) ||
-        set->count > LAT_AOT_V2_TBSET_RECORD_LIMIT) {
+        set->count > TB_KEY_FILE_RECORDS_MAX) {
         errno = EINVAL;
         return fail(error, error_size, "invalid TB key set");
     }
@@ -86,7 +89,21 @@ int lat_tb_key_set_sort_unique(LatTbKeySet *set,
     return 0;
 }
 
-static int read_fd(int fd, const uint8_t expected_source[32],
+static int read_all_at(int fd, void *data, size_t size, off_t offset)
+{
+    unsigned char *cursor = data;
+    while (size) {
+        ssize_t n = pread(fd, cursor, size, offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        cursor += n;
+        size -= n;
+        offset += n;
+    }
+    return 0;
+}
+
+static int read_fd(int fd, size_t max_records, const uint8_t expected_source[32],
                    const uint8_t expected_sha256[32], LatTbKeySet *set,
                    void *config, size_t capacity, size_t *config_size,
                    char *error, size_t error_size)
@@ -107,8 +124,7 @@ static int read_fd(int fd, const uint8_t expected_source[32],
     if (memcmp(header.magic, magic, sizeof(magic)) ||
         header.version != LAT_TB_KEY_SET_VERSION ||
         header.header_size != sizeof(header) ||
-        header.record_count > LAT_AOT_V2_TBSET_RECORD_LIMIT ||
-        header.record_count > (SIZE_MAX / sizeof(LatTbKey)) ||
+        header.record_count > max_records ||
         (expected_source && memcmp(header.source_sha256, expected_source, 32))) {
         errno = ENOEXEC;
         return fail(error, error_size, "TB key set header is invalid");
@@ -134,7 +150,7 @@ static int read_fd(int fd, const uint8_t expected_source[32],
     if (bytes && !keys) {
         return fail(error, error_size, "out of memory reading TB key set");
     }
-    if (bytes && pread(fd, keys, bytes, sizeof(header)) != (ssize_t)bytes) {
+    if (read_all_at(fd, keys, bytes, sizeof(header))) {
         free(keys);
         return fail(error, error_size, "cannot read TB key records");
     }
@@ -166,7 +182,8 @@ static int read_fd(int fd, const uint8_t expected_source[32],
 int lat_tb_key_set_read_fd(int fd, const uint8_t expected_source[32],
                            LatTbKeySet *set, char *error, size_t error_size)
 {
-    return read_fd(fd, expected_source, NULL, set, NULL, 0, NULL,
+    return read_fd(fd, LAT_AOT_V2_TBSET_RECORD_LIMIT, expected_source,
+                   NULL, set, NULL, 0, NULL,
                    error, error_size);
 }
 
@@ -174,7 +191,8 @@ int lat_tb_key_set_read_submission_fd(int fd, const uint8_t expected_source[32],
     LatTbKeySet *set, void *config, size_t capacity, size_t *config_size,
     char *error, size_t error_size)
 {
-    return read_fd(fd, expected_source, NULL, set, config, capacity,
+    return read_fd(fd, LAT_AOT_V2_TBSET_RECORD_LIMIT, expected_source,
+                   NULL, set, config, capacity,
                    config_size, error, error_size);
 }
 
@@ -189,7 +207,8 @@ int lat_tb_key_set_read_file_verified(const char *path,
         return fail(error, error_size, "cannot open TB key set: %s",
                     strerror(errno));
     }
-    int result = read_fd(fd, expected_source, expected_sha256, set,
+    int result = read_fd(fd, TB_KEY_FILE_RECORDS_MAX, expected_source,
+                         expected_sha256, set,
                          NULL, 0, NULL, error, error_size);
     close(fd);
     return result;
@@ -226,7 +245,7 @@ int lat_tb_key_set_write_fd(int fd, const LatTbKeySet *set,
                             char *error, size_t error_size)
 {
     if (fd < 0 || !set || (set->count && !set->keys) ||
-        set->count > LAT_AOT_V2_TBSET_RECORD_LIMIT) {
+        set->count > TB_KEY_FILE_RECORDS_MAX) {
         errno = EINVAL;
         return fail(error, error_size, "invalid TB key set output");
     }

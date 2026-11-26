@@ -340,8 +340,9 @@ static int inspect_single_fd(
     if (memcmp(keys.magic, LAT_TB_KEY_SET_MAGIC, sizeof(keys.magic)) ||
         keys.version != LAT_TB_KEY_SET_VERSION || keys.header_size != sizeof(keys) ||
         memcmp(keys.source_sha256, expected->source_sha256, 32) ||
-        keys.sequence != sequence || keys.record_count > LAT_AOT_V2_TBSET_RECORD_LIMIT ||
-        request->sh_size != sizeof(keys) + keys.record_count * sizeof(LatTbKey)) {
+        keys.sequence != sequence || keys.record_count > actual.count ||
+        (request->sh_size - sizeof(keys)) % sizeof(LatTbKey) ||
+        keys.record_count != (request->sh_size - sizeof(keys)) / sizeof(LatTbKey)) {
         fail(error, error_size, "single-generation request header is invalid");
         goto out;
     }

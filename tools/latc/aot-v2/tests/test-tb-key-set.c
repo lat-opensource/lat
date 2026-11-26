@@ -3,9 +3,11 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <glib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static LatTbKeySet make_set(size_t count, uint64_t first)
 {
@@ -115,6 +117,25 @@ int main(void)
                                  error, sizeof(error)));
     assert(!result.count);
     lat_tb_key_set_destroy(&result);
-    puts("TB key union capacity tests passed");
+    /* Offline candidate files are not subject to runtime admission limits. */
+    LatTbKeySet large = make_set(limit + 1, 1);
+    char *path = NULL;
+    int fd = g_file_open_tmp("latc-large-tbset-XXXXXX", &path, NULL);
+    assert(fd >= 0);
+    assert(!lat_tb_key_set_sort_unique(&large, error, sizeof(error)));
+    assert(!lat_tb_key_set_write_fd(fd, &large, error, sizeof(error)));
+    assert(lat_tb_key_set_read_fd(fd, large.source_sha256, &result,
+                                 error, sizeof(error)) < 0);
+    assert(!result.count && !result.keys);
+    assert(!lat_tb_key_set_read_file(path, large.source_sha256, &result,
+                                    error, sizeof(error)));
+    assert(large.count == result.count && large.sequence == result.sequence);
+    assert(!memcmp(large.keys, result.keys, large.count * sizeof(*large.keys)));
+    assert(!close(fd));
+    assert(!unlink(path));
+    g_free(path);
+    lat_tb_key_set_destroy(&result);
+    lat_tb_key_set_destroy(&large);
+    puts("TB key capacity tests passed");
     return 0;
 }
