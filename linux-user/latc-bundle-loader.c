@@ -39,6 +39,8 @@ static int bundle_self_fd = -1;
 static int bundle_pe_source_fd = -1;
 static LatcDiskFooter bundle_footer;
 static int sealed_guest_fd = -1;
+static int sealed_pe_view_fd = -1;
+static struct stat sealed_pe_view_stat;
 static struct stat sealed_guest_stat;
 static char sealed_guest_label[PATH_MAX];
 static bool pretranslation_complete;
@@ -578,7 +580,7 @@ static uint64_t monotonic_ns(void)
         (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-#define SEALED_GUEST_LIMIT (256 * 1024 * 1024)
+#define SEALED_GUEST_LIMIT (512 * 1024 * 1024)
 #define SEALED_GUEST_SEALS (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)
 #define SEALED_REQUEST_MAX (5 * PATH_MAX)
 
@@ -590,9 +592,13 @@ int latc_bundle_sealed_guest_fd(const char *label)
 const char *latc_bundle_sealed_guest_label(int fd)
 {
     struct stat st;
+    const struct stat *expected = &sealed_guest_stat;
+    if (sealed_pe_view_fd >= 0) {
+        expected = &sealed_pe_view_stat;
+    }
     if (sealed_guest_fd < 0 || fstat(fd, &st) ||
-        st.st_dev != sealed_guest_stat.st_dev || st.st_ino != sealed_guest_stat.st_ino ||
-        st.st_size != sealed_guest_stat.st_size ||
+        st.st_dev != expected->st_dev || st.st_ino != expected->st_ino ||
+        st.st_size != expected->st_size ||
         fcntl(fd, F_GET_SEALS) != SEALED_GUEST_SEALS) {
         return NULL;
     }
@@ -602,7 +608,8 @@ const char *latc_bundle_sealed_guest_label(int fd)
 int latc_bundle_open_sealed_guest(void)
 {
     char path[32];
-    snprintf(path, sizeof(path), "/proc/self/fd/%d", sealed_guest_fd);
+    snprintf(path, sizeof(path), "/proc/self/fd/%d",
+             sealed_pe_view_fd >= 0 ? sealed_pe_view_fd : sealed_guest_fd);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd >= 0 && !latc_bundle_sealed_guest_label(fd)) {
         close(fd);
@@ -661,6 +668,21 @@ static int prepare_sealed_guest(void)
         errno = EINVAL;
         goto out;
     }
+#if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
+    if (lat_pe_image_has_magic_fd_v2(fd)) {
+        int view = syscall(SYS_memfd_create, "latc-stage1-pe-view",
+                           MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (view < 0 || lat_pe_image_read_fd_v2(fd, &bundle_pe_image, NULL, 0) ||
+            write_pe_worker_view(fd, view, &bundle_pe_image) ||
+            fcntl(view, F_ADD_SEALS, SEALED_GUEST_SEALS) ||
+            fstat(view, &sealed_pe_view_stat)) {
+            if (view >= 0) close(view);
+            goto out;
+        }
+        sealed_pe_view_fd = view;
+        bundle_pe_source_fd = fd;
+    }
+#endif
     bundle_footer = footer;
     bundle_self_fd = self;
     sealed_guest_fd = fd;
@@ -820,8 +842,10 @@ static int sealed_native_operation(const char *directory,
         const char *tbset = getenv("LATC_STAGE1_PACK_TBSET");
         const char *plan = getenv("LATC_STAGE1_PACK_PLAN");
         const char *config = getenv("LATC_SINGLE_GEN_CONFIG_VERIFY");
+        bool exact_pe = !plan && bundle_pe_source_fd >= 0 &&
+            g_strcmp0(getenv("LATC_TBSET_SELECTION"), "exact-static") == 0;
         if (!latc || !*latc || !guest || !*guest || !tbset || !*tbset ||
-            !plan || !*plan || !config || !*config) {
+            (!exact_pe && (!plan || !*plan)) || !config || !*config) {
             return EXIT_FAILURE;
         }
         /* Only the exec child gets a non-CLOEXEC copy of the trusted fd. */
@@ -834,10 +858,16 @@ static int sealed_native_operation(const char *directory,
         for (size_t i = 0; i < sizeof(digest); i++) {
             snprintf(source + 2 * i, 3, "%02x", digest[i]);
         }
-        execl(latc, latc, "emit-aot-v2-shards", directory, fields[2],
-              fields[1], fd_text, source, "--guest", guest, "--tbset", tbset,
-              "--plan-directory", plan, "--translation-config", config,
-              (char *)NULL);
+        if (exact_pe) {
+            execl(latc, latc, "emit-aot-v2-shards", directory, fields[2],
+                  fields[1], fd_text, source, "--guest", guest, "--tbset", tbset,
+                  "--translation-config", config, (char *)NULL);
+        } else {
+            execl(latc, latc, "emit-aot-v2-shards", directory, fields[2],
+                  fields[1], fd_text, source, "--guest", guest, "--tbset", tbset,
+                  "--plan-directory", plan, "--translation-config", config,
+                  (char *)NULL);
+        }
         fprintf(stderr, "latc: cannot exec direct pack compiler: %s\n", strerror(errno));
         close(fd);
         return EXIT_FAILURE;
@@ -879,6 +909,7 @@ static int sealed_supervise(int *argc, char **argv, pid_t owner)
         unsigned char status = EXIT_FAILURE;
         if (size == 1 && request[0] == 0) {
             uint64_t start = monotonic_ns();
+            if (sealed_pe_view_fd >= 0) close(sealed_pe_view_fd);
             close(sealed_guest_fd);
             close(bundle_self_fd);
             if (getenv("LATC_COMPILE_TIMING")) {
@@ -1061,7 +1092,8 @@ int latc_bundle_inject_argv(int *argc, char ***argv)
 
     if (sealed_guest_fd >= 0) {
         uint64_t started = monotonic_ns();
-        if (!latc_bundle_sealed_guest_label(sealed_guest_fd)) {
+        int load_fd = sealed_pe_view_fd >= 0 ? sealed_pe_view_fd : sealed_guest_fd;
+        if (!latc_bundle_sealed_guest_label(load_fd)) {
             errno = EINVAL;
             return -1;
         }
@@ -1384,13 +1416,22 @@ static void prepare_ranges_only_bundle(void)
             exit(EXIT_FAILURE);
         }
     }
-    if (bundle_footer.guest_size < sizeof(elf) ||
-        pread_bundle_guest(&elf, sizeof(elf), 0) !=
-            sizeof(elf) || memcmp(elf.e_ident, ELFMAG, SELFMAG) ||
-        elf.e_ident[EI_CLASS] != ELFCLASS64 || elf.e_machine != EM_X86_64 ||
-        (elf.e_type != ET_EXEC && elf.e_type != ET_DYN) ||
-        embedded_guest_base(&elf, &bundle_ranges_guest_base) ||
-        latc_bundle_verified_guest_digest(digest) != 1) {
+    bool valid_guest;
+#if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
+    if (bundle_pe_source_fd >= 0) {
+        bundle_ranges_guest_base = bundle_pe_image.preferred_base;
+        valid_guest = true;
+    } else
+#endif
+    {
+        valid_guest = bundle_footer.guest_size >= sizeof(elf) &&
+            pread_bundle_guest(&elf, sizeof(elf), 0) == sizeof(elf) &&
+            !memcmp(elf.e_ident, ELFMAG, SELFMAG) &&
+            elf.e_ident[EI_CLASS] == ELFCLASS64 && elf.e_machine == EM_X86_64 &&
+            (elf.e_type == ET_EXEC || elf.e_type == ET_DYN) &&
+            !embedded_guest_base(&elf, &bundle_ranges_guest_base);
+    }
+    if (!valid_guest || latc_bundle_verified_guest_digest(digest) != 1) {
         fprintf(stderr, "latc: cannot identify embedded guest for external TB set\n");
         exit(EXIT_FAILURE);
     }
@@ -1408,6 +1449,10 @@ static void prepare_ranges_only_bundle(void)
     for (size_t i = 0; i < bundle_ranges_keys.count; i++) {
         uint64_t rva = bundle_ranges_keys.keys[i].guest_rva;
         if (rva > UINT64_MAX - bundle_ranges_guest_base ||
+#if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
+            (bundle_pe_source_fd >= 0 &&
+             !lat_pe_image_exec_offset_v2(&bundle_pe_image, rva, NULL, NULL)) ||
+#endif
             !program_address(bundle_ranges_guest_base + rva)) {
             fprintf(stderr, "latc: external TB key 0x%" PRIx64
                     " is outside embedded executable ranges\n", rva);

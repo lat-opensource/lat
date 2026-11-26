@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <glib.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -3122,14 +3123,16 @@ int lat_aot_v2_emit_module_sources_from_shards(
     const uint8_t guest_sha256[32], const uint8_t config_sha256[32],
     const char *build_id, char *error, size_t error_size)
 {
-    if (!directory || !count || count > LAT_DIRECT_PACK_MAX_SHARDS ||
+    if (!directory || !count ||
         !output_directory || !program || !guest_sha256 || !config_sha256 ||
         !build_id || guest_fd < 0) {
         return fail(error, error_size, "invalid direct pack arguments");
     }
-    g_autofree NativeShard *shards = g_new0(NativeShard, count);
-    ShardLayout levels[10] = {{0}}, layout = {0};
+    g_autofree NativeShard *shards = g_try_new0(NativeShard, count);
+    if (!shards) return fail(error, error_size, "cannot allocate native shards");
+    ShardLayout levels[sizeof(size_t) * CHAR_BIT] = {{0}}, layout = {0};
     LatNativeImageHeaderV2 summary = {0};
+    uint8_t pe_config[LAT_NATIVE_CONFIG_CAPACITY];
     int result = -1;
     for (size_t i = 0; i < count; i++) {
         NativeShard *s = &shards[i];
@@ -3155,11 +3158,19 @@ int lat_aot_v2_emit_module_sources_from_shards(
         /* The private validator already matched the guest identity and digest. */
         if (!i) {
             summary = *h;
+            if (h->flags & LAT_NATIVE_IMAGE_PE_CONFIG) {
+                memcpy(pe_config, s->bytes + g_mapped_file_get_length(s->mapping) -
+                       h->translation_config_size, h->translation_config_size);
+            }
             summary.tb_count = summary.relocation_count = summary.pc_map_count =
                 summary.tu_count = 0;
         } else if (summary.flags != h->flags ||
                    summary.guest_entry != h->guest_entry ||
                    summary.preferred_guest_base != h->preferred_guest_base ||
+                   summary.translation_config_size != h->translation_config_size ||
+                   ((h->flags & LAT_NATIVE_IMAGE_PE_CONFIG) &&
+                    memcmp(pe_config, s->bytes + g_mapped_file_get_length(s->mapping) -
+                           h->translation_config_size, h->translation_config_size)) ||
                    !!summary.tu_count != !!h->tu_count) {
             fail(error, error_size, "native shard %zu layout differs", i);
             goto out;
@@ -3209,7 +3220,8 @@ int lat_aot_v2_emit_module_sources_from_shards(
     summary.code_size = layout.size;
     summary.flags &= ~LAT_NATIVE_IMAGE_PRIVATE_GUEST;
     ShardInput input = {shards, count};
-    result = emit_module_pack(&summary, populate_shards, &input, NULL,
+    result = emit_module_pack(&summary, populate_shards, &input,
+                              summary.flags & LAT_NATIVE_IMAGE_PE_CONFIG ? pe_config : NULL,
                               output_directory, program, guest_sha256,
                               error, error_size);
     goto out;

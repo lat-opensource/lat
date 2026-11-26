@@ -514,9 +514,9 @@ primitives, not proof that discovery has finished. Static candidates must not be
 replayed in `exact`, which intentionally preserves mandatory requests. Replacement
 coverage is checked regardless of these choices.
 
-Exact bundle compilation loads only the ELF executable ranges before applying
+Exact bundle compilation loads only the guest executable ranges before applying
 the supplied keys. It does not reconstruct the whole-program CFG for each shard.
-Discovery and final module packing still perform their full analysis; in
+ELF discovery and final module packing still perform their full analysis; in
 particular, the final packer's function and edge metadata is not removed.
 Ordinary non-export bundle prewarming consequently has no whole-CFG extents or
 edge metadata in these exact modes; successful execution alone does not prove
@@ -534,7 +534,8 @@ validates all shard hashes, source/build identities, permissions, ordering and
 the complete marker before printing exact-consumption inputs. The normalized
 collection identity includes provenance but not shard boundaries. Module linking
 then checks every plan shard using `validate-tbplan-module ELF DIRECTORY MODULE`.
-Native shards are merged in levels; successfully merged children are removed.
+When not directly packed, native shards are merged in levels; successfully
+merged children are removed.
 The plan is a private job intermediate, not a persistent daemon request format
 or a restart checkpoint. Discovery memory still grows with the frontier; source
 CLI inputs must remain stable (the daemon supplies an immutable snapshot).
@@ -677,15 +678,17 @@ Set `LATCD_EXPERIMENT_SEALED_STAGE1=0` on the daemon (or
 `LATC_EXPERIMENT_SEALED_STAGE1=0` on a direct compiler invocation) to use the
 file-backed Stage1 path instead. Neither setting changes the cache policy.
 
-Planned single-generation jobs with sealed Stage1 and reusable base CFG pack
-their module directly from native shards by default. This skips every
-intermediate native merge and the final complete native image. Linking,
-coverage checks, and the `.current` commit point are unchanged. Set
+With sealed Stage1, single-generation jobs using a reusable base CFG or a
+PE32+ `exact-static` TB set pack their module directly from native shards by
+default. PE static candidates are sliced without repeating discovery or
+limiting the total, and the final module is checked against the full input
+TB set. Direct packing skips intermediate native merges and the final
+complete native image. Linking and the `.current` commit point are unchanged. Set
 `LATCD_SINGLE_GEN_DIRECT_PACK=0` on the daemon (or
 `LATC_SINGLE_GEN_DIRECT_PACK=0` on a direct compiler invocation) to use the
-ordinary path. Jobs without sealed Stage1 or base CFG reuse, jobs using native
-base/output, and plans with more than 1,023 shards also retain the ordinary
-path. A direct-pack failure fails the job without publishing a partial module.
+ordinary path. Jobs without sealed Stage1 or using a native base/output also
+retain the ordinary path. A direct-pack failure fails the job without
+publishing a partial module.
 
 For planned compiles, `shard_compile_ms` includes shard translation and native
 export; `shard_merge_ms` measures the intermediate merges in the shard loop.

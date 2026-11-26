@@ -1691,7 +1691,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     const char *reuse_cfg = pe ? NULL : getenv("LATC_REUSE_PLAN_CFG");
     g_autofree char *reuse_cfg_environment = reuse_cfg ?
         g_strdup_printf("LATC_REUSE_PLAN_CFG=%s", reuse_cfg) : NULL;
-    const char *sealed_stage1 = pe ? NULL : getenv("LATCD_EXPERIMENT_SEALED_STAGE1");
+    const char *sealed_stage1 = getenv("LATCD_EXPERIMENT_SEALED_STAGE1");
     g_autofree char *sealed_stage1_environment = sealed_stage1 ?
         g_strdup_printf("LATC_EXPERIMENT_SEALED_STAGE1=%s", sealed_stage1) : NULL;
     g_autofree char *effective_environment = effective_path ?

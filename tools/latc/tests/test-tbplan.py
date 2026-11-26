@@ -86,6 +86,32 @@ def main():
             for group in keys:
                 assert sorted(set(group)) == group
         assert len(set(identities)) == 1
+        exact_keys = [(entry - base + n, 3, 0) for n in range(5)]
+        exact_input = root/'exact-input.tbset'
+        exact_input.write_bytes(HEADER.pack(b'LATTBKS\0', 1, 64,
+            hashlib.sha256(data).digest(), len(exact_keys), 19) +
+            b''.join(KEY.pack(*key) for key in exact_keys))
+        exact_env = dict(env, LATC_TBSET_SELECTION='exact-static')
+        exact_identities = []
+        for batch in (1, 3):
+            exact_plan = root/f'exact-{batch}'
+            subprocess.run([latc, 'plan-tbset', guest, exact_input, exact_plan,
+                            '--static', '--batch-size', str(batch)], env=exact_env, check=True)
+            listing = subprocess.check_output([latc, 'list-tbplan', guest, exact_plan], text=True)
+            keys = []
+            for row in listing.splitlines():
+                mode, name = row.split()
+                assert mode == 'exact-static'
+                contents = (exact_plan/name).read_bytes()
+                header = HEADER.unpack_from(contents)
+                assert 0 < header[4] <= batch and header[5] == 19
+                keys.extend(KEY.iter_unpack(contents[64:]))
+            assert keys == exact_keys
+            config = configparser.ConfigParser()
+            config.read(exact_plan/'plan.ini')
+            assert 'base-cfg' not in config
+            exact_identities.append(config['plan']['identity'])
+        assert len(set(exact_identities)) == 1
         link = root/'guest-link'
         link.symlink_to(guest)
         subprocess.run([latc, 'plan-tbset', link, source, root/'symlink-plan'], env=env, check=True)

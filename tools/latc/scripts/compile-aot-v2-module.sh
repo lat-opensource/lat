@@ -75,7 +75,12 @@ case "$direct_pack" in
     *) echo 'latc: invalid LATC_SINGLE_GEN_DIRECT_PACK' >&2; exit 2 ;;
 esac
 unset LATC_DIRECT_PACK_SOURCES
-if [ "$direct_pack" -eq 1 ] && [ "$reuse_cfg" -eq 1 ] &&
+exact_static=0
+if [ "${LATC_TBSET_SELECTION:-}" = exact-static ] && [ -n "$tbset" ]; then
+    exact_static=1
+fi
+if [ "$direct_pack" -eq 1 ] &&
+   { [ "$reuse_cfg" -eq 1 ] || [ "$exact_static" -eq 1 ]; } &&
    [ -n "${LATC_SINGLE_GEN_CONFIG_VERIFY:-}" ] &&
    [ -n "${LATC_SINGLE_GEN_PUBLISH_REQUESTS:-}" ] &&
    [ -z "${LATC_NATIVE_BASE:-}${LATC_NATIVE_BASE_MODULE:-}${LATC_NATIVE_OUTPUT:-}" ]; then
@@ -121,7 +126,12 @@ else
         "$runtime_dir" "$output" "$guest"
 fi
 report_timing module_link
-if [ -f "$work/plan.prepared" ] || [ -d "$LATC_NATIVE_PLAN_DIRECTORY" ]; then
+if [ "$exact_static" -eq 1 ] && [ -d "$work/sources" ]; then
+    "$latc" validate-module-tbset "$output" "$tbset" || {
+        rm -f "$output"
+        exit 1
+    }
+elif [ -f "$work/plan.prepared" ] || [ -d "$LATC_NATIVE_PLAN_DIRECTORY" ]; then
     "$latc" validate-tbplan-module "$guest" "$LATC_NATIVE_PLAN_DIRECTORY" "$output" || {
         rm -f "$output"
         exit 1

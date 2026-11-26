@@ -7,7 +7,6 @@
 #include "cfg_program.h"
 
 /* Avoid carry-tree levels with two-digit names in the legacy shell fold. */
-#define LAT_DIRECT_PACK_MAX_SHARDS 1023u
 
 int lat_aot_v2_emit_module_sources(const char *native_image,
                                    const char *output_directory,

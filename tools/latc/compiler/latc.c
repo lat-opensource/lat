@@ -58,6 +58,7 @@ static void usage(const char *name)
             " --runtime-dir DIRECTORY [--tbset FILE [--static-tbset]]\n",
             name);
     fprintf(stderr, "  %s inspect-module [--json] MODULE\n", name);
+    fprintf(stderr, "  %s validate-module-tbset MODULE TBSET\n", name);
     fprintf(stderr, "  %s emit-module-tbset MODULE -o TBSET\n", name);
     fprintf(stderr, "  %s missing-module-tbset MODULE TBSET -o DELTA\n", name);
     fprintf(stderr, "  %s validate-native-base MODULE NATIVE_IMAGE\n", name);
@@ -431,15 +432,6 @@ static int compile_bundle(const char *input, const char *output,
     const char *selection = getenv("LATC_TBSET_SELECTION");
     bool exact = tbset && selection &&
         (!strcmp(selection, "exact") || !strcmp(selection, "exact-static"));
-    if (ranges_only) {
-        int fd = open(input, O_RDONLY | O_CLOEXEC);
-        bool pe = fd >= 0 && lat_pe_image_has_magic_fd_v2(fd);
-        if (fd >= 0) close(fd);
-        if (pe) {
-            fprintf(stderr, "latc: --ranges-only requires an ELF input\n");
-            return 1;
-        }
-    }
     /* Exact batches have already completed discovery.  Only their executable
      * ranges and explicit keys are needed by the bundle's translation worker. */
     gint64 cfg_start = latc_cfg_timing_start();
@@ -813,6 +805,15 @@ int main(int argc, char **argv)
         }
         return inspect_module(path, json);
     }
+    if (strcmp(argv[1], "validate-module-tbset") == 0) {
+        char error[256] = {0};
+        if (argc != 4) { usage(argv[0]); return 2; }
+        if (lat_aot_v2_module_validate_tbset_file(argv[2], argv[3], error, sizeof(error))) {
+            fprintf(stderr, "latc: %s\n", error);
+            return 1;
+        }
+        return 0;
+    }
     if (strcmp(argv[1], "validate-module-replacement") == 0) {
         char error[256] = {0};
         if (argc != 4) {
@@ -975,12 +976,12 @@ int main(int argc, char **argv)
         size_t shard_count = 0;
         int opts = sharded_emit ? 7 : 4;
         if (sharded_emit) {
-            if (argc != opts + 8 || strlen(argv[6]) != 64) {
+            if ((argc != opts + 8 && argc != opts + 6) || strlen(argv[6]) != 64) {
                 return 2;
             }
             char *end;
             guint64 count = g_ascii_strtoull(argv[4], &end, 10);
-            if (!count || *end || count > LAT_DIRECT_PACK_MAX_SHARDS) {
+            if (!count || *end || count > SIZE_MAX || *argv[4] == '-') {
                 fprintf(stderr, "latc: invalid direct pack shard count\n");
                 return 2;
             }
@@ -1002,7 +1003,7 @@ int main(int argc, char **argv)
             }
         }
         if (sharded_emit || (argc > opts && g_str_has_prefix(argv[opts], "--"))) {
-            if (argc != opts + 8) { usage(argv[0]); return 2; }
+            if (!sharded_emit && argc != opts + 8) { usage(argv[0]); return 2; }
             for (int i = opts; i < argc; i += 2) {
                 if (!strcmp(argv[i], "--guest") && !guest) guest = argv[i + 1];
                 else if (!strcmp(argv[i], "--tbset") && !tbset) tbset = argv[i + 1];
@@ -1014,6 +1015,13 @@ int main(int argc, char **argv)
             if (argc > 4) guest = argv[4];
             if (argc > 5) tbset = argv[5];
         } else {
+            usage(argv[0]);
+            return 2;
+        }
+        bool sealed_pe = sharded_emit && !plan &&
+            g_strcmp0(getenv("LATC_TBSET_SELECTION"), "exact-static") == 0 &&
+            lat_pe_image_has_magic_fd_v2(guest_fd);
+        if (sharded_emit && (!guest || !tbset || !config || (!plan && !sealed_pe))) {
             usage(argv[0]);
             return 2;
         }
@@ -1037,6 +1045,12 @@ int main(int argc, char **argv)
                 analyze_result = latc_tbplan_load_base_cfg(
                     guest, plan, config, &program, digest, tbset_digest,
                     error, sizeof(error));
+            } else if (sealed_pe) {
+                char source_fd[64];
+                snprintf(source_fd, sizeof(source_fd), "/proc/self/fd/%d", guest_fd);
+                analyze_result = cfg_load_exec_ranges(source_fd, &program,
+                                                       error, sizeof(error));
+                memcpy(digest, sealed_digest, sizeof(digest));
             } else if (pe) {
                 analyze_result = cfg_load_exec_ranges(guest, &program,
                                                        error, sizeof(error));
@@ -1052,7 +1066,9 @@ int main(int argc, char **argv)
                 return 1;
             }
             gint64 apply_start = cfg_start ? g_get_monotonic_time() : 0;
-            if (tbset) {
+            /* Static PE has no profile or function CFG. The complete plan
+             * and original requests are checked against the linked module. */
+            if (tbset && !sealed_pe) {
                 int apply_result = plan ?
                     latc_tbset_apply_verified(tbset, guest, &program, applied_digest,
                                               tbset_digest, error, sizeof(error)) :
@@ -1082,7 +1098,7 @@ int main(int argc, char **argv)
             if (cfg_start) {
                 digest_hex(digest, source);
                 latc_cfg_timing_report(source, "emit_aot_v2",
-                                       plan ? "artifact" : pe ? "ranges" : "full",
+                                       plan ? "artifact" : pe || sealed_pe ? "ranges" : "full",
                                        cfg_us);
                 if (plan) fprintf(stderr, "latc: compile timing source=%s"
                                   " emit_cfg_artifact_read_validate_ms=%"

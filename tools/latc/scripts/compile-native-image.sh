@@ -123,6 +123,11 @@ compile_part()
     fi
     if [ "$status" -eq 0 ]; then
         test -s "$image" || exit 1
+        if [ "$direct_pack" -eq 1 ]; then
+            read -r packed <"$work/packed-count"
+            mv "$image" "$work/shard-$packed.native"
+            printf '%s\n' "$((packed + 1))" >"$work/packed-count"
+        fi
         exit 0
     fi
     rm -f "$image"
@@ -134,6 +139,7 @@ compile_part()
             "$directory/left" || exit 1
         compile_part "$directory/right.tbset" "$directory/right.native" \
             "$directory/right" || exit 1
+        if [ "$direct_pack" -eq 1 ]; then exit 0; fi
         merge_native "$directory/left.native" \
             "$directory/right.native" -o "$image" || exit 1
         rm -f "$directory/left.native" "$directory/right.native"
@@ -156,8 +162,21 @@ if [ "$module" -eq 1 ] && [ -z "$tbset" ]; then
     report_timing emit_static_tbset
 fi
 status=0
+exact_plan=0
 case "${LATC_TBSET_SELECTION:-}" in
-    exact|exact-static) planned=0 ;;
+    exact) planned=0 ;;
+    exact-static)
+        planned=0
+        if [ -n "${LATC_DIRECT_PACK_SOURCES:-}" ] &&
+           [ -n "${LATC_TRUSTED_SOURCE_SHA256:-}" ] &&
+           [ "${LATC_STAGE1_CFG_MODE:-ranges}" = ranges ] &&
+           [ "${LATC_REUSE_STAGE1_BUNDLE:-1}" = 1 ] &&
+           [ "${LATC_EXPERIMENT_SEALED_STAGE1:-1}" = 1 ]; then
+            planned=$module
+            exact_plan=$module
+            static_tbset=1
+        fi
+        ;;
     *) planned=$module ;;
 esac
 if [ "$planned" -eq 1 ]; then
@@ -235,11 +254,16 @@ if [ "$planned" -eq 1 ]; then
                 if [ -n "${LATC_SINGLE_GEN_CONFIG_VERIFY:-}" ] && [ -z "$paired" ]; then
                     private_guest=1
                 fi
-                if [ "$private_guest" -eq 1 ] && [ -n "${LATC_DIRECT_PACK_SOURCES:-}" ] &&
-                   [ "$(wc -l <"$work/parts")" -le 1023 ]; then
+                if [ "$private_guest" -eq 1 ] && [ -n "${LATC_DIRECT_PACK_SOURCES:-}" ]; then
                     direct_pack=1
+                    printf '0\n' >"$work/packed-count"
                     export LATC_STAGE1_PACK_COMPILER="$latc" LATC_STAGE1_PACK_GUEST="$guest"
-                    export LATC_STAGE1_PACK_TBSET="$tbset" LATC_STAGE1_PACK_PLAN="$plan"
+                    export LATC_STAGE1_PACK_TBSET="$tbset"
+                    if [ "$exact_plan" -eq 1 ]; then
+                        unset LATC_STAGE1_PACK_PLAN
+                    else
+                        export LATC_STAGE1_PACK_PLAN="$plan"
+                    fi
                 fi
                 LATC_STAGE1_PRIVATE_NATIVE=$private_guest \
                     "$shared_stage1" --latc-sealed-stage1-supervise "$work" "$$" \
@@ -286,7 +310,6 @@ if [ "$planned" -eq 1 ]; then
         fi
         if [ -n "$paired" ]; then rm -f "$part"; fi
         if [ "$direct_pack" -eq 1 ]; then
-            mv "$image" "$work/shard-$index.native"
             index=$((index + 1))
             continue
         fi
@@ -314,13 +337,14 @@ if [ "$planned" -eq 1 ]; then
         echo "latc: compile timing source=$timing_source shard_compile_ms=$((shard_compile_ns / 1000000)) shard_merge_ms=$((shard_merge_ns / 1000000))" >&2
     fi
     if [ "$direct_pack" -eq 1 ]; then
+        read -r packed <"$work/packed-count"
         if [ "$status" -eq 0 ]; then
             "$shared_stage1" --latc-sealed-stage1-request "$work" "$sealed_pid" \
-                emit-module-sources "$index" "$LATC_DIRECT_PACK_SOURCES" \
+                emit-module-sources "$packed" "$LATC_DIRECT_PACK_SOURCES" \
                 >/dev/null || status=$?
         fi
         if [ "$status" -eq 0 ]; then stop_supervisor || status=$?; fi
-        if [ "$status" -eq 0 ]; then echo "latc: direct pack shards=$index" >&2; fi
+        if [ "$status" -eq 0 ]; then echo "latc: direct pack shards=$packed" >&2; fi
         report_timing native_shard_pack
         exit "$status"
     fi

@@ -344,8 +344,8 @@ static int read_guest(const char *path, GByteArray *guest,
         snprintf(original_pe, sizeof(original_pe), "/proc/self/fd/%d", pe_fd);
         path = original_pe;
     }
-    if (pe_fd < 0 && latc_bundle_sealed_guest_fd(NULL) >= 0) {
-        int fd = latc_bundle_sealed_guest_fd(path);
+    if (latc_bundle_sealed_guest_fd(NULL) >= 0) {
+        int fd = pe_fd >= 0 ? pe_fd : latc_bundle_sealed_guest_fd(path);
         struct stat st;
         if (fd < 0 || !digest_verified || fstat(fd, &st) ||
             st.st_size <= 0 || (uint64_t)st.st_size > G_MAXUINT) {
@@ -388,22 +388,24 @@ static int read_guest(const char *path, GByteArray *guest,
     guest->len = size;
     if (size >= 2 && !memcmp(data, "MZ", 2)) {
         LatPeImageV2 image;
-        if (private_guest || pe_fd < 0 ||
+        if (pe_fd < 0 ||
             lat_pe_image_parse_v2(data, size, &image, NULL, 0)) {
             fprintf(stderr, "latc: invalid original PE native source\n");
             return -1;
         }
-        GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
-        uint8_t actual[32];
-        gsize digest_size = sizeof(actual);
-        g_checksum_update(sum, (const guchar *)data, size);
-        g_checksum_get_digest(sum, actual, &digest_size);
-        g_checksum_free(sum);
-        if (digest_verified && memcmp(actual, digest, sizeof(actual))) {
-            fprintf(stderr, "latc: original PE source identity changed\n");
-            return -1;
+        if (latc_bundle_sealed_guest_fd(NULL) < 0) {
+            GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+            uint8_t actual[32];
+            gsize digest_size = sizeof(actual);
+            g_checksum_update(sum, (const guchar *)data, size);
+            g_checksum_get_digest(sum, actual, &digest_size);
+            g_checksum_free(sum);
+            if (digest_verified && memcmp(actual, digest, sizeof(actual))) {
+                fprintf(stderr, "latc: original PE source identity changed\n");
+                return -1;
+            }
+            memcpy(digest, actual, sizeof(actual));
         }
-        memcpy(digest, actual, sizeof(actual));
         *entry = image.preferred_base + image.entry_rva;
         *base = image.preferred_base;
         return 0;

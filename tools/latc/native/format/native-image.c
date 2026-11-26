@@ -21,6 +21,7 @@ typedef struct PrivateGuest {
     LatNativePrivateGuestV1 identity;
     uint64_t size;
     const uint8_t *digest;
+    int fd;
 } PrivateGuest;
 
 static int invalid(char *error, size_t error_size, const char *format, ...)
@@ -130,6 +131,7 @@ static int tb_fallback_symbol_valid(uint32_t symbol)
 
 static int validate_pe_guest(const LatNativeImageHeaderV2 *header,
                              const uint8_t *guest, LatPeImageV2 *pe,
+                             const PrivateGuest *sealed,
                              char *error, size_t error_size)
 {
     if (header->flags & (LAT_NATIVE_IMAGE_X86_STATIC_EXEC |
@@ -137,12 +139,14 @@ static int validate_pe_guest(const LatNativeImageHeaderV2 *header,
                          LAT_NATIVE_IMAGE_C_ABI_STATE_SMOKE |
                          LAT_NATIVE_IMAGE_C_ABI_SMOKE) ||
         header->guest_image_size > G_MAXSSIZE ||
-        lat_pe_image_parse_v2(guest, header->guest_image_size, pe,
-                              error, error_size) ||
+        (sealed ? lat_pe_image_read_fd_v2(sealed->fd, pe, error, error_size) :
+         lat_pe_image_parse_v2(guest, header->guest_image_size, pe,
+                               error, error_size)) ||
         pe->preferred_base != header->preferred_guest_base ||
         pe->preferred_base + pe->entry_rva != header->guest_entry) {
         return invalid(error, error_size, "invalid fixed-base PE native guest");
     }
+    if (sealed) return 0; /* The supervisor verified and sealed these bytes. */
     uint8_t digest[32];
     gsize digest_size = sizeof(digest);
     GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
@@ -345,7 +349,8 @@ static int validate_image(const void *data, size_t size, const PrivateGuest *gue
     }
     bool private = header->flags & LAT_NATIVE_IMAGE_PRIVATE_GUEST;
     uint64_t stored_guest_size = header->guest_image_size;
-    if (private != (guest != NULL) || (private && pe_config)) {
+    if (private != (guest != NULL) ||
+        (guest && pe_config != lat_pe_image_has_magic_fd_v2(guest->fd))) {
         return invalid(error, error_size, "native image requires its sealed job guest");
     }
     if (guest) {
@@ -371,7 +376,7 @@ static int validate_image(const void *data, size_t size, const PrivateGuest *gue
     }
     LatPeImageV2 pe;
     if (pe_config && validate_pe_guest(header,
-            (const uint8_t *)data + header->guest_image_offset, &pe,
+            (const uint8_t *)data + header->guest_image_offset, &pe, guest,
             error, error_size)) {
         return -1;
     }
@@ -1042,7 +1047,7 @@ static int get_private_guest(int fd, const uint8_t digest[32], PrivateGuest *gue
         fcntl(fd, F_GET_SEALS) != (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)) {
         return invalid(error, error_size, "invalid sealed native guest descriptor");
     }
-    *guest = (PrivateGuest){ { st.st_dev, st.st_ino }, st.st_size, digest };
+    *guest = (PrivateGuest){ { st.st_dev, st.st_ino }, st.st_size, digest, fd };
     return 0;
 }
 

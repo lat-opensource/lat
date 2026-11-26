@@ -200,8 +200,12 @@ static int tbplan_write(const char *source, const char *input, const char *direc
     if (mode && strcmp(mode, "0") && strcmp(mode, "1"))
         return fail(error, error_size, "invalid LATC_WRITE_PLAN_CFG");
     bool write_cfg = mode && !strcmp(mode, "1");
+    bool exact_static = static_input &&
+        g_strcmp0(g_getenv("LATC_TBSET_SELECTION"), "exact-static") == 0;
     if (write_cfg != (config_path != NULL))
         return fail(error, error_size, "plan CFG output requires a translation configuration");
+    if (exact_static && write_cfg)
+        return fail(error, error_size, "exact static plan cannot write a base CFG");
     if (offline && (!write_cfg || offline->timeout_ms <= 0))
         return fail(error, error_size, "offline plan requires a configured gate");
     CfgProgram program = {0};
@@ -222,6 +226,18 @@ static int tbplan_write(const char *source, const char *input, const char *direc
     LatcPlanCfgInfo cfg_info = {0};
     bool made_directory = false;
     int result = -1;
+    gint64 cfg_start = latc_cfg_timing_start(), discovery_us = 0, closure_us = 0;
+    if (exact_static) {
+        source_sha = file_sha(source, true);
+        if (!parse_sha(source_sha, digest)) {
+            fail(error, error_size, "cannot hash exact static plan source");
+            goto out;
+        }
+        if (lat_tb_key_set_read_file(input, digest, &requested, error, error_size))
+            goto out;
+        discovery_us = latc_cfg_timing_elapsed(cfg_start);
+        goto write_shards;
+    }
     if (offline) {
         source_sha = file_sha(source, true);
         if (!parse_sha(source_sha, cfg_identity.source)) {
@@ -238,7 +254,6 @@ static int tbplan_write(const char *source, const char *input, const char *direc
         if (latc_plan_cfg_config_digest(config_path, cfg_identity.translation_config,
                                         error, error_size)) goto out;
     }
-    gint64 cfg_start = latc_cfg_timing_start();
     if (cfg_analyze_elf(source, &options, &program, error, error_size)) goto out;
     gint64 cfg_us = latc_cfg_timing_elapsed(cfg_start);
     if (offline) {
@@ -317,7 +332,7 @@ static int tbplan_write(const char *source, const char *input, const char *direc
         LatTbKey key = {.guest_rva = tb->start - base, .flags = 3};
         g_array_append_val(sets[tb->observed ? 0 : 1], key);
     }
-    gint64 discovery_us = latc_cfg_timing_elapsed(discovery_start);
+    discovery_us = latc_cfg_timing_elapsed(discovery_start);
     gint64 closure_start = cfg_start ? g_get_monotonic_time() : 0;
     closure = latc_tb_closure_new(source, &program, error, error_size);
     if (!closure) goto out;
@@ -347,7 +362,8 @@ static int tbplan_write(const char *source, const char *input, const char *direc
     size_t supported = sets[1]->len;
     latc_tbset_filter_static_keys(source, base, (LatTbKey *)sets[1]->data, &supported);
     g_array_set_size(sets[1], supported);
-    gint64 closure_us = latc_cfg_timing_elapsed(closure_start);
+    closure_us = latc_cfg_timing_elapsed(closure_start);
+write_shards:;
     gint64 write_start = cfg_start ? g_get_monotonic_time() : 0;
     gint64 sync_us = 0;
     gint64 *sync_time = cfg_start ? &sync_us : NULL;
@@ -364,9 +380,11 @@ static int tbplan_write(const char *source, const char *input, const char *direc
     size_t shards = 0;
     uint64_t total = 0;
     for (unsigned kind = 0; kind < 2; kind++) {
-        for (size_t i = 0; i < sets[kind]->len; i += batch_size) {
-            LatTbKeySet part = {.keys = &g_array_index(sets[kind], LatTbKey, i),
-                .count = MIN(batch_size, sets[kind]->len - i), .sequence = requested.sequence};
+        LatTbKey *keys = exact_static ? requested.keys : (LatTbKey *)sets[kind]->data;
+        size_t count = exact_static ? (kind ? requested.count : 0) : sets[kind]->len;
+        for (size_t i = 0; i < count; i += batch_size) {
+            LatTbKeySet part = {.keys = keys + i,
+                .count = MIN(batch_size, count - i), .sequence = requested.sequence};
             memcpy(part.source_sha256, digest, 32);
             if (save_shard(output_dir, manifest, shards++, kind, &part, created,
                              sync_time, error, error_size)) goto out;
@@ -427,8 +445,8 @@ static int tbplan_write(const char *source, const char *input, const char *direc
                 write_us / 1000, sync_us / 1000);
     }
     if (!result) fprintf(stderr,
-        "latc: discovery plan complete required=%u static=%u shards=%zu frontier=0\n",
-        sets[0]->len, sets[1]->len, shards);
+        "latc: discovery plan complete required=%u static=%zu shards=%zu frontier=0\n",
+        sets[0]->len, exact_static ? requested.count : (size_t)sets[1]->len, shards);
 out:
     if (result) {
         for (guint i = 0; i < created->len; i++) unlink(g_ptr_array_index(created, i));
