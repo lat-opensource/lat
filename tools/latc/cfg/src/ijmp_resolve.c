@@ -1537,69 +1537,107 @@ bool ijmp_resolve_split_cfi_entry(const IjmpContext *ctx, const uint8_t *code,
                        base.target, rotation, out);
 }
 
+typedef struct {
+    int dst;
+    int src;
+    bool zero_extended;
+} PicAliasEffect;
+
+/* Unknown effects and control transfers discard all previous aliases. */
+static bool pic_alias_effect(const IjmpContext *ctx, const uint8_t *buf,
+                             size_t size, size_t off, PicAliasEffect *effect)
+{
+    Insn in = cfg_decode_insn(buf, size, ctx->func_addr, off);
+    Prefix p = parse_prefix(buf, size, off);
+    bool plain = pic_plain_prefix(buf, off, p);
+    MovReg move;
+    int written;
+    bool zero;
+    if (plain && parse_mov_reg(buf, size, off, &move) && move.len == in.len) {
+        *effect = (PicAliasEffect) {move.dst, move.src, !p.rex_w};
+    } else if (pic_preserves_flags(buf, size, off, in, &written, &zero)) {
+        *effect = (PicAliasEffect) {written, -1, zero};
+    } else if (plain && p.op + 1 < size && buf[p.op] == 0xff &&
+               (buf[p.op + 1] >> 6) == 3 && (buf[p.op + 1] & 0x38) <= 8) {
+        written = (buf[p.op + 1] & 7) + p.rex_b * 8;
+        *effect = (PicAliasEffect) {written, -1, !p.rex_w};
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static void pic_alias_reset(PicAlias aliases[16], unsigned *version)
+{
+    for (unsigned i = 0; i < 16; i++) {
+        aliases[i] = (PicAlias) {.low = i, .full = i};
+    }
+    *version = 16;
+}
+
+static void pic_alias_apply(PicAlias aliases[16], unsigned *version,
+                            PicAliasEffect effect)
+{
+    if (effect.src >= 0) {
+        aliases[effect.dst] = aliases[effect.src];
+        if (effect.zero_extended) {
+            aliases[effect.dst].zero_extended = true;
+            aliases[effect.dst].full = ++*version;
+        }
+    } else if (effect.dst >= 0) {
+        unsigned next = ++*version;
+        aliases[effect.dst] = (PicAlias) {
+            .low = next, .full = next, .zero_extended = effect.zero_extended,
+        };
+    }
+}
+
 static void pic_alias_seed(const IjmpContext *ctx, const uint8_t *buf,
                             size_t size, size_t guard, int index,
                             uint32_t bound, bool wide, PicValue regs[16])
 {
-    PicAlias aliases[16];
-    unsigned version = 16;
-    for (unsigned i = 0; i < 16; i++) {
-        aliases[i] = (PicAlias) {.low = i, .full = i};
+    if (pic_entry_at(ctx, ctx->func_addr + guard)) {
+        regs[index] = (PicValue) {.kind = PIC_INDEX, .bound = bound, .wide = wide};
+        return;
     }
     size_t begin = insn_lower_bound_off(ctx,
         guard > IJMP_LOOKBACK_BYTES ? guard - IJMP_LOOKBACK_BYTES : 0);
-    for (size_t i = begin; i < ctx->insn_count; i++) {
-        size_t off = ctx->insn_addrs[i] - ctx->func_addr;
-        if (off >= guard) {
+    size_t end = insn_lower_bound_off(ctx, guard);
+    PicAliasEffect suffix[32];
+    size_t count = 0;
+    /* Only the suffix after the most recent complete reset can reach the
+     * guard. Bound the reverse probe; replay older instructions if needed. */
+    while (end > begin && count < sizeof(suffix) / sizeof(suffix[0])) {
+        size_t off = ctx->insn_addrs[--end] - ctx->func_addr;
+        if (!pic_alias_effect(ctx, buf, size, off, &suffix[count])) {
+            begin = end;
             break;
         }
-        Insn in = cfg_decode_insn(buf, size, ctx->func_addr, off);
-        Prefix p = parse_prefix(buf, size, off);
-        MovReg move;
-        int written;
-        bool zero;
+        count++;
         if (pic_entry_at(ctx, ctx->func_addr + off)) {
-            for (unsigned j = 0; j < 16; j++) {
-                version++;
-                aliases[j] = (PicAlias) {.low = version, .full = version};
-            }
-        }
-        if (pic_plain_prefix(buf, off, p) &&
-            parse_mov_reg(buf, size, off, &move) && move.len == in.len) {
-            aliases[move.dst] = aliases[move.src];
-            if (!p.rex_w) {
-                aliases[move.dst].zero_extended = true;
-                aliases[move.dst].full = ++version;
-            }
-        } else if (pic_preserves_flags(buf, size, off, in, &written, &zero)) {
-            if (written >= 0) {
-                version++;
-                aliases[written] = (PicAlias) {
-                    .low = version, .full = version,
-                    .zero_extended = zero,
-                };
-            }
-        } else if (pic_plain_prefix(buf, off, p) && p.op + 1 < size &&
-                   buf[p.op] == 0xff && (buf[p.op + 1] >> 6) == 3 &&
-                   (buf[p.op + 1] & 0x38) <= 8) {
-            written = (buf[p.op + 1] & 7) + p.rex_b * 8;
-            version++;
-            aliases[written] = (PicAlias) {
-                .low = version, .full = version, .zero_extended = !p.rex_w,
-            };
-        } else {
-            /* Unknown effects and control transfers invalidate all aliases. */
-            for (unsigned j = 0; j < 16; j++) {
-                version++;
-                aliases[j] = (PicAlias) {.low = version, .full = version};
-            }
+            /* Entry invalidates earlier aliases, not this instruction. */
+            begin = end;
+            break;
         }
     }
-    if (pic_entry_at(ctx, ctx->func_addr + guard)) {
-        for (unsigned j = 0; j < 16; j++) {
-            version++;
-            aliases[j] = (PicAlias) {.low = version, .full = version};
+
+    PicAlias aliases[16];
+    unsigned version;
+    pic_alias_reset(aliases, &version);
+    for (size_t i = begin; i < end; i++) {
+        size_t off = ctx->insn_addrs[i] - ctx->func_addr;
+        PicAliasEffect effect;
+        if (!pic_alias_effect(ctx, buf, size, off, &effect)) {
+            pic_alias_reset(aliases, &version);
+            continue;
         }
+        if (pic_entry_at(ctx, ctx->func_addr + off)) {
+            pic_alias_reset(aliases, &version);
+        }
+        pic_alias_apply(aliases, &version, effect);
+    }
+    while (count) {
+        pic_alias_apply(aliases, &version, suffix[--count]);
     }
     for (unsigned i = 0; i < 16; i++) {
         if (aliases[i].low == aliases[index].low) {

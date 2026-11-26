@@ -113,6 +113,21 @@ static void test_guard_gap_and_alias(void)
     memcpy(bypass + 2, code, sizeof(code));
     bypass[18] -= 2;
     assert(!resolve(bypass, sizeof(bypass), 29, table, 12, &result));
+
+    /* A long run without a reset still needs the copy before the suffix. */
+    enum { padding = 48 };
+    unsigned char padded[sizeof(code) + padding];
+    memcpy(padded, code, 3);
+    memset(padded + 3, 0x90, padding);
+    memcpy(padded + 3 + padding, code + 3, sizeof(code) - 3);
+    padded[16 + padding] -= padding;
+    assert(resolve(padded, sizeof(padded), 27 + padding, table, 12, &result));
+    padded[padding] = 0x50; /* Unknown effect after the copy. */
+    assert(!resolve(padded, sizeof(padded), 27 + padding, table, 12, &result));
+
+    /* An entry at the copy resets earlier values, but executes the copy. */
+    bypass[1] = 0;
+    assert(resolve(bypass, sizeof(bypass), 29, table, 12, &result));
 }
 
 static void test_inbound(void)
