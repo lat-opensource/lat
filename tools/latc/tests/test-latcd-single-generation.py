@@ -433,6 +433,66 @@ def main():
     assert b"native image is truncated" in rejected.stderr, rejected.stderr
     assert not broken.exists() and not list(isolated.iterdir())
 
+    # Hold the first export at its output open so the cancellation test can
+    # observe two actual shard children before disconnecting the client.
+    stage1 = work / "overlap-stage1.la64"
+    run("overlap-stage1", [latc, "compile", guest, "-o", stage1,
+                          "--runner", runner, "--ranges-only"], env)
+    overlap_env = {**env, "LATC_TRUSTED_SOURCE_SHA256": digest,
+                   "LATC_STAGE1_PRIVATE_NATIVE": "1",
+                   "LATC_STAGE1_PACK_COMPILER": str(latc),
+                   "LATC_SINGLE_GEN_CONFIG_VERIFY": str(effective),
+                   "LATC_NATIVE_ALLOW_MISSING": "1", "LATC_AOT_THREADS": "2"}
+    for failure in ("export-error", "client-disconnect"):
+        shard_work = work / ("overlap-" + failure)
+        plan = shard_work / "plan"
+        plan.mkdir(parents=True, mode=0o700)
+        (shard_work / "parts").write_text("exact-static static-0.tbset\n"
+                                          "exact-static static-1.tbset\n")
+        for index in range(2):
+            shutil.copyfile(static, plan / f"static-{index}.tbset")
+        first = shard_work / "shard-0.native"
+        if failure == "export-error":
+            first.mkdir()
+        else:
+            os.mkfifo(first, 0o600)
+        with (shard_work / "supervisor.log").open("w") as log:
+            supervisor = subprocess.Popen([stage1, "--latc-sealed-stage1-supervise",
+                                           shard_work, str(os.getpid())], env=overlap_env,
+                                          stdout=log, stderr=log)
+            request = [stage1, "--latc-sealed-stage1-request", shard_work,
+                       str(supervisor.pid)]
+            children = Path(f"/proc/{supervisor.pid}/task/{supervisor.pid}/children")
+            try:
+                if failure == "export-error":
+                    run("overlap-export-error", request + ["compile-shards", plan, "direct"],
+                        overlap_env, ok=False)
+                    assert not children.read_text().split()
+                    assert not (shard_work / "shard-1.native").exists()
+                    run("overlap-stop-after-error", request, overlap_env)
+                    assert supervisor.wait(timeout=5) == 0
+                else:
+                    with subprocess.Popen(request + ["compile-shards", plan, "direct"],
+                                          env=overlap_env, stdout=log, stderr=log) as client:
+                        try:
+                            deadline = time.monotonic() + 10
+                            while True:
+                                pids = children.read_text().split()
+                                if len(pids) == 2:
+                                    break
+                                assert client.poll() is None and time.monotonic() < deadline, pids
+                                time.sleep(0.01)
+                        finally:
+                            client.terminate()
+                            client.wait(timeout=5)
+                    assert supervisor.wait(timeout=5) != 0
+                    assert all(not Path(f"/proc/{pid}").exists() for pid in pids), pids
+                    assert not (shard_work / "shard-1.native").exists()
+            finally:
+                if supervisor.poll() is None:
+                    supervisor.kill()
+                    supervisor.wait(timeout=5)
+
     batch = work / "batch"
     variant = rootfs / "second-guest"
     variant.write_bytes(guest.read_bytes() + b"second source\n")

@@ -181,6 +181,7 @@ case "${LATC_TBSET_SELECTION:-}" in
 esac
 if [ "$planned" -eq 1 ]; then
     plan=${LATC_NATIVE_PLAN_DIRECTORY:-$work/plan}
+    plan_prepared=0
     set --
     case "${LATC_WRITE_PLAN_CFG:-0}" in
         0) ;;
@@ -214,6 +215,7 @@ if [ "$planned" -eq 1 ]; then
        "$latc" list-offline-tbplan "$guest" "$tbset" "$LATC_OFFLINE_PREPARED_PLAN" \
            "$plan_config" >"$work/parts"; then
         : >"$plan.prepared"
+        plan_prepared=1
         plan=$LATC_OFFLINE_PREPARED_PLAN
         echo "latc: using offline plan source=$timing_source" >&2
     else
@@ -278,7 +280,27 @@ if [ "$planned" -eq 1 ]; then
     esac
     shard_compile_ns=0
     shard_merge_ns=0
-    while read -r mode name; do
+    overlap_done=0
+    if [ "$direct_pack" -eq 1 ] && [ "$plan_prepared" -eq 1 ] &&
+       [ "${LATC_AOT_THREADS:-1}" -gt 1 ] &&
+       [ "${LATC_AOT_THREADS:-1}" = "$(getconf _NPROCESSORS_ONLN)" ]; then
+        if [ "$timing" -eq 1 ]; then shard_start=$(date +%s%N); fi
+        "$shared_stage1" --latc-sealed-stage1-request "$work" "$sealed_pid" \
+            compile-shards "$plan" direct >/dev/null || status=$?
+        if [ "$timing" -eq 1 ]; then
+            shard_translated=$(date +%s%N)
+            shard_compile_ns=$((shard_translated - shard_start))
+        fi
+        if [ "$status" -eq 75 ]; then
+            # Keep the established recursive splitting path on exhaustion.
+            rm -rf -- "$work"/part-* "$work"/shard-*.native
+            status=0
+        else
+            overlap_done=1
+            index=$(wc -l <"$work/parts")
+        fi
+    fi
+    while [ "$overlap_done" -eq 0 ] && read -r mode name; do
         case "$mode" in exact|exact-static) ;; *) exit 1 ;; esac
         case "$name" in required-*.tbset|static-*.tbset) ;; *) exit 1 ;; esac
         image=$work/part.native

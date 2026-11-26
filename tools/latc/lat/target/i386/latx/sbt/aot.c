@@ -29,6 +29,7 @@
 #include "aot_recover_tb.h"
 #include "aot_smc.h"
 #include "latc_native_export.h"
+#include "latc-bundle-loader.h"
 #include "aot_page.h"
 #include "../translator/tr-vpaes.h"
 #include "crypto/aes.h"
@@ -1494,6 +1495,7 @@ static inline void gen_aot_by_lib(int first_seg_id, int end_seg_id,
             goto unlock;
         }
         pre_translate(first_seg_id, end_seg_id, cpu, NULL);
+        latc_bundle_note_export_start();
         if (do_generate_aot(first_seg_id, end_seg_id)) {
             merge_result =
                 aot2_merge(curr_aot_file_name, first_seg_id, end_seg_id, cpu);

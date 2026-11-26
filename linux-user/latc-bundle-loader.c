@@ -43,6 +43,8 @@ static LatcDiskFooter bundle_footer;
 static int sealed_guest_fd = -1;
 static int sealed_pe_view_fd = -1;
 static struct stat sealed_pe_view_stat;
+static int sealed_export_ready_fd = -1;
+static int sealed_export_gate_fd = -1;
 static struct stat sealed_guest_stat;
 static char sealed_guest_label[PATH_MAX];
 static bool pretranslation_complete;
@@ -882,6 +884,219 @@ static bool sealed_worker_environment(char *const fields[5])
         !setenv("LATX_AOT_V2_AUTOSTART", "0", 1) && !setenv("LATC_EMIT_AOT", "1", 1);
 }
 
+void latc_bundle_note_export_start(void)
+{
+    if (sealed_export_gate_fd >= 0) {
+        char unused;
+        if (TEMP_FAILURE_RETRY(read(sealed_export_gate_fd, &unused, 1))) {
+            _exit(EXIT_FAILURE);
+        }
+        close(sealed_export_gate_fd);
+        sealed_export_gate_fd = -1;
+    }
+    if (sealed_export_ready_fd >= 0) {
+        char ready = 1;
+        if (TEMP_FAILURE_RETRY(write(sealed_export_ready_fd, &ready, 1)) != 1) {
+            _exit(EXIT_FAILURE);
+        }
+        close(sealed_export_ready_fd);
+        sealed_export_ready_fd = -1;
+    }
+}
+
+typedef struct SealedShard {
+    pid_t pid;
+    int ready_fd;
+    int done_fd;
+    int gate_fd;
+    char *image;
+} SealedShard;
+
+static int sealed_start_shard(SealedShard *shard, bool has_previous,
+                              int listener, int channel, FILE *parts,
+                              char *fields[5], pid_t supervisor)
+{
+    int ready[2], done[2], gate[2] = { -1, -1 };
+    if (pipe2(ready, O_CLOEXEC)) {
+        return EXIT_FAILURE;
+    }
+    if (pipe2(done, O_CLOEXEC)) {
+        close(ready[0]);
+        close(ready[1]);
+        return EXIT_FAILURE;
+    }
+    if (has_previous && pipe2(gate, O_CLOEXEC)) {
+        close(ready[0]);
+        close(ready[1]);
+        close(done[0]);
+        close(done[1]);
+        return EXIT_FAILURE;
+    }
+    pid_t child = fork();
+    if (!child) {
+        close(ready[0]);
+        close(done[0]);
+        if (has_previous) {
+            close(gate[1]);
+        }
+        close(channel);
+        close(listener);
+        close(fileno(parts));
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != supervisor ||
+            !sealed_worker_environment(fields)) {
+            _exit(EXIT_FAILURE);
+        }
+        /* Keep done[1] open until exit so the supervisor can observe overlap. */
+        sealed_export_ready_fd = ready[1];
+        sealed_export_gate_fd = gate[0];
+        return -1;
+    }
+    close(ready[1]);
+    close(done[1]);
+    if (has_previous) {
+        close(gate[0]);
+    }
+    if (child < 0) {
+        close(ready[0]);
+        close(done[0]);
+        if (has_previous) {
+            close(gate[1]);
+        }
+        return EXIT_FAILURE;
+    }
+    *shard = (SealedShard) {
+        .pid = child,
+        .ready_fd = ready[0],
+        .done_fd = done[0],
+        .gate_fd = gate[1],
+        .image = g_strdup(fields[2]),
+    };
+    return 0;
+}
+
+static int sealed_shard_finished(SealedShard *shard, int channel)
+{
+    if (!shard->pid) {
+        return 0;
+    }
+    int status = sealed_wait_worker(channel, shard->pid);
+    struct stat image;
+    if (status == 0 && (lstat(shard->image, &image) ||
+                        !S_ISREG(image.st_mode) || image.st_size <= 0)) {
+        fprintf(stderr, "latc: missing shard output: %s\n", shard->image);
+        status = EXIT_FAILURE;
+    }
+    g_clear_pointer(&shard->image, g_free);
+    close(shard->done_fd);
+    if (shard->gate_fd >= 0) {
+        close(shard->gate_fd);
+    }
+    shard->pid = 0;
+    return status < 0 ? EXIT_FAILURE : status;
+}
+
+static int sealed_compile_shards(const char *work, const char *plan,
+                                 int listener, int channel, pid_t supervisor)
+{
+    g_autofree char *parts_path = g_build_filename(work, "parts", NULL);
+    FILE *parts = fopen(parts_path, "re");
+    if (!parts) {
+        return EXIT_FAILURE;
+    }
+    SealedShard previous = { .done_fd = -1 };
+    SealedShard current = { .done_fd = -1 };
+    g_autofree char *line = NULL;
+    size_t length = 0;
+    int status = 0;
+    unsigned index = 0;
+    unsigned export_notices = 0;
+    unsigned overlapped_starts = 0;
+    while (getline(&line, &length, parts) >= 0) {
+        char *name = strchr(g_strchomp(line), ' ');
+        if (!name || index >= 1023) {
+            status = EXIT_FAILURE;
+            break;
+        }
+        *name++ = 0;
+        if ((strcmp(line, "exact") && strcmp(line, "exact-static")) ||
+            strchr(name, '/') || !g_str_has_suffix(name, ".tbset") ||
+            (!g_str_has_prefix(name, "required-") &&
+             !g_str_has_prefix(name, "static-"))) {
+            status = EXIT_FAILURE;
+            break;
+        }
+        g_autofree char *directory = g_strdup_printf("%s/part-%u", work, index);
+        g_autofree char *home = g_build_filename(directory, "home", NULL);
+        g_autofree char *part = g_build_filename(plan, name, NULL);
+        g_autofree char *image = g_strdup_printf("%s/shard-%u.native", work, index);
+        g_autofree char *missing = g_build_filename(directory, "missing.tbset", NULL);
+        char *fields[] = { home, part, image, missing, line };
+        if (mkdir(directory, 0700)) {
+            status = EXIT_FAILURE;
+            break;
+        }
+        if (previous.pid) {
+            struct pollfd done = { .fd = previous.done_fd, .events = POLLIN };
+            overlapped_starts += poll(&done, 1, 0) == 0;
+        }
+        status = sealed_start_shard(&current, previous.pid != 0,
+                                    listener, channel, parts, fields,
+                                    supervisor);
+        if (status < 0) {
+            return -1;
+        }
+        if (status || (status = sealed_shard_finished(&previous, channel))) {
+            break;
+        }
+        /* Do not let the next shard export unless the previous child succeeded. */
+        if (current.gate_fd >= 0) {
+            close(current.gate_fd);
+            current.gate_fd = -1;
+        }
+        struct pollfd p[] = {
+            { .fd = current.ready_fd, .events = POLLIN },
+            { .fd = channel, .events = POLLIN },
+        };
+        char ready;
+        if (TEMP_FAILURE_RETRY(poll(p, ARRAY_SIZE(p), -1)) < 0 ||
+            p[1].revents) {
+            status = EXIT_FAILURE;
+            break;
+        }
+        ssize_t n = TEMP_FAILURE_RETRY(read(current.ready_fd, &ready, 1));
+        if (n < 0 || (n == 1 && ready != 1)) {
+            status = EXIT_FAILURE;
+            break;
+        }
+        close(current.ready_fd);
+        if (n == 0) {
+            status = sealed_shard_finished(&current, channel);
+            status = status ? status : EXIT_FAILURE;
+            break;
+        }
+        export_notices++;
+        previous = current;
+        current.pid = 0;
+        index++;
+    }
+    if (!status && (ferror(parts) || !index)) {
+        status = EXIT_FAILURE;
+    }
+    fclose(parts);
+    if (status && previous.pid) {
+        kill(previous.pid, SIGKILL);
+    }
+    if (current.pid) {
+        kill(current.pid, SIGKILL);
+        close(current.ready_fd);
+        sealed_shard_finished(&current, channel);
+    }
+    int last = sealed_shard_finished(&previous, channel);
+    fprintf(stderr, "latc: bounded shard overlap shards=%u export_notices=%u "
+            "starts_during_export=%u\n", index, export_notices, overlapped_starts);
+    return status ? status : last;
+}
+
 static int sealed_native_operation(const char *directory,
                                    char *const fields[5], size_t count)
 {
@@ -990,6 +1205,25 @@ static int sealed_supervise(int *argc, char **argv, pid_t owner)
                 cursor = next + 1;
             }
             if (cursor == end && count >= 3) {
+                if (count == 3 && !strcmp(fields[0], "compile-shards") &&
+                    !strcmp(fields[2], "direct") &&
+                    g_strcmp0(getenv("LATC_STAGE1_PRIVATE_NATIVE"), "1") == 0 &&
+                    getenv("LATC_STAGE1_PACK_COMPILER")) {
+                    int result = sealed_compile_shards(argv[2], fields[1],
+                                                       listener, channel,
+                                                       supervisor);
+                    if (result < 0) {
+                        *argc = 1;
+                        argv[1] = NULL;
+                        return -1;
+                    }
+                    status = result;
+                    if (sealed_send(channel, &status, sizeof(status))) {
+                        return EXIT_FAILURE;
+                    }
+                    close(channel);
+                    continue;
+                }
                 pid_t child = fork();
                 if (!child) {
                     close(channel);
