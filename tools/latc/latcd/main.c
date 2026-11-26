@@ -69,7 +69,7 @@ static long superseded_grace_seconds(void);
 #define LATCD_DEFAULT_NEGATIVE_MS 30000u
 #define LATCD_DEFAULT_CPU_SECONDS 1200u
 #define LATCD_DEFAULT_ADDRESS_SPACE (UINT64_C(1) << 40)
-#define LATCD_DEFAULT_FILE_SIZE (UINT64_C(2) << 30)
+#define LATCD_DEFAULT_FILE_SIZE UINT64_MAX
 #define LATCD_DEFAULT_OPEN_FILES 256u
 #define LATCD_BATCH_QUIET_US (INT64_C(100) * 1000)
 #define LATCD_BATCH_MAX_US (INT64_C(500) * 1000)
@@ -1580,11 +1580,17 @@ static void compiler_limits(const LatcdConfig *config)
     }
     struct rlimit cpu = {cpu_seconds, cpu_seconds};
     struct rlimit memory = {config->address_space_limit, config->address_space_limit};
-    struct rlimit file = {config->file_size_limit, config->file_size_limit};
     struct rlimit descriptors = {config->open_files, config->open_files};
     if (setrlimit(RLIMIT_CPU, &cpu) || setrlimit(RLIMIT_AS, &memory) ||
-        setrlimit(RLIMIT_FSIZE, &file) || setrlimit(RLIMIT_NOFILE, &descriptors)) {
+        setrlimit(RLIMIT_NOFILE, &descriptors)) {
         _exit(126);
+    }
+    if (config->file_size_limit != UINT64_MAX) {
+        struct rlimit file;
+        if (getrlimit(RLIMIT_FSIZE, &file)) _exit(126);
+        file.rlim_max = MIN(file.rlim_max, config->file_size_limit);
+        file.rlim_cur = MIN(file.rlim_cur, file.rlim_max);
+        if (setrlimit(RLIMIT_FSIZE, &file)) _exit(126);
     }
 }
 

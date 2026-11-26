@@ -1053,8 +1053,9 @@ bounds both analysis workers and outstanding publications; the daemon's own
 queue and worker limits still apply. Use `--flush-only` on the offline daemon
 to let batches become eligible together. Publication remains per ELF, so
 check the exit status before treating the batch as complete.
-Large inputs can require a larger daemon `--file-size` limit for transient
-native files even when the published module is smaller.
+By default the daemon adds no per-file size cap; the compiler inherits
+the system file-size limit. An explicit daemon `--file-size BYTES` can
+further limit both temporary compiler files and cached artifacts.
 
 On an offline `--flush-only` daemon with three workers, a dominant ready group
 member can start with at least four compiler threads while leaving capacity for

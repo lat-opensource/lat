@@ -992,6 +992,49 @@ static void test_incremental_retention(const char *compiler, unsigned mode)
     g_free(directory);
 }
 
+static void test_compiler_file_limit(void)
+{
+    const uint64_t size = UINT64_C(3) << 30;
+    const uint64_t limit = UINT64_C(2) << 30;
+    g_assert_cmpuint(LATCD_DEFAULT_FILE_SIZE, ==, UINT64_MAX);
+    for (unsigned limited = 0; limited < 2; limited++) {
+        pid_t child = fork();
+        g_assert_cmpint(child, >=, 0);
+        if (!child) {
+            struct rlimit before, after;
+            g_assert_cmpint(getrlimit(RLIMIT_FSIZE, &before), ==, 0);
+            LatcdConfig config = {
+                .cpu_seconds = LATCD_DEFAULT_CPU_SECONDS,
+                .address_space_limit = LATCD_DEFAULT_ADDRESS_SPACE,
+                .file_size_limit = limited ? limit : LATCD_DEFAULT_FILE_SIZE,
+                .open_files = LATCD_DEFAULT_OPEN_FILES,
+            };
+            compiler_limits(&config);
+            g_assert_cmpint(getrlimit(RLIMIT_FSIZE, &after), ==, 0);
+            g_assert_cmpuint(after.rlim_cur, ==,
+                             limited ? MIN(before.rlim_cur, limit) : before.rlim_cur);
+            g_assert_cmpuint(after.rlim_max, ==,
+                             limited ? MIN(before.rlim_max, limit) : before.rlim_max);
+            int fd = memfd_create("latcd-large-file-test", MFD_CLOEXEC);
+            g_assert_cmpint(fd, >=, 0);
+            signal(SIGXFSZ, SIG_IGN);
+            int rc = ftruncate(fd, size);
+            if (after.rlim_cur >= size) {
+                g_assert_cmpint(rc, ==, 0);
+            } else {
+                g_assert_cmpint(rc, ==, -1);
+                g_assert_cmpint(errno, ==, EFBIG);
+            }
+            close(fd);
+            _exit(0);
+        }
+        int status;
+        g_assert_cmpint(waitpid(child, &status, 0), ==, child);
+        g_assert_true(WIFEXITED(status));
+        g_assert_cmpint(WEXITSTATUS(status), ==, 0);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && (!strcmp(argv[1], "build-id") ||
@@ -1081,6 +1124,7 @@ int main(int argc, char **argv)
         g_free(data);
         return 0;
     }
+    test_compiler_file_limit();
     test_pe_snapshots();
     test_compressed_native_storage();
     test_two_file_recovery();
