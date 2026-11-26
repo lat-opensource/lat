@@ -28,6 +28,7 @@ typedef struct {
     InsnVec insns;
     AddrVec insn_addrs;
     uint8_t *insn_bitmap;
+    size_t inbound_decode_size;
     uint64_t noreturn_gap;
 } DecodedFunction;
 typedef struct {
@@ -343,6 +344,7 @@ static int collect_program_insns_and_direct_targets(const ElfFile *elf,
         const uint8_t *buf = elf->data + file_off;
         size_t size = (size_t)fn->size;
         DecodedFunction *function = &decoded[i];
+        function->inbound_decode_size = size;
         function->insn_bitmap = calloc(size, 1);
         if (!function->insn_bitmap) {
             return -1;
@@ -375,6 +377,15 @@ static int collect_program_insns_and_direct_targets(const ElfFile *elf,
                 last->addr + last->len == fn->addr + fn->size &&
                 insn_can_fall_through(last->kind)) {
                 size_t extended_size = (size_t)(next->addr - fn->addr);
+                /* A decode with a clipped prefix or displacement consumes
+                 * the remaining span. Only the last original instruction
+                 * could gain a direct target when we extend that span. */
+                Insn widened = cfg_decode_insn(buf, extended_size, fn->addr,
+                                               last->off);
+                if (!widened.has_target ||
+                    (last->has_target && widened.target == last->target)) {
+                    function->inbound_decode_size = extended_size;
+                }
                 if (starts_long_alignment_gap(buf + size, extended_size - size,
                                               fn->addr + size) &&
                     is_stack_failure_call(elf, lookup, last)) {
@@ -452,6 +463,7 @@ static int analyze_function(const ElfFile *elf, const FuncVec *funcs,
         .direct_target_count = direct_targets->n,
         .inbound = out->inbound, .inbound_count = out->inbound_count,
         .inbound_complete = true,
+        .inbound_decode_size = decoded->inbound_decode_size,
         .is_func_entry = is_function_entry, .func_entry_data = funcs,
         .func_addr = fn->addr, .func_size = fn->size,
     };

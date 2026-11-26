@@ -7,16 +7,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-static bool resolve_mode(unsigned char *code, size_t size, size_t jump,
-                          unsigned char *table, size_t table_size,
-                          bool writable, IjmpResult *out)
+static bool resolve_with_inbound(unsigned char *code, size_t size, size_t jump,
+                                 unsigned char *table, size_t table_size,
+                                 bool writable, size_t initial_size,
+                                 IjmpResult *out)
 {
     uint64_t starts[128];
     IjmpInbound inbound[128];
     size_t inbound_count = 0;
     size_t count = 0;
     for (size_t off = 0; off < size;) {
-        Insn in = cfg_decode_insn(code, size, 0x1000, off);
+        size_t bound = off < initial_size ? initial_size : size;
+        Insn in = cfg_decode_insn(code, bound, 0x1000, off);
         assert(in.len && count < 128);
         starts[count++] = 0x1000 + off;
         if (in.has_target) {
@@ -41,7 +43,20 @@ static bool resolve_mode(unsigned char *code, size_t size, size_t jump,
         .inbound_complete = true,
         .func_addr = 0x1000, .func_size = size,
     };
-    return ijmp_resolve_bounded_pic(&ctx, code, size, jump, out);
+    IjmpResult reference;
+    bool found = ijmp_resolve_bounded_pic(&ctx, code, size, jump, &reference);
+    ctx.inbound_decode_size = initial_size;
+    assert(ijmp_resolve_bounded_pic(&ctx, code, size, jump, out) == found);
+    assert(!memcmp(&reference, out, sizeof(reference)));
+    return found;
+}
+
+static bool resolve_mode(unsigned char *code, size_t size, size_t jump,
+                          unsigned char *table, size_t table_size,
+                          bool writable, IjmpResult *out)
+{
+    return resolve_with_inbound(code, size, jump, table, table_size,
+                                writable, size, out);
 }
 
 static bool resolve(unsigned char *code, size_t size, size_t jump,
@@ -168,6 +183,16 @@ static void test_inbound(void)
     memcpy(bypass + 2, code, sizeof(code));
     bypass[19] -= 2;
     assert(!resolve(bypass, sizeof(bypass), 30, table, 12, &out));
+
+    /* The initial decode sees a truncated JMP just after the dispatch.
+     * Extending the function exposes its back edge into the dispatch. */
+    unsigned char extended[sizeof(code) + 1];
+    memcpy(extended, code, sizeof(code));
+    extended[sizeof(code) - 1] = 0xeb;
+    extended[sizeof(code)] = 0xee; /* 0x1020 - 18 == 0x100e. */
+    assert(resolve(extended, sizeof(code), 28, table, 12, &out));
+    assert(!resolve_with_inbound(extended, sizeof(extended), 28, table, 12,
+                                 false, sizeof(code), &out));
 }
 
 static void test_load_permissions(void)

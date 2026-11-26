@@ -61,6 +61,9 @@ typedef struct {
     const IjmpInbound *inbound;
     size_t inbound_count;
     bool inbound_complete;
+    /* Nonzero if inbound covers every direct edge at these local instruction
+     * starts in the given byte view and decode bound. */
+    size_t inbound_decode_size;
 
     /*
      * Optional whole-program function-entry predicate. This lets qword

@@ -1676,15 +1676,17 @@ static bool pic_dispatch(const IjmpContext *ctx, const uint8_t *buf,
             return false;
         }
     }
-    /* The caller requires complete inbound edges, including their sources. */
-    /* A separate direct edge into this path could bypass the range check. */
-    for (size_t i = 0; i < ctx->insn_count; i++) {
-        size_t off = ctx->insn_addrs[i] - ctx->func_addr;
-        Insn in = cfg_decode_insn(buf, size, ctx->func_addr, off);
-        if (off != guard_branch && in.has_target &&
-            in.target > ctx->func_addr + guard &&
-            in.target <= ctx->func_addr + jump) {
-            return false;
+    /* The inbound check covers local direct edges decoded with this bound.
+     * A longer view can expose a transfer truncated in the original decode. */
+    if (ctx->inbound_decode_size != size) {
+        for (size_t i = 0; i < ctx->insn_count; i++) {
+            size_t off = ctx->insn_addrs[i] - ctx->func_addr;
+            Insn in = cfg_decode_insn(buf, size, ctx->func_addr, off);
+            if (off != guard_branch && in.has_target &&
+                in.target > ctx->func_addr + guard &&
+                in.target <= ctx->func_addr + jump) {
+                return false;
+            }
         }
     }
     for (size_t off = start; off <= jump;) {
@@ -2195,6 +2197,7 @@ bool ijmp_resolve_next_bounded_pic_entry(const IjmpContext *ctx,
     local.insn_addrs = starts;
     local.insn_count = count;
     local.func_size = size;
+    local.inbound_decode_size = 0;
     return ijmp_resolve_bounded_pic(&local, code, size,
                                     starts[count - 1] - ctx->func_addr, out);
 }
