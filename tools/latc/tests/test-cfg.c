@@ -3,8 +3,12 @@
 #include "ijmp_resolve.h"
 
 #include <assert.h>
+#include <elf.h>
+#include <glib.h>
+#include <glib/gstdio.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static void test_decoder(void)
 {
@@ -347,6 +351,91 @@ static void test_program(const char *path)
     cfg_program_destroy(&p);
 }
 
+static void test_parallel_roots(void)
+{
+    const uint8_t dispatch[] = {
+        0x83, 0xf8, 2, 0x77, 0,
+        0x89, 0xc0, 0xc7, 0x07, 1, 0, 0, 0,
+        0x48, 0x8d, 0x0d, 0, 0, 0, 0,
+        0x48, 0x63, 0x14, 0x81, 0x48, 0x01, 0xca, 0xff, 0xe2,
+    };
+    enum { split = 1 << 20, code_offset = 4096, base = 0x100000 };
+    size_t ret = split + sizeof(dispatch), code_size = ret + 3;
+    size_t table_offset = code_offset + code_size;
+    uint64_t table_addr = base + code_size;
+    size_t file_size = table_offset + 12;
+    g_autofree uint8_t *elf = g_malloc0(file_size);
+    Elf64_Ehdr *eh = (void *)elf;
+    memcpy(eh->e_ident, ELFMAG, SELFMAG);
+    eh->e_ident[EI_CLASS] = ELFCLASS64;
+    eh->e_ident[EI_DATA] = ELFDATA2LSB;
+    eh->e_machine = EM_X86_64;
+    eh->e_shoff = sizeof(*eh);
+    eh->e_shentsize = sizeof(Elf64_Shdr);
+    eh->e_shnum = 4;
+    eh->e_shstrndx = 3;
+    eh->e_phoff = 512;
+    eh->e_phentsize = sizeof(Elf64_Phdr);
+    eh->e_phnum = 2;
+    Elf64_Phdr *loads = (void *)(elf + eh->e_phoff);
+    loads[0] = (Elf64_Phdr){.p_type = PT_LOAD, .p_flags = PF_R | PF_X,
+        .p_offset = code_offset, .p_vaddr = base,
+        .p_filesz = code_size, .p_memsz = code_size};
+    loads[1] = (Elf64_Phdr){.p_type = PT_LOAD, .p_flags = PF_R,
+        .p_offset = table_offset, .p_vaddr = table_addr,
+        .p_filesz = 12, .p_memsz = 12};
+    Elf64_Shdr *sh = (void *)(elf + eh->e_shoff);
+    sh[1] = (Elf64_Shdr){.sh_type = SHT_PROGBITS,
+        .sh_flags = SHF_ALLOC | SHF_EXECINSTR, .sh_addr = base,
+        .sh_offset = code_offset, .sh_size = code_size};
+    sh[2] = (Elf64_Shdr){.sh_type = SHT_PROGBITS, .sh_flags = SHF_ALLOC,
+        .sh_addr = table_addr, .sh_offset = table_offset, .sh_size = 12};
+    sh[3] = (Elf64_Shdr){.sh_type = SHT_STRTAB, .sh_offset = 1024, .sh_size = 1};
+    uint8_t *code = elf + code_offset;
+    memset(code, 0x90, code_size);
+    const size_t guards[] = {split - sizeof(dispatch), split};
+    /* The first dispatch's IJMP ends the first range; its cases are in
+     * the next range, where another guard must still be discovered. */
+    for (size_t i = 0; i < G_N_ELEMENTS(guards); i++) {
+        size_t off = guards[i];
+        memcpy(code + off, dispatch, sizeof(dispatch));
+        code[off + 4] = ret - (off + 5);
+        uint32_t disp = GUINT32_TO_LE(table_addr - (base + off + 20));
+        memcpy(code + off + 16, &disp, sizeof(disp));
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        code[ret + i] = 0xc3;
+        uint32_t delta = GUINT32_TO_LE((uint32_t)(base + ret + i - table_addr));
+        memcpy(elf + table_offset + i * sizeof(delta), &delta, sizeof(delta));
+    }
+    g_autofree char *path = NULL;
+    int fd = g_file_open_tmp("cfg-parallel-roots-XXXXXX", &path, NULL);
+    assert(fd >= 0 && close(fd) == 0);
+    assert(g_file_set_contents(path, (const char *)elf, file_size, NULL));
+    CfgProgram serial, parallel;
+    CfgAnalyzeOptions options = {.resolve_jump_tables = true};
+    char error[256] = {0};
+    assert(!cfg_analyze_elf(path, &options, &serial, error, sizeof(error)));
+    options.root_workers = 4;
+    assert(!cfg_analyze_elf(path, &options, &parallel, error, sizeof(error)));
+    const uint64_t expected[] = {base + guards[0], base + guards[1],
+                                 base + ret, base + ret + 1, base + ret + 2};
+    assert(serial.tb_count == G_N_ELEMENTS(expected));
+    assert(parallel.tb_count == serial.tb_count);
+    for (size_t i = 0; i < serial.tb_count; i++) {
+        assert(serial.tbs[i].start == expected[i]);
+        assert(parallel.tbs[i].start == expected[i]);
+    }
+    assert(serial.inbound_count == parallel.inbound_count);
+    for (size_t i = 0; i < serial.inbound_count; i++) {
+        assert(serial.inbound[i].source == parallel.inbound[i].source);
+        assert(serial.inbound[i].target == parallel.inbound[i].target);
+    }
+    cfg_program_destroy(&serial);
+    cfg_program_destroy(&parallel);
+    assert(g_unlink(path) == 0);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -355,6 +444,7 @@ int main(int argc, char **argv)
     test_separate_base_jump_table();
     test_absolute_table_register_load();
     test_program(argv[1]);
+    test_parallel_roots();
     puts("test-cfg: PASS");
     return 0;
 }

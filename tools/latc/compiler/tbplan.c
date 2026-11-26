@@ -225,6 +225,15 @@ static int tbplan_write(const char *source, const char *input, const char *direc
         return fail(error, error_size, "static plan requires a configuration and admission");
     CfgProgram program = {0};
     CfgAnalyzeOptions options = {.resolve_jump_tables = true};
+    /* The daemon reserves this job's compiler threads before source planning. */
+    if (generated && !generated->raw_output) {
+        const char *threads = g_getenv("LATC_AOT_THREADS");
+        if (threads && g_ascii_isdigit(*threads)) {
+            char *end;
+            guint64 count = g_ascii_strtoull(threads, &end, 10);
+            if (!*end && count <= G_MAXUINT) options.root_workers = count;
+        }
+    }
     LatTbKeySet requested = {0};
     uint32_t flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL;
     uint8_t digest[32];

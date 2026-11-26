@@ -25,6 +25,15 @@ typedef struct { Insn *v; size_t n; size_t cap; } InsnVec;
 typedef struct { uint64_t *v; size_t n; size_t cap; } AddrVec;
 typedef struct { IjmpInbound *v; size_t n; size_t cap; } InboundVec;
 typedef struct {
+    const uint8_t *code;
+    uint64_t addr;
+    size_t size, start, end;
+    AddrVec roots;
+    bool ok;
+} RootScanRange;
+
+enum { ROOT_SCAN_GRAIN = 1 << 20, ROOT_SCAN_MAX_WORKERS = 8 };
+typedef struct {
     InsnVec insns;
     AddrVec insn_addrs;
     uint8_t *insn_bitmap;
@@ -87,8 +96,15 @@ static int cmp_inbound(const void *a, const void *b)
     return (x->source > y->source) - (x->source < y->source);
 }
 
+static inline bool resets_root_windows(InsnKind kind)
+{
+    return kind == INSN_RET || kind == INSN_STOP || kind == INSN_SYSCALL ||
+           kind == INSN_IJMP || kind == INSN_ICALL;
+}
+
 static int collect_inbound(const ElfFile *elf, const FuncVec *funcs,
-                           const DecodedFunction *decoded, CfgProgram *out)
+                           const DecodedFunction *decoded, CfgProgram *out,
+                           GArray *root_ranges, bool split_roots)
 {
     InboundVec inbound = {0};
     if (!inbound_push(&inbound, UINT64_MAX, elf->eh->e_entry)) {
@@ -115,9 +131,12 @@ static int collect_inbound(const ElfFile *elf, const FuncVec *funcs,
                                       i, &file_off)) {
             continue;
         }
-        for (size_t off = 0; off < sh->sh_size;) {
-            Insn in = cfg_decode_insn(elf->data + file_off, sh->sh_size,
-                                      sh->sh_addr, off);
+        const uint8_t *code = elf->data + file_off;
+        RootScanRange range = {.code = code, .addr = sh->sh_addr,
+                               .size = sh->sh_size};
+        size_t off = 0;
+        while (off < sh->sh_size) {
+            Insn in = cfg_decode_insn(code, sh->sh_size, sh->sh_addr, off);
             if (!in.len || in.len > sh->sh_size - off) {
                 break;
             }
@@ -125,6 +144,18 @@ static int collect_inbound(const ElfFile *elf, const FuncVec *funcs,
                 goto fail;
             }
             off += in.len;
+            /* Both backward windows are empty after these instructions.
+             * Forward proofs still see the full section, not a truncated view. */
+            if (split_roots && off - range.start >= ROOT_SCAN_GRAIN &&
+                resets_root_windows(in.kind)) {
+                range.end = off;
+                g_array_append_val(root_ranges, range);
+                range.start = off;
+            }
+        }
+        if (root_ranges && off > range.start) {
+            range.end = off;
+            g_array_append_val(root_ranges, range);
         }
     }
     qsort(inbound.v, inbound.n, sizeof(*inbound.v), cmp_inbound);
@@ -697,11 +728,136 @@ static bool immutable_transfer_target(const ReturnCode *source, const CfgTb *tb,
     return true;
 }
 
+static bool scan_root_range(RootScanRange *range, IjmpContext context)
+{
+    const uint8_t *code = range->code;
+    size_t size = range->size;
+    uint64_t base = range->addr;
+    size_t constant_window = range->start, local_window = range->start;
+    IjmpEntryScan entry_scan = {0};
+    for (size_t off = range->start; off < range->end;) {
+        Insn in = cfg_decode_insn(code, size, base, off);
+        if (!in.len || in.len > range->end - off) return false;
+        context.func_addr = in.addr;
+        IjmpResult resolved;
+        if (ijmp_resolve_next_bounded_pic_entry(&context, code + off,
+                size - off, &entry_scan, &resolved)) {
+            if (!addr_push(&range->roots, in.addr)) return false;
+            for (size_t j = 0; j < resolved.count; j++) {
+                if (!addr_push(&range->roots, resolved.targets[j])) return false;
+            }
+        }
+        if (context.pointer_data && ijmp_resolve_cfi_entry(&context, code + off,
+                                                    size - off, &resolved)) {
+            for (size_t j = 0; j < resolved.count; j++) {
+                if (!addr_push(&range->roots, resolved.targets[j])) return false;
+            }
+        }
+        /* Expensive all-path analysis is demand-driven by a wide register
+         * copy followed by RIP-relative LEA. Keep a bounded, aligned prefix
+         * rather than guessing a function start from a prologue. */
+        while (off - constant_window > 1024) {
+            Insn first = cfg_decode_insn(code, size, base, constant_window);
+            constant_window += first.len;
+        }
+        if (context.pointer_data && in.len == 3 && code[off] >= 0x48 &&
+            code[off] <= 0x4f &&
+            (code[off + 1] == 0x89 || code[off + 1] == 0x8b) &&
+            (code[off + 2] >> 6) == 3 && size - off >= 10 &&
+            code[off + 3] >= 0x48 && code[off + 3] <= 0x4f &&
+            code[off + 4] == 0x8d && (code[off + 5] & 0xc7) == 5) {
+            context.func_addr = base + constant_window;
+            bool found = ijmp_resolve_split_cfi_entry(&context,
+                    code + constant_window, size - constant_window,
+                    off - constant_window, &resolved);
+            size_t fallback = local_window > constant_window ?
+                               local_window : constant_window;
+            if (!found && fallback != constant_window) {
+                context.func_addr = base + fallback;
+                found = ijmp_resolve_split_cfi_entry(&context,
+                        code + fallback, size - fallback,
+                        off - fallback, &resolved);
+            }
+            if (found) {
+                for (size_t j = 0; j < resolved.count; j++) {
+                    if (!addr_push(&range->roots, resolved.targets[j])) return false;
+                }
+            }
+        }
+        off += in.len;
+        if (resets_root_windows(in.kind)) {
+            constant_window = off;
+            local_window = off;
+        }
+        if (in.kind == INSN_CALL) local_window = off;
+    }
+    return true;
+}
+
+typedef struct {
+    const IjmpContext *context;
+    GArray *ranges;
+    GMutex lock;
+    guint next;
+} RootScanWork;
+
+static gpointer scan_root_ranges(gpointer data)
+{
+    RootScanWork *work = data;
+    while (true) {
+        g_mutex_lock(&work->lock);
+        if (work->next == work->ranges->len) {
+            g_mutex_unlock(&work->lock);
+            break;
+        }
+        guint i = work->next++;
+        g_mutex_unlock(&work->lock);
+        RootScanRange *range = &g_array_index(work->ranges, RootScanRange, i);
+        range->ok = scan_root_range(range, *work->context);
+    }
+    return NULL;
+}
+
+static bool collect_range_roots(GArray *ranges, const IjmpContext *context,
+                                unsigned workers, AddrVec *roots)
+{
+    RootScanWork work = {.context = context, .ranges = ranges};
+    GThread *threads[ROOT_SCAN_MAX_WORKERS - 1];
+    guint count = 0;
+    g_mutex_init(&work.lock);
+    workers = MIN(MIN(workers, ROOT_SCAN_MAX_WORKERS), ranges->len);
+    while (count + 1 < workers) {
+        GThread *thread = g_thread_try_new("latc-cfg-root", scan_root_ranges,
+                                          &work, NULL);
+        if (!thread) break;
+        threads[count++] = thread;
+    }
+    scan_root_ranges(&work);
+    for (guint i = 0; i < count; i++) g_thread_join(threads[i]);
+    g_mutex_clear(&work.lock);
+    /* Merge after all proofs complete; scheduling never determines order. */
+    for (guint i = 0; i < ranges->len; i++) {
+        const RootScanRange *range = &g_array_index(ranges, RootScanRange, i);
+        if (!range->ok) return false;
+        for (size_t j = 0; j < range->roots.n; j++) {
+            if (!addr_push(roots, range->roots.v[j])) return false;
+        }
+    }
+    return true;
+}
+
+static void root_scan_range_clear(gpointer data)
+{
+    RootScanRange *range = data;
+    free(range->roots.v);
+}
+
 static int discover_bounded_pic_roots(const ElfFile *elf,
                                       const IjmpSection *sections,
                                       size_t section_count,
                                       const AddrVec *program_insns, CfgProgram *out,
-                                      size_t *tb_cap, AddrVec *proven_roots)
+                                      size_t *tb_cap, AddrVec *proven_roots,
+                                      GArray *ranges, unsigned workers)
 {
     AddrVec roots = {0}, existing = {0};
     ElfPointerIndex *pointers = elf_pointer_index_new(elf);
@@ -729,86 +885,7 @@ static int discover_bounded_pic_roots(const ElfFile *elf,
              !addr_push(&roots, target))) goto done;
     }
     sort_unique(&existing);
-    for (unsigned i = 0; i < elf->eh->e_shnum; i++) {
-        const Elf64_Shdr *sh = &elf->sh[i];
-        uint64_t file_off;
-        if (!elf_executable_section(elf, i) || sh->sh_type == SHT_NOBITS ||
-            !elf_function_file_offset(elf, sh->sh_addr, sh->sh_size,
-                                      i, &file_off)) {
-            continue;
-        }
-        const uint8_t *code = elf->data + file_off;
-        size_t constant_window = 0;
-        size_t local_window = 0;
-        IjmpEntryScan entry_scan = {0};
-        for (size_t off = 0; off < sh->sh_size;) {
-            Insn in = cfg_decode_insn(code, sh->sh_size, sh->sh_addr, off);
-            if (!in.len || in.len > sh->sh_size - off) {
-                break;
-            }
-            context.func_addr = in.addr;
-            IjmpResult resolved;
-            if (ijmp_resolve_next_bounded_pic_entry(&context, code + off,
-                                                    sh->sh_size - off,
-                                                    &entry_scan, &resolved)) {
-                if (!addr_push(&roots, in.addr)) {
-                    goto done;
-                }
-                for (size_t j = 0; j < resolved.count; j++) {
-                    if (!addr_push(&roots, resolved.targets[j])) {
-                        goto done;
-                    }
-                }
-            }
-            if (pointers && ijmp_resolve_cfi_entry(&context, code + off,
-                                                  sh->sh_size - off, &resolved)) {
-                for (size_t j = 0; j < resolved.count; j++) {
-                    if (!addr_push(&roots, resolved.targets[j])) goto done;
-                }
-            }
-            /* Expensive all-path analysis is demand-driven by a wide register
-             * copy followed by RIP-relative LEA. Keep a bounded, aligned prefix
-             * rather than guessing a function start from a prologue. */
-            while (off - constant_window > 1024) {
-                Insn first = cfg_decode_insn(code, sh->sh_size, sh->sh_addr,
-                                              constant_window);
-                constant_window += first.len;
-            }
-            if (pointers && in.len == 3 && code[off] >= 0x48 &&
-                code[off] <= 0x4f &&
-                (code[off + 1] == 0x89 || code[off + 1] == 0x8b) &&
-                (code[off + 2] >> 6) == 3 && sh->sh_size - off >= 10 &&
-                code[off + 3] >= 0x48 && code[off + 3] <= 0x4f &&
-                code[off + 4] == 0x8d &&
-                (code[off + 5] & 0xc7) == 5) {
-                context.func_addr = sh->sh_addr + constant_window;
-                bool found = ijmp_resolve_split_cfi_entry(&context,
-                        code + constant_window, sh->sh_size - constant_window,
-                        off - constant_window, &resolved);
-                size_t fallback = local_window > constant_window ?
-                                   local_window : constant_window;
-                if (!found && fallback != constant_window) {
-                    context.func_addr = sh->sh_addr + fallback;
-                    found = ijmp_resolve_split_cfi_entry(&context,
-                        code + fallback, sh->sh_size - fallback,
-                        off - fallback, &resolved);
-                }
-                if (found) {
-                    for (size_t j = 0; j < resolved.count; j++) {
-                        if (!addr_push(&roots, resolved.targets[j])) goto done;
-                    }
-                }
-            }
-            off += in.len;
-            if (in.kind == INSN_RET || in.kind == INSN_STOP ||
-                in.kind == INSN_SYSCALL || in.kind == INSN_IJMP ||
-                in.kind == INSN_ICALL) {
-                constant_window = off;
-                local_window = off;
-            }
-            if (in.kind == INSN_CALL) local_window = off;
-        }
-    }
+    if (!collect_range_roots(ranges, &context, workers, &roots)) goto done;
     sort_unique(&roots);
     for (size_t i = 0; i < roots.n; i++) {
         uint64_t pc = roots.v[i];
@@ -1011,6 +1088,9 @@ int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
     PltLookup plt = {0};
     DecodedFunction *decoded = NULL;
     IjmpSection *sections = NULL;
+    g_autoptr(GArray) root_ranges = NULL;
+    bool resolve_tables = !options || options->resolve_jump_tables;
+    unsigned root_workers = options ? options->root_workers : 0;
     const char *source = NULL;
     size_t function_cap = 0, tb_cap = 0, edge_cap = 0;
     const char *phase_timing = getenv("LATC_CFG_PHASE_TIMING");
@@ -1032,7 +1112,12 @@ int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
     if (collect_program_insns_and_direct_targets(
             &elf, &funcs, decoded, &program_insns, &direct_targets, &plt)) goto out;
     decode_us = cfg_phase_elapsed(&phase);
-    if (collect_inbound(&elf, &funcs, decoded, program)) {
+    if (resolve_tables) {
+        root_ranges = g_array_new(FALSE, FALSE, sizeof(RootScanRange));
+        g_array_set_clear_func(root_ranges, root_scan_range_clear);
+    }
+    if (collect_inbound(&elf, &funcs, decoded, program, root_ranges,
+                        resolve_tables && root_workers > 1)) {
         goto out;
     }
     inbound_us = cfg_phase_elapsed(&phase);
@@ -1051,7 +1136,7 @@ int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
         int ar = analyze_function(&elf, &funcs, sections, section_count,
                                   &program_insns, &direct_targets, &funcs.v[i],
                                   &decoded[i],
-                                  !options || options->resolve_jump_tables,
+                                  resolve_tables,
                                   program, &tb_cap, &edge_cap, &fn);
         if (ar < 0) { free(fn.name); goto out; }
         if (ar > 0) { free(fn.name); continue; }
@@ -1069,10 +1154,11 @@ int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
         if (!push_function(program, &function_cap, fn)) { free(fn.name); goto out; }
     }
     functions_us = cfg_phase_elapsed(&phase);
-    if ((!options || options->resolve_jump_tables) &&
+    if (resolve_tables &&
         discover_bounded_pic_roots(&elf, sections, section_count, &program_insns,
                                    program, &tb_cap,
-                                   gap_candidates.n ? &proven_roots : NULL)) {
+                                   gap_candidates.n ? &proven_roots : NULL,
+                                   root_ranges, root_workers)) {
         goto out;
     }
     prune_noreturn_gaps(program, &gap_candidates, &proven_roots);

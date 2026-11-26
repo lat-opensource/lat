@@ -102,6 +102,7 @@ typedef struct {
 
 typedef struct {
     bool resolve_jump_tables;
+    unsigned root_workers;
 } CfgAnalyzeOptions;
 
 int cfg_analyze_elf(const char *path, const CfgAnalyzeOptions *options,
