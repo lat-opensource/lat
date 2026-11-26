@@ -302,6 +302,15 @@ static void test_two_file_recovery(void)
     close(incomplete);
     g_assert_cmpint(g_unlink(guest), ==, 0);
     g_assert_cmpint(g_rmdir(temporary), ==, 0);
+    if (native_identity_enabled()) {
+        struct stat st;
+        g_assert_cmpint(g_stat(module, &st), ==, 0);
+        g_autofree char *name = file_identity_name(&st);
+        g_autofree char *identities = g_build_filename(cache, ".native-identities", NULL);
+        g_autofree char *record = g_build_filename(identities, name, NULL);
+        g_assert_cmpint(g_unlink(record), ==, 0);
+        g_assert_cmpint(g_rmdir(identities), ==, 0);
+    }
     g_assert_cmpint(g_unlink(module), ==, 0);
     g_assert_cmpint(g_rmdir(cache), ==, 0);
 }

@@ -90,7 +90,16 @@ def main():
             reply = connection.recv(264)
         assert struct.unpack_from("=IHHi", reply) == (0x4c415452, 2, 264, 0), reply
 
-    def assert_pair(cache):
+    def identity_record(module, digest):
+        st = module.stat()
+        fields = (st.st_dev, st.st_ino, st.st_size, *divmod(st.st_mtime_ns, 10**9),
+                  *divmod(st.st_ctime_ns, 10**9))
+        name = "-".join(f"{value:x}" for value in fields) + ".sha256"
+        record = module.parent / ".native-identities" / name
+        assert record.read_text() == digest + "\n"
+        return record
+
+    def assert_pair(cache, *, has_identity=True):
         manifest = configparser.ConfigParser()
         manifest.read(current(cache))
         data = manifest["lat-aot-single-generation"]
@@ -98,7 +107,10 @@ def main():
         module = cache / data["module"]
         assert hashlib.sha256(module.read_bytes()).hexdigest() == data["module_sha256"]
         files = {path for path in cache.rglob("*") if path.is_file()}
-        assert files == {module, current(cache), cache / ".latcd.lock"}, files
+        expected_files = {module, current(cache), cache / ".latcd.lock"}
+        if has_identity:
+            expected_files.add(identity_record(module, data["module_sha256"]))
+        assert files == expected_files, files
         assert (cache / ".latcd.lock").read_bytes().startswith(b"W\n")
         return current(cache).read_bytes()
 
@@ -176,9 +188,14 @@ def main():
         assert [int(line.split(b"count=")[-1]) for line in reports] == ([hits] if enabled else [])
 
     identities = single / ".native-identities"
-    assert not identities.exists()
+    trusted_warm("trusted-default-publication", True, 1)
+    record, = identities.glob("*.sha256")
+    record.unlink()
+    identities.rmdir()
+    with serve("trusted-backfill-disabled", single, LATCD_TRUSTED_CACHE_IDENTITIES="0"):
+        assert assert_pair(single, has_identity=False) == published
     trusted_warm("trusted-missing", True, 0)
-    with serve("trusted-backfill", single, LATCD_TRUSTED_CACHE_IDENTITIES="1"):
+    with serve("trusted-backfill", single):
         counters = json.loads((work / "trusted-backfill.json").read_text())
         assert counters["single_generation_complete_sources"] == 1
         assert counters["requests"] == counters["compiled"] == counters["failed"] == 0
@@ -197,10 +214,8 @@ def main():
     trusted_warm("trusted-wrong-digest", True, 0)
     record.write_bytes(b"invalid\n")
     trusted_warm("trusted-malformed-record", True, 0)
-    with serve("trusted-repair", single, LATCD_TRUSTED_CACHE_IDENTITIES="1"):
+    with serve("trusted-repair", single):
         assert record.read_bytes() == expected_record
-    record.unlink()
-    identities.rmdir()
 
     run("refuse-multi-on-single", daemon_args("wrong-mode", single),
         {**env, "LATCD_SINGLE_GENERATION": "0"}, ok=False)
@@ -299,18 +314,19 @@ def main():
                   "--latc", latc, "--jobs", "1", "--translation-config"]
     invalid = work / "invalid.bin"
     invalid.write_bytes(effective.read_bytes()[:-1])
-    with serve("offline", offline, LATCD_SINGLE_GEN_DIRECT_PACK="0"):
+    with serve("offline", offline, LATCD_SINGLE_GEN_DIRECT_PACK="0",
+               LATCD_TRUSTED_CACHE_IDENTITIES="0"):
         run("offline-invalid", precompile + [invalid, "/" + guest.name], env, ok=False)
         assert not current(offline).exists()
         out = run("offline-precompile", precompile + [effective, "/" + guest.name], env)
         assert b"compiled=1\nfailed=0" in out.stdout
-        checked = assert_pair(offline)
+        checked = assert_pair(offline, has_identity=False)
         module, = offline.glob("*.so")
         missing = run("offline-missing", [latc, "missing-module-tbset", module, static,
                       "-o", work / "offline-missing.tbset"], env)
         assert b"missing_tb_keys=0\n" in missing.stdout
         run("offline-invalid-warm", precompile + [invalid, "/" + guest.name], env, ok=False)
-        assert assert_pair(offline) == checked
+        assert assert_pair(offline, has_identity=False) == checked
     result = run("offline-warm", [runner, guest], guest_env(offline, LATC_STRICT_FILE_AOT="1"))
     assert result.stdout == jit and b"module=registered" in result.stderr
     assert b"direct pack shards=" not in (work / "offline.daemon.log").read_bytes()
@@ -336,6 +352,7 @@ def main():
         run("direct-publish-failed", precompile + [effective, "/" + guest.name], env, ok=False)
         assert not current(before_current).exists()
         assert not list(before_current.rglob("*.so"))
+        assert not (before_current / ".native-identities").exists()
     failure_log = (work / "direct-before-current.daemon.log").read_bytes()
     assert b"direct pack shards=" in failure_log, failure_log
     assert b"injected failure before single-generation current rename" in failure_log, failure_log
@@ -397,7 +414,7 @@ def main():
             assert data["version"] == "4"
             module = batch / data["module"]
             assert hashlib.sha256(module.read_bytes()).hexdigest() == data["module_sha256"]
-            contents.update((index, module))
+            contents.update((index, module, identity_record(module, data["module_sha256"])))
             tbset = work / f"{source.name}.static.tbset"
             run(f"batch-static-{source.name}", [latc, "emit-static-tbset", source,
                 "-o", tbset, "--translation-config", effective], env)

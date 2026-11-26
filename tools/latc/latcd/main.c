@@ -953,7 +953,8 @@ static int hash_source(int source_fd, uint64_t max_input, uint8_t digest[32],
 
 static bool native_identity_enabled(void)
 {
-    return g_strcmp0(getenv("LATCD_TRUSTED_CACHE_IDENTITIES"), "1") == 0;
+    const char *value = getenv("LATCD_TRUSTED_CACHE_IDENTITIES");
+    return !value || !strcmp(value, "1");
 }
 
 static char *file_identity_name(const struct stat *status)
