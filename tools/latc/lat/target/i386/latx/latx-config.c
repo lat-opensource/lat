@@ -734,8 +734,6 @@ void latx_lsenv_init(CPUArchState *env)
     }
     env->mode_fpu = 1;
     env->fpu_clobber = false;
-    env->insn_save[0] = 0;
-    env->insn_save[1] = 0;
 #ifdef CONFIG_LATX
 #ifdef TARGET_X86_64
     env->sys.codemode = LATX_DT_X64;

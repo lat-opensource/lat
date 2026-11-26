@@ -313,10 +313,6 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
     }
 #endif
 
-    if (env->insn_save[0]) {
-        link_indirect_jmp(env);
-    }
-
 #else
     ret = tcg_qemu_tb_exec(env, tb_ptr);
 #endif
@@ -429,9 +425,6 @@ cpu_aot_v2_exec(CPUState *cpu, const LatcAotV2Target *target, int *tb_exit)
     }
 #endif
 
-    if (env->insn_save[0]) {
-        link_indirect_jmp(env);
-    }
     cpu->can_do_io = 1;
     if (option_split_tb) {
         last_tb = (void *)(ret & ~TB_EXIT_MASK);

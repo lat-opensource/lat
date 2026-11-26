@@ -485,7 +485,7 @@ int label_dispose(TranslationBlock *tb, TRANSLATION_DATA *lat_ctx)
         int i, label_id;
 
         if (use_indirect_jmp(tb)) {
-            /* unlink indirect_jmp for signal */
+            /* Resolve the start of the indirect dispatch glue. */
             label_id = tb->jmp_indirect;
             if (label_id != TB_JMP_RESET_OFFSET_INVALID) {
                 tb->jmp_indirect = ir2_label[label_id];
@@ -2878,10 +2878,6 @@ int tr_translate_tb(struct TranslationBlock *tb)
 
 static void generate_indirect_goto(void *code_buf)
 {
-    /*
-     * WARNING!!!
-     * 如果修改该函数，需要注意 unlink_indirect_jmp 中写 nop 的位置！！！
-     */
     IR2_OPND next_x86_addr = ra_alloc_dbt_arg2();
     IR2_OPND target = ra_alloc_data();
     IR2_OPND base = ra_alloc_data();
@@ -2897,6 +2893,12 @@ static void generate_indirect_goto(void *code_buf)
     IR2_OPND jmp_cache_addr = ra_alloc_static0();
 
     IR2_OPND next_tb = V0_RENAME_OPND;
+    /* cpu_exit() sets this flag for the interrupted CPU only. */
+    la_ld_hu(next_tb, env_ir2_opnd,
+             (int)offsetof(ArchCPU, neg.icount_decr.u16.high) -
+             (int)offsetof(ArchCPU, env));
+    la_bne(next_tb, zero_ir2_opnd, label_miss);
+
     /*
      * lookup HASH_JMP_CACHE
      * Step 1: calculate HASH = (x86_addr >> 12) ^ (x86_addr & 0xfff)

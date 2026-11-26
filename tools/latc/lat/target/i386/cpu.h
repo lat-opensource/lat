@@ -1672,7 +1672,6 @@ typedef struct CPUX86State {
     unsigned nr_dies;
 #ifdef CONFIG_LATX
     ucontext_t *puc;
-    uintptr_t insn_save[2];
 #endif
 } CPUX86State;
 

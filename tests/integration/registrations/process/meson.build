@@ -125,6 +125,14 @@ if 'x86_64-linux-user' in target_dirs
     ],
   }]
   latx_integration_tests += [{
+    'name': 'test-indirect-jump-signal',
+    'runner': find_program('../../test-indirect-jump-signal.sh'),
+    'args': [
+      emulators['latx-x86_64'],
+      files('../../indirect-jump-signal.S'),
+    ],
+  }]
+  latx_integration_tests += [{
     'name': 'test-async-sigill-x86_64',
     'runner': find_program('../../test-async-sigill.py'),
     'args': [

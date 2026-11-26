@@ -509,12 +509,17 @@ static uint32_t native_indirect_exit(const aot_tb *tb, const uint8_t *code)
         return 0;
     }
     uint32_t remaining = tb->tb_cache_size - tb->jmp_indirect;
+    if (remaining <= LATX_INDIRECT_EXIT_GUARD_SIZE) {
+        return 0;
+    }
+    uint32_t site = tb->jmp_indirect + LATX_INDIRECT_EXIT_GUARD_SIZE;
+    remaining -= LATX_INDIRECT_EXIT_GUARD_SIZE;
     unsigned int words = lat_native_indirect_exit_words(
-        code + tb->jmp_indirect, remaining);
+        code + site, remaining);
     if (!words || remaining <= words * 4) {
         return 0;
     }
-    return tb->jmp_indirect + 1;
+    return site + 1;
 }
 
 static uint32_t native_conditional_exit(const aot_tb *tb,

@@ -1209,7 +1209,7 @@ static void host_signal_handler(int host_signum, siginfo_t *info,
         /* Reuse the normal signal exit path, including TU split chains. */
         rewind_if_in_safe_syscall(puc);
         qatomic_set(&ts->signal_pending, 1);
-        tb_exit_to_qemu(env, uc);
+        tb_exit_to_qemu(uc);
         cpu_exit(cpu);
         return;
     }
@@ -1361,7 +1361,7 @@ static void host_signal_handler(int host_signum, siginfo_t *info,
 
     /* interrupt the virtual CPU as soon as possible */
 #ifdef CONFIG_LATX
-    tb_exit_to_qemu(env, uc);
+    tb_exit_to_qemu(uc);
 #endif
     cpu_exit(thread_cpu);
 #if defined(CONFIG_LATX_KZT)

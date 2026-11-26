@@ -233,6 +233,16 @@
       "reason": "allocate per-thread guest address slots and a module-aware AOT v2 indirect jump cache"
     },
     {
+      "path": "lat/target/i386/latx/latx-signal.c",
+      "generated": true,
+      "reason": "share translated-code signal handling with the standalone runner"
+    },
+    {
+      "path": "lat/target/i386/latx/include/latx-signal.h",
+      "generated": true,
+      "reason": "share the translated-code signal handling interface"
+    },
+    {
       "path": "lat/include/exec/fasttb.h",
       "generated": true,
       "reason": "define generation-checked AOT v2 fast jump entries alongside the original LAT cache"

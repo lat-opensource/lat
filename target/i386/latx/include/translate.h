@@ -1537,6 +1537,9 @@ extern ADDR context_switch_native_to_bt_ret_id_0;
 extern ADDR context_switch_native_to_bt;
 extern ADDR ss_match_fail_native;
 
+/* The indirect glue starts with ld.hu and a conditional branch to miss. */
+#define LATX_INDIRECT_EXIT_GUARD_SIZE (2 * sizeof(uint32_t))
+
 /* target_latx_host()
  * ---------------------------------------
  * |  tr_disasm()
