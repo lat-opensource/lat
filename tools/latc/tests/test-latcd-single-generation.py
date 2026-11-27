@@ -178,23 +178,25 @@ def main():
         assert counters["compiled"] == counters["failed"] == 0
 
     def trusted_warm(label, enabled, hits):
-        result = run(label, [runner, guest], guest_env(
-            single, LATC_STRICT_FILE_AOT="1",
-            LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES=str(int(enabled))))
+        environment = guest_env(single, LATC_STRICT_FILE_AOT="1")
+        if enabled is not None:
+            environment["LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES"] = str(int(enabled))
+        result = run(label, [runner, guest], environment)
         assert result.stdout == jit and b"module=registered" in result.stderr
         assert b"compiler_submissions=0 compiler_submission_failures=0" in result.stderr
         reports = [line for line in result.stderr.splitlines()
                    if b"trusted native module identity hits" in line]
-        assert [int(line.split(b"count=")[-1]) for line in reports] == ([hits] if enabled else [])
+        assert [int(line.split(b"count=")[-1]) for line in reports] == (
+            [] if enabled is False else [hits])
 
     identities = single / ".native-identities"
-    trusted_warm("trusted-default-publication", True, 1)
+    trusted_warm("trusted-default-publication", None, 1)
     record, = identities.glob("*.sha256")
     record.unlink()
     identities.rmdir()
     with serve("trusted-backfill-disabled", single, LATCD_TRUSTED_CACHE_IDENTITIES="0"):
         assert assert_pair(single, has_identity=False) == published
-    trusted_warm("trusted-missing", True, 0)
+    trusted_warm("trusted-missing", None, 0)
     with serve("trusted-backfill", single):
         counters = json.loads((work / "trusted-backfill.json").read_text())
         assert counters["single_generation_complete_sources"] == 1

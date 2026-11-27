@@ -631,9 +631,9 @@ recovered from a valid persisted current after daemon restart. Set
 For a single-generation cache, `latcd --serve` records verified native
 module digests after durable publication by default, and backfills records
 during its normal startup validation. Set `LATCD_TRUSTED_CACHE_IDENTITIES=0`
-to disable recording and backfill. For a **private, trusted** cache, start the
-runner with `LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES=1` to use those records.
-The runner switch is off by default and applies only in read-only warm mode.
+to disable recording and backfill. The runner uses those records by default
+in read-only warm mode. Use a **private, trusted** cache, or set
+`LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES=0` to disable the runner's fast path.
 
 To also reuse a PE source digest, register the exact file the guest maps
 after a compatible current module exists:

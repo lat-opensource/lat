@@ -23,20 +23,23 @@ cp "$source" "$pe"
 chmod 0444 "$pe"
 
 warm()
-{
-    label=$1 enabled=$2
+(
+    label=$1
+    unset LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES
+    if [ "$#" -eq 2 ]; then
+        export LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES="$2"
+    fi
     LD_LIBRARY_PATH="$prefix/lib" LATX_AOT=0 LATX_AOT_V2=1 LATX_AOT_V2_AUTOSTART=0 \
       LATX_AOT_V2_REPORT=1 LATX_AOT_V2_SINGLE_GEN_READ_ONLY=1 \
       LATX_AOT_V2_CACHE_DIR="$cache" LATX_AOT_V2_LATCD_SOCKET="$work/absent.sock" \
-      LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES="$enabled" \
       timeout -k 2 20 "$runner" -L "$rootfs" "$launcher" "$pe" \
       >"$work/$label.stdout" 2>"$work/$label.log"
     grep -Eq "source=$digest .*module=registered aot_lookups=[1-9]" "$work/$label.log"
     cmp "$work/default.stdout" "$work/$label.stdout"
-}
+)
 
-warm default 0
-if grep -q 'trusted PE source identity hits' "$work/default.log"; then exit 1; fi
+warm default
+grep -Eq 'trusted PE source identity hits pid=[0-9]+ count=0$' "$work/default.log"
 grep -Eq 'PE identity stats pid=[0-9]+ hashes=[1-9]' "$work/default.log"
 chmod 0644 "$pe"
 if "$latcd" --register-pe-source --cache-dir "$cache" "$pe" >"$work/writable.log" 2>&1; then
@@ -53,6 +56,8 @@ test "$(cat "$record")" = "$digest"
 
 warm disabled-with-record 0
 if grep -q 'trusted PE source identity hits' "$work/disabled-with-record.log"; then exit 1; fi
+warm trusted-default-hit
+grep -Eq 'trusted PE source identity hits pid=[0-9]+ count=[1-9]' "$work/trusted-default-hit.log"
 warm trusted-hit 1
 grep -Eq 'trusted PE source identity hits pid=[0-9]+ count=[1-9]' "$work/trusted-hit.log"
 

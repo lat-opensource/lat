@@ -1071,8 +1071,9 @@ static void coverage_c_hit(CPUArchState *env)
 void latc_aot_v2_consume_environment(void)
 {
     coverage_init();
+    const char *trusted_identities = getenv("LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES");
     trusted_cache_identities = lat_aot_read_only() &&
-        g_strcmp0(getenv("LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES"), "1") == 0;
+        (!trusted_identities || !strcmp(trusted_identities, "1"));
     cached_disable_jrra_stack = getenv("LATX_AOT_V2_DISABLE_JRRA_STACK") != NULL;
     if (cached_disable_jrra_stack) {
         option_jr_ra_stack = 0;
