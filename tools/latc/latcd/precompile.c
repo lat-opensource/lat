@@ -52,6 +52,7 @@ typedef struct AnalyzeContext {
     const char *socket_path;
     int config_fd;
     LatcdPrecompileDependency *offline;
+    uint32_t offline_cfg_threads;
 } AnalyzeContext;
 
 static int fail(char *error, size_t error_size, const char *format, ...)
@@ -669,7 +670,8 @@ static void analyze_dependency(gpointer data, gpointer user_data)
 
 static int start_request_fds(const char *socket_path, uint32_t operation,
                              int source, int tbset, int config_fd,
-                             uint32_t priority, char *error, size_t error_size)
+                             uint32_t priority, uint64_t sequence,
+                             char *error, size_t error_size)
 {
     int client = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (client < 0) {
@@ -697,6 +699,7 @@ static int start_request_fds(const char *socket_path, uint32_t operation,
         .operation = operation,
         .priority = priority,
         .request_id = ((uint64_t)getpid() << 32) ^ g_get_monotonic_time(),
+        .sequence = sequence,
     };
     if (latcd_send_request_with_config(client, source, tbset, config_fd,
                                        -1, &request, error, error_size)) {
@@ -710,7 +713,7 @@ failed:
 
 static int start_request(const char *socket_path, uint32_t operation,
                          const char *source_path, const char *tbset_path,
-                         int config_fd, uint32_t priority,
+                         int config_fd, uint32_t priority, uint64_t sequence,
                          char *error, size_t error_size)
 {
     int source = open(source_path, O_RDONLY | O_CLOEXEC);
@@ -723,7 +726,7 @@ static int start_request(const char *socket_path, uint32_t operation,
         client = fail(error, error_size, "cannot open TBSET: %s", strerror(errno));
     } else {
         client = start_request_fds(socket_path, operation, source, tbset,
-                                   config_fd, priority, error, error_size);
+                                   config_fd, priority, sequence, error, error_size);
     }
     close(source);
     if (tbset >= 0) close(tbset);
@@ -737,7 +740,7 @@ static int send_request(const char *socket_path, uint32_t operation,
                         size_t error_size)
 {
     int client = start_request(socket_path, operation, source_path, tbset_path,
-                               config_fd, priority, error, error_size);
+                               config_fd, priority, 0, error, error_size);
     if (client < 0) return -1;
     int result = latcd_receive_response(client, response, error, error_size);
     close(client);
@@ -749,7 +752,8 @@ static bool analyze_offline(const AnalyzeContext *context,
 {
     char error[256];
     int client = start_request(context->socket_path, LATCD_OP_PREPARE_OFFLINE_PLAN,
-        dependency->host_path, NULL, context->config_fd, 0, error, sizeof(error));
+        dependency->host_path, NULL, context->config_fd, 0,
+        context->offline_cfg_threads, error, sizeof(error));
     if (client < 0) return false;
     struct timeval timeout = {.tv_sec = 200};
     LatcdResponseV2 reply;
@@ -778,7 +782,7 @@ static int submit_offline(const char *socket_path, LatcdPrecompileDependency *de
     int source = open(dependency->host_path, O_RDONLY | O_CLOEXEC);
     if (source < 0) return fail(error, error_size, "cannot open offline source: %s", strerror(errno));
     int client = start_request_fds(socket_path, LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS,
-        source, dependency->offline_tbset, config_fd, priority, error, error_size);
+        source, dependency->offline_tbset, config_fd, priority, 0, error, error_size);
     close(source);
     if (client < 0) return -1;
     int result = latcd_receive_response(client, response, error, error_size);
@@ -828,7 +832,7 @@ static void release_pending_group(const char *socket_path, GArray *pending)
         } while (n < 0 && errno == EINTR);
         if (n == (ssize_t)size && !fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE)) {
             peer = start_request_fds(socket_path, LATCD_OP_READY_STATIC_GROUP,
-                fd, -1, -1, LATCD_PRIORITY_LIBRARY, error, sizeof(error));
+                fd, -1, -1, LATCD_PRIORITY_LIBRARY, 0, error, sizeof(error));
         }
         close(fd);
     }
@@ -858,7 +862,7 @@ static int drain_precompile(const char *socket_path, GArray *pending,
         PrecompilePending *entry = &g_array_index(pending, PrecompilePending, i);
         if (entry->client < 0) {
             entry->client = start_request(socket_path, LATCD_OP_FLUSH_SOURCE,
-                entry->dependency->host_path, NULL, -1, LATCD_PRIORITY_LIBRARY,
+                entry->dependency->host_path, NULL, -1, LATCD_PRIORITY_LIBRARY, 0,
                 error, sizeof(error));
             if (entry->client < 0) {
                 selected = i;
@@ -993,8 +997,15 @@ static int run_precompile(const char *socket_path, const char *rootfs,
             }
         }
     }
+    uint32_t analyze_jobs = jobs;
+    if (context.offline && jobs >= LATCD_OFFLINE_CFG_MAX_THREADS &&
+        sysconf(_SC_NPROCESSORS_ONLN) >= LATCD_OFFLINE_CFG_MAX_THREADS) {
+        context.offline_cfg_threads = LATCD_OFFLINE_CFG_MAX_THREADS;
+        /* The selected task waits on the daemon instead of using its slot. */
+        analyze_jobs -= context.offline_cfg_threads - 1;
+    }
     GThreadPool *pool = g_thread_pool_new(analyze_dependency, &context,
-                                           jobs, FALSE, &gerror);
+                                           analyze_jobs, FALSE, &gerror);
     if (!pool) {
         fprintf(stderr, "latcd: cannot create analysis workers: %s\n",
                 gerror ? gerror->message : "unknown error");

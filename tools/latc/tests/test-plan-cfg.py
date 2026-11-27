@@ -77,6 +77,7 @@ def check_offline_worker(latc, guest, probe, root, config, config_env, raw_data)
              '--translation-config', config], config_env)
     for mode, expected in (
         ('grant', None),
+        ('parallel', None),
         ('cancel', b'cancelled before release'),
         ('invalid', b'cancelled before release'),
         ('timeout', b'gate timed out'),
@@ -94,6 +95,10 @@ def check_offline_worker(latc, guest, probe, root, config, config_env, raw_data)
         args = [latc, 'plan-offline-tbset', source, canon, plan, raw,
                 '--translation-config', config, '--gate-timeout-ms',
                 500 if mode == 'timeout' else 10000]
+        if mode == 'parallel':
+            assert run(args + ['--cfg-workers', '5'], config_env).returncode == 2
+            assert not raw.exists() and not plan.exists()
+            args += ['--cfg-workers', '4']
         with subprocess.Popen([str(arg) for arg in args], env=config_env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as proc:

@@ -75,6 +75,7 @@ enum LatcdOperation {
 
 #define LATCD_MAX_STATIC_GROUP 32u
 #define LATCD_COLD_PATH_BYTES 65536u
+#define LATCD_OFFLINE_CFG_MAX_THREADS 4u
 
 typedef struct LatcdStaticGroupEntry {
     char source_sha256[64];
@@ -99,6 +100,7 @@ typedef struct LatcdRequestV2 {
     uint32_t operation;
     uint32_t priority;
     uint64_t request_id;
+    /* PREPARE_OFFLINE_PLAN uses this for the CFG budget; zero means serial. */
     uint64_t sequence;
 } LatcdRequestV2;
 

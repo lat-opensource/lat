@@ -155,6 +155,7 @@ typedef struct StaticPlanInput {
     const uint8_t *config_digest;
     int timeout_ms;
     uint64_t sequence;
+    unsigned cfg_workers;
 } StaticPlanInput;
 
 static int write_plan_static_tbset(const char *path, const char *source,
@@ -282,7 +283,9 @@ static int tbplan_write(const char *source, const char *input, const char *direc
         if (latc_plan_cfg_config_digest(config_path, cfg_identity.translation_config,
                                         error, error_size)) goto out;
     }
-    if (cfg_analyze_elf(source, &options, &program, error, error_size)) goto out;
+    CfgAnalyzeOptions cfg_options = options;
+    if (generated && generated->raw_output) cfg_options.root_workers = generated->cfg_workers;
+    if (cfg_analyze_elf(source, &cfg_options, &program, error, error_size)) goto out;
     gint64 cfg_us = latc_cfg_timing_elapsed(cfg_start);
     if (generated) {
         if (generated->raw_output) {
@@ -514,10 +517,12 @@ int latc_tbplan_write_offline(const char *source, const char *input,
                                const char *directory, const char *raw_output,
                                size_t batch_size, size_t work_budget,
                                const char *config_path, const uint8_t config_digest[32],
-                               int timeout_ms, char *error, size_t error_size)
+                               int timeout_ms, unsigned cfg_workers,
+                               char *error, size_t error_size)
 {
     StaticPlanInput gate = {
         .raw_output = raw_output, .config_digest = config_digest, .timeout_ms = timeout_ms,
+        .cfg_workers = cfg_workers,
     };
     return tbplan_write(source, input, directory, false, batch_size,
                          work_budget, config_path, &gate, error, error_size);

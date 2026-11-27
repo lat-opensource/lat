@@ -16,7 +16,8 @@ int latc_tbplan_write_offline(const char *source, const char *input,
                                const char *directory, const char *raw_output,
                                size_t batch_size, size_t work_budget,
                                const char *config_path, const uint8_t config_digest[32],
-                               int timeout_ms, char *error, size_t error_size);
+                               int timeout_ms, unsigned cfg_workers,
+                               char *error, size_t error_size);
 int latc_tbplan_write_source(const char *source, const char *input,
                             const char *directory, size_t batch_size,
                             size_t work_budget, const char *config_path,

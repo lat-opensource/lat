@@ -18,6 +18,7 @@
 #include "latc-build-id.h"
 #include "lat-translation-config.h"
 #include "pe-image.h"
+#include "latcd-protocol.h"
 
 #include <errno.h>
 #include <elf.h>
@@ -69,7 +70,7 @@ static void usage(const char *name)
                     " [--translation-config FILE]\n", name);
     fprintf(stderr, "  %s plan-offline-tbset X86_ELF TBSET DIRECTORY RAW_TBSET"
                     " --translation-config FILE --gate-timeout-ms N"
-                    " [--batch-size N] [--work-budget N]\n", name);
+                    " [--cfg-workers N] [--batch-size N] [--work-budget N]\n", name);
     fprintf(stderr, "  %s plan-source-tbset X86_ELF TBSET DIRECTORY"
                     " --translation-config FILE --sequence N"
                     " [--batch-size N] [--work-budget N]\n", name);
@@ -669,6 +670,7 @@ int main(int argc, char **argv)
         const char *config_path = NULL;
         size_t batch = 65536, work = 20000;
         int gate_timeout_ms = 0;
+        unsigned cfg_workers = 0;
         uint64_t sequence = 0;
         for (int i = option_start; i < argc; i++) {
             if (!offline_plan && !source_plan && !strcmp(argv[i], "--static")) static_input = true;
@@ -682,6 +684,16 @@ int main(int argc, char **argv)
                 long value = strtol(text, &end, 10);
                 if (errno || *end || value <= 0 || value > INT_MAX) return 2;
                 gate_timeout_ms = value;
+            } else if (offline_plan && !strcmp(argv[i], "--cfg-workers") &&
+                       i + 1 < argc && !cfg_workers) {
+                const char *text = argv[++i];
+                char *end;
+                errno = 0;
+                unsigned long value = strtoul(text, &end, 10);
+                if (errno || !g_ascii_isdigit(*text) || *end || !value ||
+                    value > LATCD_OFFLINE_CFG_MAX_THREADS)
+                    return 2;
+                cfg_workers = value;
             } else if (source_plan && !strcmp(argv[i], "--sequence") &&
                        i + 1 < argc && !sequence) {
                 const char *text = argv[++i];
@@ -712,7 +724,8 @@ int main(int argc, char **argv)
             result = read_static_tbset_config(config_path, config_digest, error, sizeof(error));
             if (!result && offline_plan)
                 result = latc_tbplan_write_offline(argv[2], argv[3], argv[4], argv[5],
-                    batch, work, config_path, config_digest, gate_timeout_ms, error, sizeof(error));
+                    batch, work, config_path, config_digest, gate_timeout_ms, cfg_workers,
+                    error, sizeof(error));
             else if (!result)
                 result = latc_tbplan_write_source(argv[2], argv[3], argv[4], batch,
                     work, config_path, config_digest, sequence, error, sizeof(error));

@@ -290,6 +290,9 @@ def check_offline_plan(prefix, guest, work):
     sibling.write_bytes(guest.read_bytes())
     manifest = work / 'roots'
     manifest.write_text('/app\n/sibling\n')
+    sibling_manifest = work / 'sibling-root'
+    sibling_manifest.write_text('/sibling\n')
+    online = os.sysconf('SC_NPROCESSORS_ONLN')
     latc, latcd, runner = (prefix / 'bin' / n for n in ('latc', 'latcd', 'latx-x86_64'))
     runtime = prefix / 'lib'
     env = {**os.environ, 'LD_LIBRARY_PATH': str(runtime), 'TMPDIR': str(work),
@@ -306,7 +309,8 @@ def check_offline_plan(prefix, guest, work):
                    env=env, check=True, stdout=subprocess.PIPE, timeout=20)
     source_sha = file_hash(app.read_bytes()).hex()
     disabled = ('daemon-disabled', 'client-disabled', 'artifact-disabled', 'artifact-default-disabled')
-    for mode in ('sibling-fail', 'success', 'worker-timeout', 'worker-crash',
+    parallel_modes = ('parallel', 'parallel-failure', 'parallel-reservation')
+    for mode in ('sibling-fail', 'success', *parallel_modes, 'worker-timeout', 'worker-crash',
                  'queue-retry', 'client-exit', 'shutdown', *disabled):
         test = work / mode
         test.mkdir()
@@ -318,8 +322,21 @@ real, mode = {str(latc)!r}, {mode!r}
 pidfile = pathlib.Path({str(test / 'pid')!r})
 if args[0] == 'plan-offline-tbset':
     pidfile.write_text(str(os.getpid()))
+    workers = args[args.index('--cfg-workers') + 1] if '--cfg-workers' in args else '1'
+    (pidfile.parent / 'cfg-workers').write_text(workers)
+    if mode == 'parallel-failure':
+        sys.exit(7)
+    if mode == 'parallel-reservation':
+        deadline = time.monotonic() + 20
+        while not (pidfile.parent / 'release-cfg').exists():
+            if time.monotonic() >= deadline:
+                sys.exit(8)
+            time.sleep(0.02)
     if mode == 'worker-timeout':
-        args[-1] = '150'
+        args[args.index('--gate-timeout-ms') + 1] = '150'
+if args[0] == 'emit-static-tbset' and pathlib.Path(args[1]).name == 'app':
+    if mode == 'parallel-failure':
+        assert not list((pidfile.parent / 'cache' / '.tmp').glob('offline-*'))
 if args[0] == 'emit-static-tbset' and pathlib.Path(args[1]).name == 'sibling':
     if mode == 'sibling-fail':
         assert pidfile.exists()
@@ -357,7 +374,7 @@ os.execv(real, [real] + args)
                 wait_for(socket_path.is_socket, timeout=10)
                 cmd = [latcd, '--precompile-manifest', '--socket', socket_path,
                        '--x86-rootfs', rootfs, '--latc', wrapper, '--jobs',
-                       '2' if mode == 'queue-retry' else '1',
+                       '4' if mode in parallel_modes else '2' if mode == 'queue-retry' else '1',
                        '--translation-config', config, manifest]
                 if mode in ('client-exit', 'shutdown'):
                     client = subprocess.Popen(cmd, env=client_env, start_new_session=True)
@@ -376,7 +393,37 @@ os.execv(real, [real] + args)
                     assert read_stats(stats)['queued'] == 0
                     assert not list(cache.glob('*.current'))
                     continue
-                result = subprocess.run(cmd, env=client_env, capture_output=True, timeout=40)
+                if mode == 'parallel-reservation' and online >= 4:
+                    with subprocess.Popen(cmd, env=client_env, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE) as client:
+                        try:
+                            wait_for((test / 'cfg-workers').is_file, timeout=10)
+                            sibling_env = {**client_env, 'LATCD_OFFLINE_CFG_REUSE': '0'}
+                            sibling_cmd = cmd[:-1] + [sibling_manifest]
+                            with subprocess.Popen(sibling_cmd, env=sibling_env,
+                                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as peer:
+                                try:
+                                    if online > 4:
+                                        stdout, stderr = peer.communicate(timeout=15)
+                                        assert peer.returncode == 0 and b'compiled=1' in stdout, stderr
+                                        assert f'running_threads=4 online={online} compiler_threads={min(8, online - 4)}' in log_path.read_text()
+                                    else:
+                                        wait_for(lambda: read_stats(stats).get('queued') == 1, timeout=10)
+                                        assert 'timing scheduler decision' not in log_path.read_text()
+                                finally:
+                                    (test / 'release-cfg').touch()
+                                if online == 4:
+                                    stdout, stderr = peer.communicate(timeout=15)
+                                    assert peer.returncode == 0 and b'compiled=1' in stdout, stderr
+                            stdout, stderr = client.communicate(timeout=40)
+                            result = subprocess.CompletedProcess(cmd, client.returncode, stdout, stderr)
+                        finally:
+                            if client.poll() is None:
+                                client.kill()
+                else:
+                    if mode == 'parallel-reservation':
+                        (test / 'release-cfg').touch()
+                    result = subprocess.run(cmd, env=client_env, capture_output=True, timeout=40)
                 (test / 'batch.log').write_bytes(result.stdout + result.stderr)
                 assert result.returncode == (1 if mode == 'sibling-fail' else 0), result.stderr
                 if mode in disabled:
@@ -385,6 +432,9 @@ os.execv(real, [real] + args)
                     pid = int((test / 'pid').read_text())
                     wait_for(lambda: not list((cache / '.tmp').glob('offline-*')) and
                              not Path(f'/proc/{pid}').exists(), timeout=5)
+                    workers = int((test / 'cfg-workers').read_text())
+                    expected_workers = 4 if mode in parallel_modes and online >= 4 else 1
+                    assert workers == expected_workers, (mode, workers)
                 counters = read_stats(stats)
                 log_text = log_path.read_text()
                 reused = 'latc: using offline plan source=' + source_sha
@@ -397,11 +447,11 @@ os.execv(real, [real] + args)
                     assert counters['compiled'] == 2 and not counters['failed'], counters
                     assert len(list(cache.glob('*.current'))) == len(list(cache.glob('*.so'))) == 2
                     assert not list(cache.glob('*.tbset')) and not list(cache.glob('*.native*'))
-                    count = 1 if mode in ('success', 'queue-retry') else 0
+                    count = 1 if mode in ('success', 'parallel', 'parallel-reservation', 'queue-retry') else 0
                     assert log_text.count(reused) == count, log_text
                     if mode == 'queue-retry':
                         assert counters['queue_full'] > 0, counters
-                    if mode == 'success':
+                    if mode in ('success', 'parallel'):
                         assert log_text.count(f'cfg_analysis source={source_sha} mode=full') == 1, log_text
                         warm = subprocess.run(cmd, env=env, capture_output=True, timeout=40)
                         assert warm.returncode == 0 and b'cache_hits=2' in warm.stdout, warm.stderr
@@ -411,8 +461,8 @@ os.execv(real, [real] + args)
                 if daemon.poll() is None:
                     daemon.terminate()
                 assert daemon.wait(timeout=20) == 0
-    print('test-latcd-offline-plan: PASS default reuse, opt-outs, zero submit, timeout, '
-          'crash, cache hit, queue retry, client exit and shutdown')
+    print('test-latcd-offline-plan: PASS serial/parallel reuse, reservation, fallback, opt-outs, '
+          'zero submit, timeout, crash, cache hit, queue retry, client exit and shutdown')
 
 
 def main():

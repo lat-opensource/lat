@@ -669,9 +669,14 @@ the default file-only cold run described below.
 
 Configured `latcd --precompile-manifest` defaults to reusing the largest root's
 offline discovery CFG for shard planning on a single-generation, flush-only
-daemon. The daemon holds at most one preparation; submission still begins
-only after every ELF has been analyzed. Exact planning and disabled plan CFG
-output use the ordinary path. Set `LATCD_OFFLINE_CFG_REUSE=0` on the daemon or
+daemon. With `--jobs` and online CPU count both at least four, the client
+reserves up to four of its analysis slots for that root's pre-submission CFG
+scan. The daemon may reduce this budget to fit concurrent compiler jobs.
+A smaller client budget still uses serial CFG reuse. The daemon holds at
+most one preparation; submission still begins only after every ELF has
+been analyzed. Subsequent closure and translation budgets are unchanged.
+Exact planning and disabled plan CFG output use the ordinary path.
+Set `LATCD_OFFLINE_CFG_REUSE=0` on the daemon or
 manifest client to disable this optimization.
 
 Both policies use same-job base CFG reuse by default when compiling a planned

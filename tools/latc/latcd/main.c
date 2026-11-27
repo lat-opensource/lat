@@ -218,6 +218,7 @@ typedef struct LatcdOfflinePlan {
     uint8_t source[32];
     uint8_t config[32];
     _Atomic bool *reserved;
+    struct LatcdService *preparing;
 } LatcdOfflinePlan;
 
 typedef struct LatcdSourcePlan {
@@ -370,6 +371,7 @@ typedef struct LatcdService {
     uint64_t single_generation_ignored_keys;
     bool single_generation;
     _Atomic bool offline_busy;
+    uint32_t offline_cfg_threads;
     LatcdOfflinePlan *offline_plan;
     uint32_t exclusive_worker;
 } LatcdService;
@@ -399,6 +401,7 @@ typedef struct LatcdPrecompileRequest {
     int source_fd;
     int config_fd;
     uint64_t request_id;
+    uint32_t offline_cfg_threads;
 } LatcdPrecompileRequest;
 
 static volatile sig_atomic_t stop_requested;
@@ -4163,6 +4166,12 @@ static void offline_remove_directory(const char *path)
     rmdir(path);
 }
 
+static void offline_release_cfg_locked(LatcdService *service)
+{
+    service->offline_cfg_threads = 0;
+    pthread_cond_broadcast(&service->ready);
+}
+
 static void offline_plan_free(LatcdOfflinePlan *plan)
 {
     if (!plan) return;
@@ -4175,6 +4184,11 @@ static void offline_plan_free(LatcdOfflinePlan *plan)
     }
     if (plan->client >= 0) close(plan->client);
     offline_remove_directory(plan->directory);
+    if (plan->preparing) {
+        pthread_mutex_lock(&plan->preparing->lock);
+        offline_release_cfg_locked(plan->preparing);
+        pthread_mutex_unlock(&plan->preparing->lock);
+    }
     atomic_store(plan->reserved, false);
     g_free(plan->directory);
     g_free(plan->output);
@@ -5436,7 +5450,7 @@ static void ready_peer_summary_locked(LatcdService *service,
 
 static uint32_t running_compiler_threads_locked(LatcdService *service)
 {
-    uint32_t threads = 0;
+    uint32_t threads = service->offline_cfg_threads;
     GHashTableIter iterator;
     gpointer value;
     g_hash_table_iter_init(&iterator, service->active);
@@ -8198,8 +8212,8 @@ static bool offline_enabled(const LatcdConfig *config)
 }
 
 static int offline_spawn(LatcdOfflinePlan *plan, const LatcdConfig *config,
-                          const char *source, const char *effective, char *line,
-                          size_t size)
+                          const char *source, const char *effective,
+                          uint32_t cfg_threads, char *line, size_t size)
 {
     const char *batch = getenv("LATC_TBPLAN_BATCH_SIZE");
     const char *selection = getenv("LATC_TBSET_SELECTION");
@@ -8215,10 +8229,13 @@ static int offline_spawn(LatcdOfflinePlan *plan, const LatcdConfig *config,
     unsigned env_count = 8;
     if (getenv("LATCD_COMPILE_TIMING")) env[env_count++] = "LATC_COMPILE_TIMING=1";
     if (getenv("LATC_TBSET_EXPAND_FUNCTIONS")) env[env_count++] = "LATC_TBSET_EXPAND_FUNCTIONS=1";
+    char cfg_budget[16];
+    snprintf(cfg_budget, sizeof(cfg_budget), "%u", cfg_threads);
     const char *argv[] = {config->compiler, "plan-offline-tbset", source,
         plan->canonical, plan->output, plan->raw, "--translation-config", effective,
         "--batch-size", batch ? batch : "262144", "--gate-timeout-ms",
-        G_STRINGIFY(LATCD_OFFLINE_GATE_MS), NULL};
+        G_STRINGIFY(LATCD_OFFLINE_GATE_MS), cfg_threads > 1 ? "--cfg-workers" : NULL,
+        cfg_budget, NULL};
     int gate[2], ready[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, gate)) return -1;
     if (pipe2(ready, O_CLOEXEC)) {
@@ -8271,6 +8288,7 @@ static void offline_prepare_worker(gpointer data, gpointer user_data)
     plan->gate = -1;
     plan->client = work->client_fd;
     plan->reserved = &service->offline_busy;
+    plan->preparing = service;
     LatcdResponseV2 response;
     response_init(&response, work->request_id);
     LatcdEffectiveConfig effective = {0};
@@ -8297,7 +8315,11 @@ static void offline_prepare_worker(gpointer data, gpointer user_data)
     plan->canonical = g_build_filename(plan->directory, "canonical.tbset", NULL);
     plan->output = g_build_filename(plan->directory, "plan", NULL);
     char ready[128];
-    if (offline_spawn(plan, config, source, config_path, ready, sizeof(ready))) goto done;
+    if (compile_timing_enabled()) {
+        fprintf(stderr, "latcd: timing offline CFG threads=%u\n", work->offline_cfg_threads);
+    }
+    if (offline_spawn(plan, config, source, config_path, work->offline_cfg_threads,
+                      ready, sizeof(ready))) goto done;
     const char *prefix = "static_tb_keys=";
     if (!g_str_has_prefix(ready, prefix)) goto done;
     char *end;
@@ -8312,6 +8334,9 @@ static void offline_prepare_worker(gpointer data, gpointer user_data)
     g_strchomp(ready);
     g_strlcpy(response.message, ready, sizeof(response.message));
     pthread_mutex_lock(&service->lock);
+    /* The child is parked until its admitted job takes the CFG. */
+    offline_release_cfg_locked(service);
+    plan->preparing = NULL;
     if (!latcd_send_response_fd(plan->client, &response, raw, NULL, 0)) {
         service->offline_plan = plan;
         plan = NULL;
@@ -8319,11 +8344,18 @@ static void offline_prepare_worker(gpointer data, gpointer user_data)
     pthread_mutex_unlock(&service->lock);
 done:
     if (raw >= 0) close(raw);
+    int failed_client = -1;
     if (plan && response.status != LATCD_STATUS_OK) {
         if (!response.message[0]) g_strlcpy(response.message, "offline discovery unavailable", sizeof(response.message));
-        latcd_send_response(plan->client, &response, NULL, 0);
+        failed_client = plan->client;
+        plan->client = -1;
     }
+    /* Do not let the client start fallback work until the reservation is free. */
     offline_plan_free(plan);
+    if (failed_client >= 0) {
+        latcd_send_response(failed_client, &response, NULL, 0);
+        close(failed_client);
+    }
     g_clear_pointer(&effective.bytes, g_bytes_unref);
     close(work->source_fd);
     close(work->config_fd);
@@ -8988,16 +9020,31 @@ static int run_service(const LatcdConfig *config)
                 g_strlcpy(response.message, "offline preparation slot unavailable",
                           sizeof(response.message));
             } else {
-                LatcdPrecompileRequest *work = g_new(LatcdPrecompileRequest, 1);
-                *work = (LatcdPrecompileRequest) {config, &service, client, source,
-                                                 effective, request.request_id};
-                if (g_thread_pool_push(offline_pool, work, NULL)) {
-                    handed_off = true;
-                } else {
-                    atomic_store(&service.offline_busy, false);
-                    g_free(work);
-                    response.status = LATCD_STATUS_QUEUE_FULL;
+                pthread_mutex_lock(&service.lock);
+                uint32_t online = online_cpu_count();
+                uint32_t running = running_compiler_threads_locked(&service);
+                uint32_t reserved = running < online ?
+                    MIN(online - running, CLAMP(request.sequence, UINT64_C(1),
+                                                 LATCD_OFFLINE_CFG_MAX_THREADS)) : 0;
+                service.offline_cfg_threads = reserved;
+                if (reserved) {
+                    LatcdPrecompileRequest *work = g_new(LatcdPrecompileRequest, 1);
+                    *work = (LatcdPrecompileRequest) {
+                        .config = config, .service = &service, .client_fd = client,
+                        .source_fd = source, .config_fd = effective,
+                        .request_id = request.request_id, .offline_cfg_threads = reserved,
+                    };
+                    handed_off = g_thread_pool_push(offline_pool, work, NULL);
+                    if (!handed_off) g_free(work);
                 }
+                if (!handed_off) {
+                    offline_release_cfg_locked(&service);
+                    atomic_store(&service.offline_busy, false);
+                    response.status = LATCD_STATUS_QUEUE_FULL;
+                    g_strlcpy(response.message, "offline preparation budget unavailable",
+                              sizeof(response.message));
+                }
+                pthread_mutex_unlock(&service.lock);
             }
         } else if (request.operation == LATCD_OP_READY_STATIC_GROUP) {
             response_init(&response, request.request_id);
