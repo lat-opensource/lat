@@ -204,7 +204,8 @@ static int module_tb_key_compare(const LatAotTbV2 *a, const LatAotTbV2 *b)
 /* Aggregate module coverage is not a bounded compiler request. Keep the
  * validated sorted table mapped instead of exporting every key to a TB set. */
 static int module_tb_view_init(GMappedFile *mapping, LatAotModuleInfoV2 *info,
-                               ModuleTbView *view, char *error, size_t error_size)
+                               ModuleTbView *view, bool check_order,
+                               char *error, size_t error_size)
 {
     memset(view, 0, sizeof(*view));
     if (!mapping) {
@@ -231,7 +232,7 @@ static int module_tb_view_init(GMappedFile *mapping, LatAotModuleInfoV2 *info,
             sizeof(LatAotTbV2)),
     };
     LatAotTbV2 previous = {0};
-    for (size_t i = 0; i < view->count; i++) {
+    for (size_t i = 0; check_order && i < view->count; i++) {
         LatAotTbV2 tb;
         module_tb_at(view, i, &tb);
         if (tb.flags != (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL) ||
@@ -252,7 +253,7 @@ static int module_tb_view_open(const char *path, LatAotModuleInfoV2 *info,
                                ModuleTbView *view, char *error, size_t error_size)
 {
     return module_tb_view_init(module_map(path, error, error_size),
-                               info, view, error, error_size);
+                               info, view, true, error, error_size);
 }
 
 static const Elf64_Shdr *metadata_section(const unsigned char *file, size_t size,
@@ -288,13 +289,15 @@ static int inspect_single_fd(
     char *error, size_t error_size)
 {
     if (!expected || (!module_sha256 && !actual_sha256) || !config_sha256 ||
-        !sequence || !info || !published) {
+        !sequence || !info) {
         return fail(error, error_size, "invalid single-generation module arguments");
     }
-    *published = (LatTbKeySet){0};
+    if (published) {
+        *published = (LatTbKeySet){0};
+    }
     ModuleTbView actual;
     if (module_tb_view_init(module_map_fd(fd, error, error_size), info, &actual,
-                            error, error_size)) {
+                            false, error, error_size)) {
         return -1;
     }
     int result = -1;
@@ -347,40 +350,58 @@ static int inspect_single_fd(
         goto out;
     }
     const unsigned char *records = file + request->sh_offset + sizeof(keys);
-    size_t j = 0;
-    uint64_t previous = 0;
-    for (size_t i = 0; i < keys.record_count; i++) {
-        LatTbKey key;
-        memcpy(&key, records + i * sizeof(key), sizeof(key));
-        if (key.reserved || key.flags != (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL) ||
-            (i && key.guest_rva <= previous)) {
+    size_t matched = 0;
+    const uint32_t flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL;
+    LatTbKey key;
+    LatAotTbV2 previous_tb = {0};
+    if (keys.record_count) {
+        memcpy(&key, records, sizeof(key));
+    }
+    for (size_t i = 0; i < actual.count; i++) {
+        LatAotTbV2 tb;
+        module_tb_at(&actual, i, &tb);
+        if (tb.flags != flags || (i && tb.guest_rva <= previous_tb.guest_rva)) {
+            fail(error, error_size, "AOT TB key %zu is invalid or unordered", i);
+            goto out;
+        }
+        previous_tb = tb;
+        if (matched == keys.record_count || tb.guest_rva < key.guest_rva) {
+            continue;
+        }
+        if (key.reserved || key.flags != flags) {
             fail(error, error_size, "single-generation request keys are invalid or unordered");
             goto out;
         }
-        LatAotTbV2 tb = {0};
-        while (j < actual.count) {
-            module_tb_at(&actual, j, &tb);
-            if (tb.guest_rva >= key.guest_rva) break;
-            j++;
-        }
-        if (j == actual.count || tb.guest_rva != key.guest_rva ||
-            !tb.host_size || tb.host_offset >= info->text_size ||
+        if (tb.guest_rva != key.guest_rva || !tb.host_size ||
+            tb.host_offset >= info->text_size ||
             tb.host_size > info->text_size - tb.host_offset) {
             fail(error, error_size, "single-generation requested TB is absent from module");
             goto out;
         }
-        previous = key.guest_rva;
+        if (++matched < keys.record_count) {
+            memcpy(&key, records + matched * sizeof(key), sizeof(key));
+            if (key.guest_rva <= tb.guest_rva) {
+                fail(error, error_size, "single-generation request keys are invalid or unordered");
+                goto out;
+            }
+        }
     }
-    published->keys = keys.record_count ? g_try_new(LatTbKey, keys.record_count) : NULL;
-    if (keys.record_count && !published->keys) {
-        fail(error, error_size, "cannot allocate published request keys");
+    if (matched != keys.record_count) {
+        fail(error, error_size, "single-generation requested TB is absent from module");
         goto out;
     }
-    published->count = keys.record_count;
-    published->sequence = sequence;
-    memcpy(published->source_sha256, keys.source_sha256, 32);
-    if (published->count) {
-        memcpy(published->keys, records, published->count * sizeof(*published->keys));
+    if (published) {
+        published->keys = keys.record_count ? g_try_new(LatTbKey, keys.record_count) : NULL;
+        if (keys.record_count && !published->keys) {
+            fail(error, error_size, "cannot allocate published request keys");
+            goto out;
+        }
+        published->count = keys.record_count;
+        published->sequence = sequence;
+        memcpy(published->source_sha256, keys.source_sha256, 32);
+        if (published->count) {
+            memcpy(published->keys, records, published->count * sizeof(*published->keys));
+        }
     }
     if (actual_sha256) memcpy(actual_sha256, verified_sha256, sizeof(digest));
     result = 0;

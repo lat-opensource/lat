@@ -135,16 +135,19 @@ static void test_single_module(const char *directory)
     uint8_t config[32];
     memset(config, 0x53, sizeof(config));
     memcpy(data + 0xe00, config, sizeof(config));
-    for (unsigned i = 0; i < 6; i++) {
+    LatAotTbV2 *module_tbs = (void *)(data + 0xc00);
+    for (unsigned i = 0; i < 7; i++) {
         request->sequence = i == 2 ? 24 : 23;
         key->guest_rva = i == 3 ? 0x210 : 0x200;
         key->reserved = i == 4;
-        if (i == 5) config[0] ^= 1;
-        uint8_t digest[32];
+        config[0] = i == 5 ? 0x52 : 0x53;
+        module_tbs[2].guest_rva = i == 6 ? 0x200 : 0x300;
+        uint8_t digest[32], verified[32];
         gsize length = sizeof(digest);
         g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
         g_checksum_update(sum, (const unsigned char *)data, size);
         g_checksum_get_digest(sum, digest, &length);
+        memcpy(verified, digest, sizeof(verified));
         if (i == 1) digest[0] ^= 1;
 
         g_assert_true(g_file_set_contents(path, data, size, NULL));
@@ -169,6 +172,11 @@ static void test_single_module(const char *directory)
             g_assert_null(keys.keys);
         }
         lat_tb_key_set_destroy(&keys);
+        g_assert_cmpint(lat_aot_v2_module_inspect_single_fd(
+            fd, &expected, digest, config, 23, &info, NULL, error, sizeof(error)), ==, result);
+        g_assert_cmpint(lat_aot_v2_module_inspect_single_preverified_fd(
+            fd, &expected, digest, verified, config, 23, &info, NULL, error,
+            sizeof(error)), ==, result);
         close(fd);
     }
 }

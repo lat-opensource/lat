@@ -13,6 +13,7 @@
 #include "jrra.h"
 #include "tcg/tcg.h"
 #include "latc-aot-v2-runner.h"
+#include "auto-config.h"
 #if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
 #include "pe-image.h"
 #endif
@@ -61,6 +62,7 @@ static uint32_t stat_runtime_first_cflags;
 static bool strict_aot;
 static bool strict_program_aot;
 static bool strict_file_aot;
+static bool generated_tb_diagnostics;
 static char *stats_output_pattern;
 
 static bool stat_pretranslation_disabled;
@@ -282,9 +284,15 @@ void latc_bundle_note_tb_attempt(uint64_t guest_pc, uint32_t cflags)
 
 void latc_bundle_note_tb_generated(uint64_t guest_pc, uint32_t cflags)
 {
+    latc_aot_v2_trace_jit_generated(guest_pc, cflags);
+    /* Read-only warm runs cannot submit keys from the generated TB. */
+    if (lat_aot_read_only() && !generated_tb_diagnostics &&
+        !strict_aot && !strict_program_aot && !strict_file_aot &&
+        !runtime_stats_enabled()) {
+        return;
+    }
     bool program_pc = program_address(guest_pc);
     bool file_pc = latc_aot_v2_is_file_pc(guest_pc);
-    latc_aot_v2_trace_jit_generated(guest_pc, cflags);
     if (file_pc && getenv("LATC_TRACE_GENERATED_KEY")) {
         fprintf(stderr,
                 "latx: generated file TB pc=0x%llx pid=%d cflags=0x%x\n",
@@ -1083,6 +1091,10 @@ static int inject_guest_arg(int *argc, char ***argv, char *guest_path)
 
 int latc_bundle_inject_argv(int *argc, char ***argv)
 {
+    generated_tb_diagnostics = getenv("LATC_TRACE_GENERATED_KEY") ||
+        getenv("LATC_TRACE_TB_PC") || getenv("LATC_TRACE_KEY") ||
+        getenv("LATX_AOT_V2_TRACE_MISSES") || getenv("LATX_AOT_V2_TRACK_MISSES") ||
+        getenv("LATX_AOT_V2_TRACE_PE_COLLECT");
     strict_aot = getenv("LATC_STRICT_AOT") != NULL;
     strict_program_aot = getenv("LATC_STRICT_PROGRAM_AOT") != NULL;
     strict_file_aot = getenv("LATC_STRICT_FILE_AOT") != NULL;

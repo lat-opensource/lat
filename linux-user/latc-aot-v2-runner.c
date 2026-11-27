@@ -904,6 +904,7 @@ static const char *cached_trace_wine_dispatcher;
 static const char *cached_disabled_exec_source;
 static const char *cached_exec_source_only;
 static bool cached_disable_exec;
+static const char *cached_pe_manifest;
 static bool cached_trace_jit_generated;
 static bool cached_disable_jrra_stack;
 static bool cached_trace_lookup;
@@ -1099,6 +1100,7 @@ void latc_aot_v2_consume_environment(void)
     cached_disabled_exec_source = getenv("LATX_AOT_V2_DISABLE_EXEC_SOURCE");
     cached_exec_source_only = getenv("LATX_AOT_V2_EXEC_SOURCE_ONLY");
     cached_disable_exec = getenv("LATX_AOT_V2_DISABLE_EXEC") != NULL;
+    cached_pe_manifest = getenv("LATX_AOT_V2_PE_MANIFEST");
     const char *trace_jit = getenv("LATX_AOT_V2_TRACE_JIT_GENERATED");
     cached_trace_jit_generated = trace_jit && !strcmp(trace_jit, "1");
 }
@@ -2793,7 +2795,8 @@ static bool pe_manifest_changed(const char *manifest)
 
 static void sync_lookup_pe_manifest(target_ulong guest_pc)
 {
-    const char *manifest = getenv("LATX_AOT_V2_PE_MANIFEST");
+    const char *manifest = cached_disable_exec ? cached_pe_manifest :
+                           getenv("LATX_AOT_V2_PE_MANIFEST");
     uint64_t resync_begin = atomic_load_explicit(&pe_manifest_resync_begin,
                                                  memory_order_acquire);
     uint64_t resync_end = atomic_load_explicit(&pe_manifest_resync_end,
@@ -2827,6 +2830,13 @@ static void sync_lookup_pe_manifest(target_ulong guest_pc)
 
 void latc_aot_v2_note_jit_key(target_ulong guest_pc, uint32_t cflags)
 {
+    if (cached_disable_exec && lat_aot_read_only()) {
+        /* Keep PE discovery at first translation, without dispatching AOT. */
+        sync_lookup_pe_manifest(guest_pc);
+        if (!trace_jit_key(guest_pc)) {
+            return;
+        }
+    }
     if (key_bitmap_enabled || pe_source_only_cold || !latc_aot_v2_mapping_enabled()) {
         return;
     }
@@ -3509,7 +3519,8 @@ static void drain_mappings(void)
         }
         if (!elf_tracker) {
             lat_guest_elf_set_cache_directory_v2(
-                lat_aot_read_only() ? NULL : lat_aot_cache_path());
+                lat_aot_read_only() && !trusted_cache_identities ?
+                    NULL : lat_aot_cache_path());
             elf_tracker = lat_guest_elf_tracker_new_v2();
         }
         const LatGuestElfInfoV2 *info = NULL;
@@ -4932,7 +4943,6 @@ static int load_single_module(const char *cache, const uint8_t source_sha256[32]
     memcpy(expected.source_sha256, source_sha256, sizeof(expected.source_sha256));
     digest_bytes(LATC_BUILD_ID, strlen(LATC_BUILD_ID), expected.codegen_id);
     LatAotModuleInfoV2 metadata;
-    LatTbKeySet requests = {0};
     struct stat module_before;
     uint8_t cached_digest[32];
     bool identity_hit = trusted_cache_identities &&
@@ -4942,17 +4952,16 @@ static int load_single_module(const char *cache, const uint8_t source_sha256[32]
     if (identity_hit) {
         result = lat_aot_v2_module_inspect_single_preverified_fd(fd, &expected,
             current.module_sha256, cached_digest, current.config_sha256,
-            current.sequence, &metadata, &requests, error, error_size);
+            current.sequence, &metadata, NULL, error, error_size);
     } else {
         result = lat_aot_v2_module_inspect_single_fd(fd, &expected,
             current.module_sha256, current.config_sha256, current.sequence,
-            &metadata, &requests, error, error_size);
+            &metadata, NULL, error, error_size);
     }
     if (result) {
         close(fd);
         return -1;
     }
-    lat_tb_key_set_destroy(&requests);
     if (identity_hit) {
         struct stat module_after;
         if (fstat(fd, &module_after) ||
@@ -6663,11 +6672,8 @@ bool latc_aot_v2_note_cached_miss(const LatcAotV2Target *target)
 bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
                              uint32_t cflags, LatcAotV2Target *result)
 {
-    if (cold_path_marks || !latc_aot_v2_mapping_enabled()) {
-        return false;
-    }
-    /* Global disable must miss before registry and configuration work. */
-    if (cached_disable_exec) {
+    if (cached_disable_exec || cold_path_marks ||
+        !latc_aot_v2_mapping_enabled()) {
         return false;
     }
     sync_lookup_pe_manifest(guest_pc);

@@ -18,7 +18,7 @@ typedef struct LatAotModuleInfoV2 {
 #define LAT_SINGLE_REQUEST_SECTION ".lat.aot.requests"
 #define LAT_SINGLE_CONFIG_SECTION ".lat.aot.config"
 
-/* Inspect the pinned .so. The request metadata is not a loadable section. */
+/* These inspectors validate requests even when published is NULL. */
 int lat_aot_v2_module_inspect_single_fd(
     int fd, const LatAotExpectedV2 *expected, const uint8_t module_sha256[32],
     const uint8_t config_sha256[32], uint64_t sequence,
