@@ -3,6 +3,7 @@
 
 import array
 import hashlib
+from file_digest import file_hash
 import json
 import os
 from pathlib import Path
@@ -48,7 +49,7 @@ def main():
 import hashlib, os, pathlib, sys, time
 root = pathlib.Path(%r)
 if sys.argv[1] == 'compile-module':
-    sha = hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest()
+    sha = file_hash(pathlib.Path(sys.argv[2]).read_bytes()).hex()
     if '--static-tbset' in sys.argv and (root / 'fail-static').exists():
         (root / 'static-failed').touch()
         sys.exit(1)
@@ -72,11 +73,11 @@ os.execv(%r, [%r, *sys.argv[1:]])
     if static_duplicate:
         (work / 'separate-static').touch()
     (work / 'command.json').write_text(json.dumps(dict(command=args, env=env,
-        inputs={str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs},
+        inputs={str(p): file_hash(p.read_bytes()).hex() for p in inputs},
         preparation=commands), indent=2) + '\n')
     events = []
     sockets = []
-    sha = [hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs]
+    sha = [file_hash(p.read_bytes()).hex() for p in inputs]
 
     def event(name, **values):
         events.append(dict(name=name, **values))
@@ -90,7 +91,7 @@ os.execv(%r, [%r, *sys.argv[1:]])
 
     def send(s, op, number, fds=(), channel=False, priority=0):
         packet = struct.pack('<IHHIIQQ', 0x4c415443 if channel else 0x4c415444,
-                             2, 32, op, priority, number, 0)
+                             4, 32, op, priority, number, 0)
         ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', fds))] if fds else []
         assert s.sendmsg([packet], ancillary) == 32
 
@@ -99,7 +100,7 @@ os.execv(%r, [%r, *sys.argv[1:]])
         packet = s.recv(1024)
         assert len(packet) == 264, packet
         header = struct.unpack_from('<IHHiiQ', packet)
-        assert header == (0x4c415452, 2, 264, status, 0, number), (header, packet)
+        assert header == (0x4c415452, 4, 264, status, 0, number), (header, packet)
         return dict(accepted=struct.unpack_from('<Q', packet, 24)[0],
                     published=struct.unpack_from('<Q', packet, 32)[0])
 

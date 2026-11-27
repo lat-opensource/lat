@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "lat-file-digest.h"
 #include "guest-elf-map.h"
 
 #include <elf.h>
@@ -87,7 +88,7 @@ static char *digest_cache_path(const char *cache, const struct stat *status,
         return NULL;
     }
     char *name = g_strdup_printf(
-        "%llx-%llx-%llx-%llx-%lx-%llx-%lx.sha256",
+        "%llx-%llx-%llx-%llx-%lx-%llx-%lx" LAT_FILE_DIGEST_SUFFIX,
         (unsigned long long)status->st_dev,
         (unsigned long long)status->st_ino,
         (unsigned long long)status->st_size,
@@ -143,7 +144,7 @@ bool lat_guest_cached_digest_v2(const char *cache, const struct stat *status,
 static int digest_fd_uncached(int fd, uint8_t digest[32])
 {
     unsigned char buffer[64 * 1024];
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *checksum = lat_file_digest_new();
     if (!checksum) {
         errno = ENOMEM;
         return -1;
@@ -152,18 +153,18 @@ static int digest_fd_uncached(int fd, uint8_t digest[32])
     for (;;) {
         ssize_t count = pread(fd, buffer, sizeof(buffer), (off_t)offset);
         if (count < 0) {
-            g_checksum_free(checksum);
+            lat_file_digest_free(checksum);
             return -1;
         }
         if (!count) {
             break;
         }
-        g_checksum_update(checksum, buffer, (gsize)count);
+        lat_file_digest_update(checksum, buffer, (gsize)count);
         offset += (uint64_t)count;
     }
     gsize size = 32;
-    g_checksum_get_digest(checksum, digest, &size);
-    g_checksum_free(checksum);
+    lat_file_digest_get(checksum, digest, &size);
+    lat_file_digest_free(checksum);
     return size == 32 ? 0 : -1;
 }
 

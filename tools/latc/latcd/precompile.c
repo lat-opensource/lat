@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "lat-file-digest.h"
 #include "precompile.h"
 #include "latcd-protocol.h"
 #include "lat-translation-config.h"
@@ -248,8 +249,7 @@ static int parse_elf_dependencies(const char *path, ElfDependencies *result,
         elf_dependencies_clear(result);
         return fail(error, error_size, "%s: invalid x86-64 ELF", path);
     }
-    const char *checksum = g_compute_checksum_for_data(
-        G_CHECKSUM_SHA256, data, size);
+    const char *checksum = lat_file_digest_hex(data, size);
     g_strlcpy(digest, checksum, 65);
     g_free((gpointer)checksum);
     Elf64_Phdr dynamic = {0};

@@ -530,6 +530,39 @@ subdir('fpu')
 subdir('accel')
 subdir('plugins')
 
+lat_file_digest_inc = include_directories('tools/latc/aot-v2/include')
+lat_file_digest_args = []
+lat_file_digest_libs = []
+if host_machine.system() == 'linux' and host_machine.cpu_family() == 'loongarch64' and cc.has_argument('-mlsx')
+  lat_file_digest_args += ['-DLAT_BLAKE3_HAS_LSX=1']
+  lat_file_digest_libs += [static_library('lat-file-digest-lsx',
+    'tools/latc/aot-v2/common/blake3/blake3_lsx.c',
+    c_args: lat_file_digest_args + ['-mlsx'],
+    override_options: ['b_lto=false'],
+  )]
+  if cc.has_argument('-mlasx')
+    lat_file_digest_args += ['-DLAT_BLAKE3_HAS_LASX=1']
+    lat_file_digest_libs = [static_library('lat-file-digest-lasx',
+      'tools/latc/aot-v2/common/blake3/blake3_lasx.c',
+      c_args: lat_file_digest_args + ['-mlasx'],
+      override_options: ['b_lto=false'],
+    )] + lat_file_digest_libs
+  endif
+endif
+lat_file_digest = static_library('lat-file-digest',
+  files('tools/latc/aot-v2/common/file-digest.c',
+        'tools/latc/aot-v2/common/blake3/blake3.c',
+        'tools/latc/aot-v2/common/blake3/blake3_dispatch.c',
+        'tools/latc/aot-v2/common/blake3/blake3_portable.c'),
+  include_directories: lat_file_digest_inc,
+  dependencies: glib,
+  c_args: lat_file_digest_args,
+)
+lat_file_digest_dep = declare_dependency(
+  link_with: [lat_file_digest] + lat_file_digest_libs,
+  include_directories: lat_file_digest_inc,
+)
+
 if 'CONFIG_LATX' in config_host
   lat_aot_runtime_inc = include_directories(
     'tools/latc/aot-v2/include',
@@ -639,7 +672,7 @@ if 'CONFIG_LATX' in config_host
     ),
     include_directories: [latc_inc, include_directories(latc_capstone_root + 'include')],
     link_with: latc_capstone,
-    dependencies: [glib],
+    dependencies: [glib, lat_file_digest_dep],
     link_args: qemu_static_link_args,
     c_args: [
       '-DLATC_INSTALLED_SCRIPT_DIR="' + latc_helper_dir / 'scripts' + '"',
@@ -687,7 +720,7 @@ if 'CONFIG_LATX' in config_host
       'tools/latc/aot-v2/runtime/elf-validate.c',
     ),
     include_directories: latcd_inc,
-    dependencies: [glib, libdl, libzstd, dependency('threads')],
+    dependencies: [glib, libdl, libzstd, dependency('threads'), lat_file_digest_dep],
     link_args: qemu_static_link_args,
     install: true,
   )

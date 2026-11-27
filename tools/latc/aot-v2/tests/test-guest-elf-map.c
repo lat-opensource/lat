@@ -277,7 +277,7 @@ static int publish_identity(const char *cache, int source_fd,
     if (fstat(source_fd, &status)) return -1;
     char path[PATH_MAX + 512];
     snprintf(path, sizeof(path),
-        "%s/%llx-%llx-%llx-%llx-%lx-%llx-%lx.sha256", directory,
+        "%s/%llx-%llx-%llx-%llx-%lx-%llx-%lx.blake3_256", directory,
         (unsigned long long)status.st_dev,
         (unsigned long long)status.st_ino,
         (unsigned long long)status.st_size,

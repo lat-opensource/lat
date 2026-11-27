@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exercise product discovery and reject a broken CFI proof without input keys."""
-import hashlib
+from file_digest import file_hash
 from pathlib import Path
 import struct
 import subprocess
@@ -142,5 +142,5 @@ with tempfile.TemporaryDirectory(prefix='latc-cfi-static-') as temp:
                 assert not targets & actual, targets & actual
             else:
                 assert targets <= actual, targets-actual
-        print(mode, 'keys=', len(actual), 'source_sha256=', hashlib.sha256(source.read_bytes()).hexdigest())
+        print(mode, 'keys=', len(actual), 'source_sha256=', file_hash(source.read_bytes()).hex())
 print('test-cfi-static: PASS')

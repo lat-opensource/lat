@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "lat-file-digest.h"
 #include "latcd-protocol.h"
 #include "lat-aot-v2.h"
 #include "lat-translation-config.h"
@@ -81,10 +82,12 @@ static long superseded_grace_seconds(void);
 #define LATCD_COMPETING_NICE 10
 #define LATCD_SUPERSEDED_DIRNAME ".superseded"
 #define LATCD_NATIVE_ZSTD_SUFFIX ".native.zst"
-#define LATCD_NATIVE_ZSTD_VERSION 1u
+#define LATCD_NATIVE_ZSTD_VERSION 3u
 #define LATCD_NATIVE_ZSTD_LEVEL 3
 #define LATCD_NATIVE_ZSTD_THREADS 4
-#define LATCD_NATIVE_ZSTD_MAGIC "LATNZ01"
+#define LATCD_NATIVE_ZSTD_MAGIC "LATNZ03"
+#define LATCD_MULTI_CURRENT_RAW 6u
+#define LATCD_MULTI_CURRENT_ZSTD 7u
 #define LATCD_MAX_CHANNELS 128u
 #define LATCD_MAX_FLUSHES 128u
 #define LATCD_DEFAULT_SESSION_LEASE_MS 15000u
@@ -849,7 +852,7 @@ static int snapshot_source(int source_fd, const char *temporary_dir,
         return fail(error, error_size, "cannot create source snapshot: %s",
                     strerror(errno));
     }
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *checksum = lat_file_digest_new();
     unsigned char buffer[128 * 1024];
     off_t offset = 0;
     int result = -1;
@@ -877,7 +880,7 @@ static int snapshot_source(int source_fd, const char *temporary_dir,
             }
             written += part;
         }
-        g_checksum_update(checksum, buffer, count);
+        lat_file_digest_update(checksum, buffer, count);
         offset += count;
     }
     struct stat after;
@@ -891,7 +894,7 @@ static int snapshot_source(int source_fd, const char *temporary_dir,
         goto out;
     }
     gsize digest_size = 32;
-    g_checksum_get_digest(checksum, digest, &digest_size);
+    lat_file_digest_get(checksum, digest, &digest_size);
     if (identity) {
         *identity = before;
     }
@@ -899,7 +902,7 @@ static int snapshot_source(int source_fd, const char *temporary_dir,
     path = NULL;
     result = 0;
 out:
-    g_checksum_free(checksum);
+    lat_file_digest_free(checksum);
     close(output);
     if (path) {
         unlink(path);
@@ -922,7 +925,7 @@ static int hash_source(int source_fd, uint64_t max_input, uint8_t digest[32],
     if (validate_x86_source(source_fd, before.st_size, error, error_size)) {
         return -1;
     }
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *checksum = lat_file_digest_new();
     unsigned char buffer[128 * 1024];
     off_t offset = 0;
     while ((uint64_t)offset < (uint64_t)before.st_size) {
@@ -932,35 +935,41 @@ static int hash_source(int source_fd, uint64_t max_input, uint8_t digest[32],
         }
         ssize_t count = pread(source_fd, buffer, wanted, offset);
         if (count <= 0) {
-            g_checksum_free(checksum);
+            lat_file_digest_free(checksum);
             return fail(error, error_size,
                         "cannot read source descriptor: %s",
                         count < 0 ? strerror(errno) : "unexpected end of file");
         }
-        g_checksum_update(checksum, buffer, count);
+        lat_file_digest_update(checksum, buffer, count);
         offset += count;
     }
     struct stat after;
     if (fstat(source_fd, &after) || !metadata_equal(&before, &after)) {
-        g_checksum_free(checksum);
+        lat_file_digest_free(checksum);
         return fail(error, error_size, "source changed while hashing");
     }
     gsize digest_size = 32;
-    g_checksum_get_digest(checksum, digest, &digest_size);
-    g_checksum_free(checksum);
+    lat_file_digest_get(checksum, digest, &digest_size);
+    lat_file_digest_free(checksum);
     return 0;
 }
 
-static bool native_identity_enabled(void)
+static bool trusted_identities_enabled(void)
 {
     const char *value = getenv("LATCD_TRUSTED_CACHE_IDENTITIES");
     return !value || !strcmp(value, "1");
 }
 
+static bool trusted_pe_source_stat(const struct stat *st)
+{
+    return S_ISREG(st->st_mode) && st->st_uid == geteuid() &&
+        st->st_nlink == 1 && !(st->st_mode & 0222);
+}
+
 static char *file_identity_name(const struct stat *status)
 {
     return g_strdup_printf(
-        "%llx-%llx-%llx-%llx-%lx-%llx-%lx.sha256",
+        "%llx-%llx-%llx-%llx-%lx-%llx-%lx" LAT_FILE_DIGEST_SUFFIX,
         (unsigned long long)status->st_dev,
         (unsigned long long)status->st_ino,
         (unsigned long long)status->st_size,
@@ -1672,7 +1681,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         tbset_record_count(tbset, digest) : UINT64_MAX;
     int64_t tbset_keys = measured_tbset_keys == UINT64_MAX ? -1 :
         (int64_t)measured_tbset_keys;
-    char *trusted_digest = g_strdup_printf("LATC_TRUSTED_SOURCE_SHA256=%s",
+    char *trusted_digest = g_strdup_printf("LATC_TRUSTED_SOURCE_BLAKE3_256=%s",
                                             digest_text);
     const char *closure_limit = getenv("LATC_TBSET_CLOSURE_LIMIT");
     if (!closure_limit || !*closure_limit) {
@@ -2002,7 +2011,7 @@ static char *cached_fd_digest(int fd)
         status.st_size <= 0) {
         return NULL;
     }
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *checksum = lat_file_digest_new();
     unsigned char buffer[128 * 1024];
     bool failed = false;
     off_t offset = 0;
@@ -2012,14 +2021,14 @@ static char *cached_fd_digest(int fd)
         if (count < 0 && errno == EINTR) continue;
         if (count < 0) { failed = true; break; }
         if (!count) { failed = true; break; }
-        g_checksum_update(checksum, buffer, count);
+        lat_file_digest_update(checksum, buffer, count);
         offset += count;
     }
     struct stat after;
     if (fstat(fd, &after) || !metadata_equal(&status, &after) ||
         status.st_mode != after.st_mode) failed = true;
-    char *digest = failed ? NULL : g_strdup(g_checksum_get_string(checksum));
-    g_checksum_free(checksum);
+    char *digest = failed ? NULL : g_strdup(lat_file_digest_get_hex(checksum));
+    lat_file_digest_free(checksum);
     return digest;
 }
 
@@ -2162,7 +2171,7 @@ static int compress_native_fd(int input, uint64_t max_raw_size,
     int result = write_fd_all(output, &placeholder, sizeof(placeholder),
                               error, error_size);
     ZSTD_CCtx *zstd = ZSTD_createCCtx();
-    GChecksum *raw_checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *raw_checksum = lat_file_digest_new();
     if (result || !zstd || !raw_checksum) {
         if (!result) result = fail(error, error_size,
                                    "cannot initialize zstd compression");
@@ -2207,7 +2216,7 @@ static int compress_native_fd(int input, uint64_t max_raw_size,
             break;
         }
         position += count;
-        g_checksum_update(raw_checksum, input_buffer, count);
+        lat_file_digest_update(raw_checksum, input_buffer, count);
         ZSTD_inBuffer source = {.src = input_buffer, .size = count};
         while (source.pos < source.size) {
             ZSTD_outBuffer target = {.dst = output_buffer,
@@ -2254,7 +2263,7 @@ static int compress_native_fd(int input, uint64_t max_raw_size,
     header.version = LATCD_NATIVE_ZSTD_VERSION;
     header.header_size = sizeof(header);
     header.raw_size = before.st_size;
-    const char *raw_hex = g_checksum_get_string(raw_checksum);
+    const char *raw_hex = lat_file_digest_get_hex(raw_checksum);
     for (size_t i = 0; i < 32; i++) {
         int high = g_ascii_xdigit_value(raw_hex[i * 2]);
         int low = g_ascii_xdigit_value(raw_hex[i * 2 + 1]);
@@ -2303,7 +2312,7 @@ static int compress_native_fd(int input, uint64_t max_raw_size,
     *compressed = path;
     path = NULL;
 out:
-    if (raw_checksum) g_checksum_free(raw_checksum);
+    if (raw_checksum) lat_file_digest_free(raw_checksum);
     if (zstd) ZSTD_freeCCtx(zstd);
     if (output >= 0) close(output);
     if (path) {
@@ -2331,7 +2340,7 @@ static int snapshot_zstd_native_fd(int input, uint64_t expected_size,
     char *path = g_build_filename(temporary_dir, "base-native-XXXXXX", NULL);
     int output = g_mkstemp_full(path, O_RDWR | O_CLOEXEC, 0600);
     ZSTD_DCtx *zstd = ZSTD_createDCtx();
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *checksum = lat_file_digest_new();
     int result = output < 0 || !zstd || !checksum;
     if (result) fail(error, error_size, "cannot initialize zstd decompression");
     size_t input_capacity = ZSTD_DStreamInSize();
@@ -2381,7 +2390,7 @@ static int snapshot_zstd_native_fd(int input, uint64_t expected_size,
                                   "compressed native exceeds expected size");
                     break;
                 }
-                g_checksum_update(checksum, output_buffer, target.pos);
+                lat_file_digest_update(checksum, output_buffer, target.pos);
                 raw_size += target.pos;
                 if ((result = write_fd_all(output, output_buffer,
                         target.pos, error, error_size))) {
@@ -2404,7 +2413,7 @@ static int snapshot_zstd_native_fd(int input, uint64_t expected_size,
     }
     char raw_hex[65] = {0}, header_hex[65] = {0};
     if (!result) {
-        g_strlcpy(raw_hex, g_checksum_get_string(checksum), sizeof(raw_hex));
+        g_strlcpy(raw_hex, lat_file_digest_get_hex(checksum), sizeof(raw_hex));
         digest_hex(header.raw_sha256, header_hex);
         if (strcmp(raw_hex, header_hex)) {
             result = fail(error, error_size,
@@ -2431,7 +2440,7 @@ static int snapshot_zstd_native_fd(int input, uint64_t expected_size,
     }
     g_free(output_buffer);
     g_free(input_buffer);
-    if (checksum) g_checksum_free(checksum);
+    if (checksum) lat_file_digest_free(checksum);
     if (zstd) ZSTD_freeDCtx(zstd);
     if (result) {
         unlink(path);
@@ -3288,7 +3297,7 @@ static int publish_current_index(const LatcdConfig *config, const char *hex,
         g_free(module_sha256);
         return fail(error, error_size, "current module/native pair content changed");
     }
-    unsigned version = compressed ? 3 : 2;
+    unsigned version = compressed ? LATCD_MULTI_CURRENT_ZSTD : LATCD_MULTI_CURRENT_RAW;
     current_manifest_clear(&previous);
     char *temporary_dir = g_build_filename(config->cache_dir, ".tmp", NULL);
     char *temporary = g_build_filename(temporary_dir, "current-XXXXXX", NULL);
@@ -3470,7 +3479,7 @@ static unsigned manifest_version(const char *contents)
     char *end = NULL;
     unsigned long value = strtoul(begin, &end, 10);
     if (end == begin || (*end != ',' && *end != '}') ||
-        value < 2 || value > 3) {
+        (value != LATCD_MULTI_CURRENT_RAW && value != LATCD_MULTI_CURRENT_ZSTD)) {
         return 0;
     }
     return (unsigned)value;
@@ -3560,7 +3569,7 @@ static int current_manifest_read(const LatcdConfig *config, const char *hex,
         (manifest->native_storage == LATCD_NATIVE_STORAGE_ZSTD ?
          g_str_has_suffix(manifest->native, LATCD_NATIVE_ZSTD_SUFFIX) :
          g_str_has_suffix(manifest->native, ".native"));
-    bool native_metadata = version == 2 ||
+    bool native_metadata = version == LATCD_MULTI_CURRENT_RAW ||
         (manifest->native_size && manifest->native_file_size &&
          manifest->native_file_sha256 &&
          strlen(manifest->native_file_sha256) == 64);
@@ -3681,11 +3690,11 @@ static int publish_covered_tbset(const LatcdConfig *config,
     }
     char source_hex[65];
     digest_hex(digest, source_hex);
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(checksum, (const guchar *)tbset_data, tbset_size);
+    LatFileDigest *checksum = lat_file_digest_new();
+    lat_file_digest_update(checksum, (const guchar *)tbset_data, tbset_size);
     tbset_name = g_strdup_printf("%s-%s.tbset", source_hex,
-                                  g_checksum_get_string(checksum));
-    g_checksum_free(checksum);
+                                  lat_file_digest_get_hex(checksum));
+    lat_file_digest_free(checksum);
     final_tbset = g_build_filename(config->cache_dir, tbset_name, NULL);
     temporary_dir = g_build_filename(config->cache_dir, ".tmp", NULL);
     temporary = g_build_filename(temporary_dir, "published-XXXXXX", NULL);
@@ -3959,7 +3968,7 @@ static int commit_single_module(const LatcdConfig *config, const char *temporary
         fail(error, error_size, "cannot protect single-generation candidate");
         return LATCD_STATUS_IO_ERROR;
     }
-    bool want_identity = native_identity_enabled();
+    bool want_identity = trusted_identities_enabled();
     struct stat identity_before, identity_verified;
     bool stable_identity = want_identity && !fstat(fd, &identity_before);
     LatTbKeySet embedded = {0};
@@ -4422,17 +4431,17 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
             fail(error, sizeof(error), "cannot read validated TB set");
             goto out;
         }
-        GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
-        g_checksum_update(checksum, (const guchar *)tbset_data, tbset_size);
+        LatFileDigest *checksum = lat_file_digest_new();
+        lat_file_digest_update(checksum, (const guchar *)tbset_data, tbset_size);
         if (static_tbset) {
             /* A checked compile must stage a fresh generation even when
              * its keys match the currently published generation. */
-            g_checksum_update(checksum, (const guchar *)snapshot,
+            lat_file_digest_update(checksum, (const guchar *)snapshot,
                               strlen(snapshot));
         }
-        g_strlcpy(tbset_hex, g_checksum_get_string(checksum),
+        g_strlcpy(tbset_hex, lat_file_digest_get_hex(checksum),
                   sizeof(tbset_hex));
-        g_checksum_free(checksum);
+        lat_file_digest_free(checksum);
     }
     module_name = complete_tbset ?
         g_strdup_printf("%s-%s.so", hex, tbset_hex) :
@@ -6294,7 +6303,7 @@ static void load_persisted_source_states(LatcdService *service)
 static void load_single_generation_currents(LatcdService *service)
 {
     if (!service->single_generation) return;
-    bool backfill = native_identity_enabled();
+    bool backfill = trusted_identities_enabled();
     uint8_t build[32];
     if (strlen(LATC_BUILD_ID) != 64 || hex_digest(LATC_BUILD_ID, build)) return;
     int directory = open(service->config->cache_dir,
@@ -6740,7 +6749,10 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         g_free(temporary_dir);
         return response->status == LATCD_STATUS_OK ? 0 : -1;
     }
-    if (!source_reused && !effective) {
+    /* Reuse the verified snapshot digest after cold-path resolution. */
+    bool cold_pe_identity = resolved_path && trusted_identities_enabled() &&
+        trusted_pe_source_stat(&identity) && lat_pe_image_has_magic_fd_v2(source_fd);
+    if (!source_reused && (!effective || cold_pe_identity)) {
         publish_file_identity(service->config, false, &identity,
                               response->source_sha256);
     }
@@ -6948,8 +6960,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
             g_free(tbset);
             return -1;
         }
-        gchar *hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
-                                                   (guchar *)contents, size);
+        gchar *hash = lat_file_digest_hex((guchar *)contents, size);
         snprintf(key + 64, sizeof(key) - 64, "-%s", hash);
         g_free(hash);
         g_free(contents);
@@ -7508,7 +7519,7 @@ static void deferred_clear_locked(LatcdService *service)
 
 static bool receipt_digest(int fd, char digest[65])
 {
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *checksum = lat_file_digest_new();
     struct stat st;
     uint8_t buffer[65536];
     off_t offset = 0;
@@ -7522,16 +7533,16 @@ static bool receipt_digest(int fd, char digest[65])
             ok = false;
             break;
         }
-        g_checksum_update(checksum, buffer, count);
+        lat_file_digest_update(checksum, buffer, count);
         offset += count;
     }
     if (ok) {
         gsize size = 32;
         uint8_t raw[32];
-        g_checksum_get_digest(checksum, raw, &size);
+        lat_file_digest_get(checksum, raw, &size);
         digest_hex(raw, digest);
     }
-    g_checksum_free(checksum);
+    lat_file_digest_free(checksum);
     return ok;
 }
 
@@ -9016,8 +9027,7 @@ static int register_pe_source(const LatcdConfig *config, const char *path)
     uint8_t digest[32], build[32];
     LatSingleCurrent current;
     char error[256] = {0};
-    if (fd < 0 || fstat(fd, &before) || !S_ISREG(before.st_mode) ||
-        before.st_uid != geteuid() || before.st_nlink != 1 || (before.st_mode & 0222) ||
+    if (fd < 0 || fstat(fd, &before) || !trusted_pe_source_stat(&before) ||
         !lat_pe_image_has_magic_fd_v2(fd)) {
         fail(error, sizeof(error), "source must be an owned, read-only PE file with one link");
         goto out;

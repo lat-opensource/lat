@@ -44,9 +44,9 @@ compile_module()
     LAT_LD_PREFIX="$rootfs" \
       "$script_dir/../scripts/compile-aot-v2-module.sh" \
       "$latc" "$runner" "$source" "$runtime_dir" "$output" "$@" >/dev/null
-    sha=$(sha256sum "$source" | awk '{print $1}')
+    sha=$("$latc" file-digest "$source" | awk '{print $1}')
     cp "$output" "$work/hot-cache/$sha.so"
-    printf '{"version":2,"module":"%s.so"}\n' "$sha" \
+    printf '{"version":6,"module":"%s.so"}\n' "$sha" \
       >"$work/hot-cache/$sha.current"
     chmod 444 "$work/hot-cache/$sha.current"
 }
@@ -88,7 +88,7 @@ test "$(grep -c 'discovered ELF.*module=registered' "$work/hot.err")" -ge 6
 test "$(grep -Ec 'module=(registered|inactive) aot_lookups=[1-9][0-9]*' \
   "$work/hot.err")" -ge 6
 for source in "$startup" "$plugin" "$preload"; do
-    sha=$(sha256sum "$source" | awk '{print $1}')
+    sha=$("$latc" file-digest "$source" | awk '{print $1}')
     grep -Eq "module stats source=$sha .*module=(registered|inactive) aot_lookups=[1-9]" \
       "$work/hot.err"
 done

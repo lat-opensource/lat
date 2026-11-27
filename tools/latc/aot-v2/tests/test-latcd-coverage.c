@@ -189,10 +189,10 @@ static void test_two_file_recovery(void)
     memcpy(keys->source_sha256, digest, 32);
     *(LatTbKey *)(keys + 1) = (LatTbKey){.guest_rva = tb.guest_rva, .flags = tb.flags};
     memcpy(data + 0xe00, current.config_sha256, sizeof(current.config_sha256));
-    g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(sum, (const unsigned char *)data, size);
+    g_autoptr(LatFileDigest) sum = lat_file_digest_new();
+    lat_file_digest_update(sum, (const unsigned char *)data, size);
     gsize hash_size = 32;
-    g_checksum_get_digest(sum, current.module_sha256, &hash_size);
+    lat_file_digest_get(sum, current.module_sha256, &hash_size);
     g_assert_true(g_file_set_contents(module, data, size, NULL));
     g_assert_cmpint(g_chmod(module, 0444), ==, 0);
     LatcdConfig config = {.cache_dir = cache, .x86_rootfs = cache,
@@ -302,7 +302,7 @@ static void test_two_file_recovery(void)
     close(incomplete);
     g_assert_cmpint(g_unlink(guest), ==, 0);
     g_assert_cmpint(g_rmdir(temporary), ==, 0);
-    if (native_identity_enabled()) {
+    if (trusted_identities_enabled()) {
         struct stat st;
         g_assert_cmpint(g_stat(module, &st), ==, 0);
         g_autofree char *name = file_identity_name(&st);
@@ -364,11 +364,11 @@ static void test_pe_snapshots(void)
     uint8_t file[FIXTURE_SIZE], expected[32], digest[32], hashed[32];
     build_pe_fixture(file);
     g_assert_true(g_file_set_contents(source, (const char *)file, sizeof(file), NULL));
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(checksum, file, sizeof(file));
+    LatFileDigest *checksum = lat_file_digest_new();
+    lat_file_digest_update(checksum, file, sizeof(file));
     gsize digest_size = sizeof(expected);
-    g_checksum_get_digest(checksum, expected, &digest_size);
-    g_checksum_free(checksum);
+    lat_file_digest_get(checksum, expected, &digest_size);
+    lat_file_digest_free(checksum);
     int source_fd = open(source, O_RDONLY | O_CLOEXEC);
     g_assert_cmpint(source_fd, >=, 0);
     char error[256] = {0};
@@ -597,7 +597,7 @@ static void test_compressed_native_storage(void)
     pthread_mutex_unlock(&cache_lock);
     LatcdCurrentManifest manifest = {0};
     g_assert_cmpint(current_manifest_read(&config, hex, &manifest), ==, 0);
-    g_assert_cmpuint(manifest.version, ==, 3);
+    g_assert_cmpuint(manifest.version, ==, 7);
     g_assert_cmpint(manifest.native_storage, ==, LATCD_NATIVE_STORAGE_ZSTD);
     g_assert_cmpstr(manifest.native, ==, compressed_name);
     g_assert_cmpuint(manifest.native_size, ==, size);
@@ -675,7 +675,7 @@ static void test_compressed_native_storage(void)
         raw_current_name, "", &info, 2, true, error, sizeof(error)), ==, 0);
     pthread_mutex_unlock(&cache_lock);
     g_assert_cmpint(current_manifest_read(&config, hex, &manifest), ==, 0);
-    g_assert_cmpuint(manifest.version, ==, 2);
+    g_assert_cmpuint(manifest.version, ==, 6);
     g_assert_cmpint(manifest.native_storage, ==, LATCD_NATIVE_STORAGE_RAW);
     current_manifest_clear(&manifest);
     pthread_mutex_lock(&cache_lock);
@@ -685,7 +685,7 @@ static void test_compressed_native_storage(void)
     g_assert_cmpint(migration, ==, 1);
     g_assert_cmpint(current_manifest_read(&config, hex, &manifest), ==, 0);
     g_assert_cmpstr(manifest.module, ==, module_name);
-    g_assert_cmpuint(manifest.version, ==, 3);
+    g_assert_cmpuint(manifest.version, ==, 7);
     g_assert_cmpint(manifest.native_storage, ==, LATCD_NATIVE_STORAGE_ZSTD);
     g_assert_true(g_str_has_suffix(manifest.native,
                                   LATCD_NATIVE_ZSTD_SUFFIX));
@@ -746,7 +746,7 @@ static void test_publish_snapshot_compression(const char *compiler)
         false, digest, 1, &response, NULL), ==, 0);
     LatcdCurrentManifest manifest = {0};
     g_assert_cmpint(current_manifest_read(&config, hex, &manifest), ==, 0);
-    g_assert_cmpuint(manifest.version, ==, 3);
+    g_assert_cmpuint(manifest.version, ==, 7);
     g_assert_cmpint(manifest.native_storage, ==, LATCD_NATIVE_STORAGE_ZSTD);
     g_assert_true(g_str_has_suffix(manifest.native, LATCD_NATIVE_ZSTD_SUFFIX));
     char *compressed = g_build_filename(directory, manifest.native, NULL);
@@ -1275,8 +1275,7 @@ int main(int argc, char **argv)
     gchar *input_data = NULL;
     gsize input_size = 0;
     g_assert_true(g_file_get_contents(input, &input_data, &input_size, NULL));
-    char *input_sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
-        (guchar *)input_data, input_size);
+    char *input_sha = lat_file_digest_hex((guchar *)input_data, input_size);
     char *hit_name = g_strdup_printf("%s-%s.so", hex, input_sha);
     char *hit_native_name = g_strdup_printf("%s-%s.native", hex, input_sha);
     char *hit_tbset_name = g_strdup_printf("%s-%s.tbset", hex, input_sha);
@@ -1352,8 +1351,7 @@ int main(int argc, char **argv)
     g_assert_cmpint(lat_tb_key_set_write_fd(fd, &incoming, error, sizeof(error)), ==, 0);
     close(fd);
     g_assert_true(g_file_get_contents(input, &input_data, &input_size, NULL));
-    input_sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
-        (guchar *)input_data, input_size);
+    input_sha = lat_file_digest_hex((guchar *)input_data, input_size);
     hit_name = g_strdup_printf("%s-%s.so", hex, input_sha);
     hit = g_build_filename(directory, hit_name, NULL);
     hit_native = g_strdup_printf("%s/%s-%s.native", directory, hex, input_sha);

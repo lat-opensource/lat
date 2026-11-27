@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise product split parsing and recursive compilation failure handling."""
 
-import hashlib
+from file_digest import file_hash
 import os
 from pathlib import Path
 import struct
@@ -21,10 +21,10 @@ def main():
         work = Path(temporary)
         guest = work / 'guest'
         guest.write_bytes(b'guest')
-        digest = hashlib.sha256(guest.read_bytes()).digest()
+        digest = file_hash(guest.read_bytes())
         keys = [(0x1000 + index * 16, 3, 0) for index in range(9)]
         source = work / 'input.tbset'
-        source.write_bytes(HEADER.pack(b'LATTBKS\0', 1, 64, digest, 9, 17) +
+        source.write_bytes(HEADER.pack(b'LATTBKS\0', 3, 64, digest, 9, 17) +
                            b''.join(KEY.pack(*key) for key in keys))
         left, right = work / 'left', work / 'right'
         subprocess.run([latc, 'split-tbset', source, left, right], check=True)
@@ -33,7 +33,7 @@ def main():
             data = path.read_bytes()
             magic, version, size, sha, count, sequence = HEADER.unpack_from(data)
             assert (magic, version, size, sha, sequence) == (
-                b'LATTBKS\0', 1, 64, digest, 17)
+                b'LATTBKS\0', 3, 64, digest, 17)
             part = list(KEY.iter_unpack(data[size:]))
             assert len(part) == count and part
             restored.extend(part)
@@ -43,7 +43,7 @@ def main():
             if invalid == 'truncated':
                 data = data[:-1]
             elif invalid == 'singleton':
-                data = HEADER.pack(b'LATTBKS\0', 1, 64, digest, 1, 0) + KEY.pack(*keys[0])
+                data = HEADER.pack(b'LATTBKS\0', 3, 64, digest, 1, 0) + KEY.pack(*keys[0])
             else:
                 data = data[:72] + struct.pack('<I', 1) + data[76:]
             path = work / invalid

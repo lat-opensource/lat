@@ -86,9 +86,9 @@ char *lat_single_current_encode(const uint8_t source[32],
     hex_text(current->build_id, build_hex);
     hex_text(current->config_sha256, config_hex);
     hex_text(current->module_sha256, module_hex);
-    return g_strdup_printf("[" CURRENT_GROUP "]\nversion=4\n"
-                           "source_sha256=%s\nbuild_id=%s\nconfig_sha256=%s\n"
-                           "module=%s\nmodule_sha256=%s\npublished_sequence=%" G_GUINT64_FORMAT "\n",
+    return g_strdup_printf("[" CURRENT_GROUP "]\nversion=6\n"
+                           "source_blake3_256=%s\nbuild_id=%s\nconfig_sha256=%s\n"
+                           "module=%s\nmodule_blake3_256=%s\npublished_sequence=%" G_GUINT64_FORMAT "\n",
                            source_hex, build_hex, config_hex, current->module,
                            module_hex, (guint64)current->sequence);
 }
@@ -108,14 +108,14 @@ int lat_single_current_decode(const char *data, size_t size,
     }
     g_autoptr(GKeyFile) keys = g_key_file_new();
     if (!g_key_file_load_from_data(keys, data, size, G_KEY_FILE_NONE, NULL) ||
-        g_key_file_get_integer(keys, CURRENT_GROUP, "version", NULL) != 4) {
+        g_key_file_get_integer(keys, CURRENT_GROUP, "version", NULL) != 6) {
         errno = ENOEXEC;
         return -1;
     }
     g_autofree char *module = g_key_file_get_string(keys, CURRENT_GROUP, "module", NULL);
     g_autofree char *build = g_key_file_get_string(keys, CURRENT_GROUP, "build_id", NULL);
     g_autofree char *config = g_key_file_get_string(keys, CURRENT_GROUP, "config_sha256", NULL);
-    g_autofree char *hash = g_key_file_get_string(keys, CURRENT_GROUP, "module_sha256", NULL);
+    g_autofree char *hash = g_key_file_get_string(keys, CURRENT_GROUP, "module_blake3_256", NULL);
     LatSingleCurrent parsed = {0};
     if (!module || strlen(module) != sizeof(parsed.module) - 1 ||
         !hex_bytes(build, parsed.build_id) ||

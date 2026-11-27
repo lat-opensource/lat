@@ -1,3 +1,4 @@
+#include "lat-file-digest.h"
 #include "native-tu-plan.h"
 #include "native-image.h"
 #include "native-tu-audit.h"
@@ -254,11 +255,11 @@ static int normalized_key_set(const LatTbKeySet *input,
 static void hash_bytes_sha256(const void *data, size_t size,
                               uint8_t digest[32])
 {
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(checksum, data, size);
+    LatFileDigest *checksum = lat_file_digest_new();
+    lat_file_digest_update(checksum, data, size);
     gsize digest_size = 32;
-    g_checksum_get_digest(checksum, digest, &digest_size);
-    g_checksum_free(checksum);
+    lat_file_digest_get(checksum, digest, &digest_size);
+    lat_file_digest_free(checksum);
 }
 
 void lat_native_tu_migration_plan_destroy(LatNativeTuMigrationPlan *plan)

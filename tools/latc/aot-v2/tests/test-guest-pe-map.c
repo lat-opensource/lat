@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "lat-file-digest.h"
 #include "guest-pe-map.h"
 #include "pe-fixture.h"
 #include "pe-image.h"
@@ -151,12 +152,12 @@ static void mapped_sources(int fd, uint8_t data[FIXTURE_SIZE])
     assert(image_info.exec_ranges[1].begin == base1 + 0x4000);
     assert(image_info.exec_ranges[1].end == base1 + 0x4200);
 
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *checksum = lat_file_digest_new();
     uint8_t digest[32];
     gsize digest_size = sizeof(digest);
-    g_checksum_update(checksum, data, FIXTURE_SIZE);
-    g_checksum_get_digest(checksum, digest, &digest_size);
-    g_checksum_free(checksum);
+    lat_file_digest_update(checksum, data, FIXTURE_SIZE);
+    lat_file_digest_get(checksum, digest, &digest_size);
+    lat_file_digest_free(checksum);
     assert(!memcmp(first.source_sha256, digest, sizeof(digest)));
 
     LatGuestPeTrackerV2 *tracker = lat_guest_pe_tracker_new_v2();

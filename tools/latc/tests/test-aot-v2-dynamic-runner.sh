@@ -29,9 +29,9 @@ compile_module()
     LAT_LD_PREFIX="$rootfs" LATC_TEST_ENV=works \
       "$script_dir/../scripts/compile-aot-v2-module.sh" \
       "$latc" "$runner" "$source" "$runtime_dir" "$output" >/dev/null
-    sha=$(sha256sum "$source" | awk '{print $1}')
+    sha=$("$latc" file-digest "$source" | awk '{print $1}')
     cp "$output" "$work/hot-cache/$sha.so"
-    printf '{"version":2,"module":"%s.so"}\n' "$sha" \
+    printf '{"version":6,"module":"%s.so"}\n' "$sha" \
       >"$work/hot-cache/$sha.current"
     chmod 444 "$work/hot-cache/$sha.current"
 }

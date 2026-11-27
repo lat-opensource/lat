@@ -123,7 +123,7 @@ test "$(find "$cache" -maxdepth 1 -name '*.so' | wc -l)" -eq 1
 test "$(find "$cache" -maxdepth 1 -name '*.current' | wc -l)" -eq 1
 stop_daemon
 
-static_source_sha=$(sha256sum "$static_guest" | cut -d ' ' -f 1)
+static_source_sha=$("$latc" file-digest "$static_guest" | cut -d ' ' -f 1)
 python3 - "$cache/$static_source_sha.current" "$static_source_sha" <<'PY'
 import json
 import sys
@@ -196,8 +196,8 @@ test "$(find "$cache" -maxdepth 1 -name '*.current' | wc -l)" -eq 3
 test -z "$(find "$cache/.tmp" -mindepth 1 -maxdepth 1 -print -quit)"
 stop_daemon
 
-tbsets_before=$(find "$cache/.tbsets" -type f -exec sha256sum {} + | \
-  LC_ALL=C sort | sha256sum | cut -d ' ' -f 1)
+tbsets_before=$(find "$cache/.tbsets" -type f -exec "$latc" file-digest {} + | \
+  LC_ALL=C sort | "$latc" file-digest | cut -d ' ' -f 1)
 LD_LIBRARY_PATH="$runtime_dir" LATC_TEST_ENV=works LATX_AOT=0 \
 LATX_AOT_V2_CACHE_DIR="$cache" LATX_AOT_V2_LATCD_SOCKET="$socket" \
 LATX_AOT_V2_STRICT=1 LATX_AOT_V2_REPORT=1 LATC_DISABLE_PRETRANSLATE=1 \
@@ -213,8 +213,8 @@ grep -Eq 'direct_targets=[1-9][0-9]* compat_tb_allocations=0 file_dispatch_misse
   "$phase/warm.stderr"
 grep -q 'compiler_submissions=0 compiler_submission_failures=0' \
   "$phase/warm.stderr"
-tbsets_after=$(find "$cache/.tbsets" -type f -exec sha256sum {} + | \
-  LC_ALL=C sort | sha256sum | cut -d ' ' -f 1)
+tbsets_after=$(find "$cache/.tbsets" -type f -exec "$latc" file-digest {} + | \
+  LC_ALL=C sort | "$latc" file-digest | cut -d ' ' -f 1)
 test "$tbsets_before" = "$tbsets_after"
 python3 - "$phase/warm.stats.json" <<'PY'
 import json

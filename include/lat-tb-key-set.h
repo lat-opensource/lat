@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define LAT_TB_KEY_SET_MAGIC "LATTBKS"
-#define LAT_TB_KEY_SET_VERSION 1u
+#define LAT_TB_KEY_SET_VERSION 3u
 
 typedef struct LatTbKeyFileHeader {
     uint8_t magic[8];

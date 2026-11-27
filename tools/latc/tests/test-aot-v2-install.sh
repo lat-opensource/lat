@@ -12,6 +12,8 @@ rootfs=$2
 guest=$3
 work=$4
 latc=$prefix/bin/latc
+export LATC_TEST_FILE_DIGEST="$latc"
+export PYTHONPATH="$(dirname -- "$0")${PYTHONPATH:+:$PYTHONPATH}"
 latcd=$prefix/bin/latcd
 runner=$prefix/bin/latx-x86_64
 runtime_dir=$prefix/lib
@@ -139,12 +141,13 @@ test ! -e "$bitmap/absent.sock"
 grep -Eq 'bitmap stats .*new_keys=[1-9]' "$bitmap/guest.stderr"
 if grep -Eq 'compiler_submissions=[1-9]' "$bitmap/guest.stderr"; then exit 1; fi
 python3 - "$bitmap/cache" "$guest" <<'PY'
+from file_digest import file_hash
 import hashlib
 from pathlib import Path
 import sys
 
 cache, guest = map(Path, sys.argv[1:])
-source = hashlib.sha256(guest.read_bytes()).digest()
+source = file_hash(guest.read_bytes())
 for bitmap in cache.glob(".journals/*/keys"):
     data = bitmap.read_bytes()
     if data[48:80] == source:
@@ -233,7 +236,7 @@ assert stats["runtime_file_tb_gen_calls"] == 0, stats
 assert stats["runtime_file_tb_gen_attempts"] == 0, stats
 PY
 
-source_sha=$(sha256sum "$guest" | cut -d ' ' -f 1)
+source_sha=$("$latc" file-digest "$guest" | cut -d ' ' -f 1)
 module_name=$(python3 - "$cache/$source_sha.current" <<'PY'
 import json
 import sys

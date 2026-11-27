@@ -135,7 +135,7 @@ request = connection.recv(4096)
 magic, version, size, operation = struct.unpack_from('<IHHI', request)
 assert operation == 5, operation
 request_id = struct.unpack_from('<Q', request, 16)[0]
-response = struct.pack('<IHHIIQQQ32s192s', 0x4c415452, 2, 264, 0, 0,
+response = struct.pack('<IHHIIQQQ32s192s', 0x4c415452, 4, 264, 0, 0,
                        request_id, 0, 0, bytes(32), b'wrong-build')
 connection.send(response)
 connection.close()

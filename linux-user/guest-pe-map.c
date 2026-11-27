@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "lat-file-digest.h"
 #include "guest-pe-map.h"
 #include "pe-image.h"
 
@@ -58,20 +59,20 @@ bool lat_guest_pe_same_file_v2(const struct stat *left, const struct stat *right
 
 static bool digest_file(int fd, uint64_t size, uint8_t digest[32])
 {
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *checksum = lat_file_digest_new();
     uint8_t buffer[64 * 1024];
     for (uint64_t offset = 0; offset < size;) {
         size_t count = MIN(sizeof(buffer), size - offset);
         if (!read_at(fd, buffer, count, offset)) {
-            g_checksum_free(checksum);
+            lat_file_digest_free(checksum);
             return false;
         }
-        g_checksum_update(checksum, buffer, count);
+        lat_file_digest_update(checksum, buffer, count);
         offset += count;
     }
     gsize digest_size = 32;
-    g_checksum_get_digest(checksum, digest, &digest_size);
-    g_checksum_free(checksum);
+    lat_file_digest_get(checksum, digest, &digest_size);
+    lat_file_digest_free(checksum);
     return digest_size == 32;
 }
 

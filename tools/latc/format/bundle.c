@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "lat-file-digest.h"
 #include "bundle.h"
 #include "latc-bundle-format.h"
 
@@ -19,14 +20,14 @@ static int fail(char *error, size_t size, const char *what)
     return -1;
 }
 
-static int copy_stream(FILE *out, FILE *in, GChecksum *sum, uint64_t *count)
+static int copy_stream(FILE *out, FILE *in, LatFileDigest *sum, uint64_t *count)
 {
     unsigned char buf[64 * 1024];
     for (;;) {
         size_t n = fread(buf, 1, sizeof(buf), in);
         if (n) {
             if (fwrite(buf, 1, n, out) != n) return -1;
-            if (sum) g_checksum_update(sum, buf, n);
+            if (sum) lat_file_digest_update(sum, buf, n);
             if (count) *count += n;
         }
         if (n != sizeof(buf)) return ferror(in) ? -1 : 0;
@@ -113,14 +114,14 @@ int latc_bundle_write(const char *runner_path, const char *guest_path,
     if (!out) { fclose(runner); fclose(guest); if (aot) fclose(aot); g_free(tmp); return fail(error, error_size, output_path); }
 
     uint64_t runner_size = 0, guest_size = 0, cfg_size = 0, aot_size = 0;
-    GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
-    GChecksum *aot_sum = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *sum = lat_file_digest_new();
+    LatFileDigest *aot_sum = lat_file_digest_new();
     int rc = -1;
     if (copy_stream(out, runner, NULL, &runner_size) ||
         copy_stream(out, guest, guest_digest ? NULL : sum, &guest_size)) goto out;
     uint64_t cfg_offset = runner_size + guest_size;
     if (write_cfg(out, program, &cfg_size)) goto out;
-    const char *digest = g_checksum_get_string(sum);
+    const char *digest = lat_file_digest_get_hex(sum);
     char digest_hex[65];
     if (guest_digest) {
         for (size_t i = 0; i < 32; i++) {
@@ -130,7 +131,7 @@ int latc_bundle_write(const char *runner_path, const char *guest_path,
     }
     uint64_t aot_offset = cfg_offset + cfg_size;
     if (aot && copy_stream(out, aot, aot_sum, &aot_size)) goto out;
-    const char *aot_digest = g_checksum_get_string(aot_sum);
+    const char *aot_digest = lat_file_digest_get_hex(aot_sum);
     uint64_t selected_tb_count = 0;
     for (size_t i = 0; i < program->tb_count; i++)
         selected_tb_count += program->tbs[i].selected;
@@ -172,7 +173,7 @@ int latc_bundle_write(const char *runner_path, const char *guest_path,
 out:
     if (out) fclose(out);
     fclose(runner); fclose(guest); if (aot) fclose(aot);
-    g_checksum_free(sum); g_checksum_free(aot_sum);
+    lat_file_digest_free(sum); lat_file_digest_free(aot_sum);
     if (rc) { unlink(tmp); fail(error, error_size, "write bundle"); }
     g_free(tmp);
     return rc;
@@ -205,30 +206,30 @@ int latc_bundle_inspect(const char *path, LatcBundleInfo *info,
                         strchr(f.aot_name, '/')))) goto invalid;
     if (verify_guest) {
         if (fseeko(fp, (off_t)f.guest_offset, SEEK_SET)) goto out;
-        GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+        LatFileDigest *sum = lat_file_digest_new();
         unsigned char buf[64 * 1024];
         uint64_t left = f.guest_size;
         while (left) {
             size_t want = left < sizeof(buf) ? (size_t)left : sizeof(buf);
             size_t n = fread(buf, 1, want, fp);
-            if (n != want) { g_checksum_free(sum); goto out; }
-            g_checksum_update(sum, buf, n); left -= n;
+            if (n != want) { lat_file_digest_free(sum); goto out; }
+            lat_file_digest_update(sum, buf, n); left -= n;
         }
-        int match = memcmp(g_checksum_get_string(sum), f.guest_sha256, 64) == 0;
-        g_checksum_free(sum);
+        int match = memcmp(lat_file_digest_get_hex(sum), f.guest_sha256, 64) == 0;
+        lat_file_digest_free(sum);
         if (!match) goto invalid;
         if (f.aot_size) {
             if (fseeko(fp, (off_t)f.aot_offset, SEEK_SET)) goto out;
-            sum = g_checksum_new(G_CHECKSUM_SHA256);
+            sum = lat_file_digest_new();
             left = f.aot_size;
             while (left) {
                 size_t want = left < sizeof(buf) ? (size_t)left : sizeof(buf);
                 size_t n = fread(buf, 1, want, fp);
-                if (n != want) { g_checksum_free(sum); goto out; }
-                g_checksum_update(sum, buf, n); left -= n;
+                if (n != want) { lat_file_digest_free(sum); goto out; }
+                lat_file_digest_update(sum, buf, n); left -= n;
             }
-            match = memcmp(g_checksum_get_string(sum), f.aot_sha256, 64) == 0;
-            g_checksum_free(sum);
+            match = memcmp(lat_file_digest_get_hex(sum), f.aot_sha256, 64) == 0;
+            lat_file_digest_free(sum);
             if (!match) goto invalid;
         }
     }

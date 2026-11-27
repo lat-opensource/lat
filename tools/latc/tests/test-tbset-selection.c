@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "lat-file-digest.h"
 #include "tbset.h"
 #include "lat-tb-key-set.h"
 #include "elf_image.h"
@@ -134,11 +135,11 @@ int main(int argc, char **argv)
     gsize size = 0;
     g_assert_true(g_file_get_contents(argv[1], &data, &size, NULL));
     LatTbKeySet keys = {0};
-    GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(sum, (guchar *)data, size);
+    LatFileDigest *sum = lat_file_digest_new();
+    lat_file_digest_update(sum, (guchar *)data, size);
     gsize digest_size = 32;
-    g_checksum_get_digest(sum, keys.source_sha256, &digest_size);
-    g_checksum_free(sum);
+    lat_file_digest_get(sum, keys.source_sha256, &digest_size);
+    lat_file_digest_free(sum);
     g_free(data);
     LatTbKey key = {.guest_rva = entry - base, .flags = 3};
     keys.keys = &key;
@@ -175,11 +176,11 @@ int main(int argc, char **argv)
         }
         elf_free(&elf);
         g_assert_true(g_file_get_contents(argv[2], &data, &size, NULL));
-        sum = g_checksum_new(G_CHECKSUM_SHA256);
-        g_checksum_update(sum, (guchar *)data, size);
+        sum = lat_file_digest_new();
+        lat_file_digest_update(sum, (guchar *)data, size);
         digest_size = 32;
-        g_checksum_get_digest(sum, keys.source_sha256, &digest_size);
-        g_checksum_free(sum);
+        lat_file_digest_get(sum, keys.source_sha256, &digest_size);
+        lat_file_digest_free(sum);
         g_free(data);
         key.guest_rva = entry - base;
         fd = g_file_open_tmp("tbset-pic-XXXXXX", &path, NULL);

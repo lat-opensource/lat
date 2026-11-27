@@ -27,7 +27,7 @@ guest=$3
 output=$4
 tbset=${5:-}
 timing=${LATC_COMPILE_TIMING:-0}
-timing_source=${LATC_TRUSTED_SOURCE_SHA256:-unknown}
+timing_source=${LATC_TRUSTED_SOURCE_BLAKE3_256:-unknown}
 if [ "$timing" -eq 1 ]; then
     timing_start=$(date +%s%N)
     timing_last=$timing_start
@@ -168,7 +168,7 @@ case "${LATC_TBSET_SELECTION:-}" in
     exact-static)
         planned=0
         if [ -n "${LATC_DIRECT_PACK_SOURCES:-}" ] &&
-           [ -n "${LATC_TRUSTED_SOURCE_SHA256:-}" ] &&
+           [ -n "${LATC_TRUSTED_SOURCE_BLAKE3_256:-}" ] &&
            [ "${LATC_STAGE1_CFG_MODE:-ranges}" = ranges ] &&
            [ "${LATC_REUSE_STAGE1_BUNDLE:-1}" = 1 ] &&
            [ "${LATC_EXPERIMENT_SEALED_STAGE1:-1}" = 1 ]; then
@@ -250,7 +250,7 @@ if [ "$planned" -eq 1 ]; then
             export LATC_SHARED_STAGE1_BUNDLE=$shared_stage1
             if [ "${LATC_EXPERIMENT_SEALED_STAGE1:-1}" = 1 ] &&
                [ "${LATC_STAGE1_CFG_MODE:-ranges}" = ranges ] &&
-               [ -n "${LATC_TRUSTED_SOURCE_SHA256:-}" ]; then
+               [ -n "${LATC_TRUSTED_SOURCE_BLAKE3_256:-}" ]; then
                 if [ -n "${LATC_SINGLE_GEN_CONFIG_VERIFY:-}" ] && [ -z "$paired" ]; then
                     private_guest=1
                 fi

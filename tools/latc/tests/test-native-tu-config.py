@@ -36,7 +36,7 @@ def main():
 
     def masks(path):
         data = path.read_bytes()
-        assert struct.unpack_from('<II', data, 8) == (11, 280)
+        assert struct.unpack_from('<II', data, 8) == (13, 280)
         offset, count = struct.unpack_from('<QQ', data, 120)
         units = list(struct.iter_unpack('<3Q2IQ2I', data[offset:offset + count * 48]))
         assert len(units) >= 2, 'fixture must include independent CVT and non-CVT TUs'

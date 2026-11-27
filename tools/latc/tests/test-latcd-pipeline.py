@@ -3,7 +3,7 @@
 
 import array
 from contextlib import contextmanager
-import hashlib
+from file_digest import file_hash
 import json
 import os
 from pathlib import Path
@@ -30,7 +30,7 @@ def request(socket_path, operation, request_id, sequence,
             source=None, tbset=None, priority=100):
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     connection.connect(str(socket_path))
-    payload = struct.pack("=IHHIIQQ", REQUEST_MAGIC, 2, 32, operation,
+    payload = struct.pack("=IHHIIQQ", REQUEST_MAGIC, 4, 32, operation,
                           priority, request_id, sequence)
     source_fd = tbset_fd = -1
     try:
@@ -49,7 +49,7 @@ def request(socket_path, operation, request_id, sequence,
         response = connection.recv(RESPONSE_SIZE)
         assert len(response) == RESPONSE_SIZE, len(response)
         magic, version, size, status = struct.unpack_from("=IHHi", response)
-        assert (magic, version, size, status) == (0x4C415452, 2, 264, 0)
+        assert (magic, version, size, status) == (0x4C415452, 4, 264, 0)
         return response
     finally:
         if source_fd >= 0:
@@ -94,7 +94,7 @@ def check_plan_cfg_publication(prefix, guest, work):
     latc = prefix / "bin/latc"
     latcd = prefix / "bin/latcd"
     runner = prefix / "bin/latx-x86_64"
-    source_sha = hashlib.sha256(guest.read_bytes()).hexdigest()
+    source_sha = file_hash(guest.read_bytes()).hex()
     initial, late = work / "initial.tbset", work / "late.tbset"
     entry = make_keys(latc, guest, initial)[0][0]
     tb_key_set.write_key_set(guest, late, {(entry + 5, 3), (entry + 10, 3)})
@@ -151,7 +151,7 @@ def check_plan_cfg_publication(prefix, guest, work):
         current = cache / f"{source_sha}.current"
         before = current.read_bytes()
         contents = json.loads(before)
-        digests = {name: hashlib.sha256((cache / name).read_bytes()).hexdigest()
+        digests = {name: file_hash((cache / name).read_bytes()).hex()
                    for name in (contents[field] for field in ("module", "native", "tbset"))}
         (work / f"{label}.current").write_bytes(before)
         (work / f"{label}.files.json").write_text(json.dumps(digests) + "\n")
@@ -179,7 +179,7 @@ def check_plan_cfg_publication(prefix, guest, work):
         run(label + "-flush", [latcd, "--flush-all", "--socket", socket_path], ok=ok)
 
     def single_files(cache):
-        return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+        return {p.name: file_hash(p.read_bytes()).hex()
                 for suffix in (".current", ".so") for p in cache.glob("*" + suffix)}
 
     default = work / "default"
@@ -304,7 +304,7 @@ def check_offline_plan(prefix, guest, work):
     subprocess.run([runner, '--latc-translation-config-single',
                     '--latc-translation-config-out', config, app],
                    env=env, check=True, stdout=subprocess.PIPE, timeout=20)
-    source_sha = hashlib.sha256(app.read_bytes()).hexdigest()
+    source_sha = file_hash(app.read_bytes()).hex()
     disabled = ('daemon-disabled', 'client-disabled', 'artifact-disabled', 'artifact-default-disabled')
     for mode in ('sibling-fail', 'success', 'worker-timeout', 'worker-crash',
                  'queue-retry', 'client-exit', 'shutdown', *disabled):
@@ -496,7 +496,7 @@ os.execv(real, [real, *sys.argv[1:]])
         wait_for(socket_path.exists)
         source = work / "pipeline.elf"
         source.write_bytes(guest.read_bytes() + b"pipeline-generation")
-        source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+        source_sha = file_hash(source.read_bytes()).hex()
         entry = make_keys(latc, source, work / "entry.tbset")[0][0]
         initial = {(entry, 3)}
         late = {(entry + 5, 3), (entry + 10, 3)}
@@ -546,7 +546,7 @@ os.execv(real, [real, *sys.argv[1:]])
 
         shared = work / "shared.elf"
         shared.write_bytes(guest.read_bytes() + b"shared-session-source")
-        shared_sha = hashlib.sha256(shared.read_bytes()).hexdigest()
+        shared_sha = file_hash(shared.read_bytes()).hex()
         shared_entry = make_keys(latc, shared, work / "shared-entry.tbset")[0][0]
         shared_sets = [{(shared_entry + delta, 3)} for delta in (0, 5, 10)]
         for index, records in enumerate(shared_sets, 1):
@@ -578,7 +578,7 @@ os.execv(real, [real, *sys.argv[1:]])
 
         retry = work / "retry.elf"
         retry.write_bytes(guest.read_bytes() + b"retry-source")
-        retry_sha = hashlib.sha256(retry.read_bytes()).hexdigest()
+        retry_sha = file_hash(retry.read_bytes()).hex()
         retry_entry = make_keys(latc, retry, work / "retry-entry.tbset")[0][0]
         retry_keys = {(retry_entry, 3)}
         tb_key_set.write_key_set(retry, work / "retry.tbset", retry_keys)
@@ -601,7 +601,7 @@ os.execv(real, [real, *sys.argv[1:]])
 
         restart = work / "restart.elf"
         restart.write_bytes(guest.read_bytes() + b"restart-source")
-        restart_sha = hashlib.sha256(restart.read_bytes()).hexdigest()
+        restart_sha = file_hash(restart.read_bytes()).hex()
         restart_entry = make_keys(latc, restart,
                                   work / "restart-entry.tbset")[0][0]
         restart_keys = {(restart_entry, 3)}

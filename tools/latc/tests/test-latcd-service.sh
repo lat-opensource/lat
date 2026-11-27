@@ -8,6 +8,8 @@ fi
 
 latcd=$1
 latc=$2
+export LATC_TEST_FILE_DIGEST="$latc"
+export PYTHONPATH="$(dirname -- "$0")${PYTHONPATH:+:$PYTHONPATH}"
 runner=$3
 runtime_dir=$4
 guest=$5
@@ -167,7 +169,7 @@ stats=$kill_stats
 wait_stats 's["compiled"] == 1 and s["active_jobs"] == 0 and s["cache_owner_pid"] > 0'
 find "$owner_cache" -maxdepth 1 -type f \
   \( -name '*.so' -o -name '*.current' \) -print0 | sort -z | \
-  xargs -0 sha256sum >"$kill_phase/cache.before"
+  xargs -0 "$latc" file-digest >"$kill_phase/cache.before"
 test "$(wc -l <"$kill_phase/cache.before")" -ge 2
 data_second=$work/cache-owner-second-with-data
 mkdir -m 700 "$data_second"
@@ -182,7 +184,7 @@ grep -q 'cache is already owned by another latcd' \
   "$data_second/server.stderr"
 find "$owner_cache" -maxdepth 1 -type f \
   \( -name '*.so' -o -name '*.current' \) -print0 | sort -z | \
-  xargs -0 sha256sum >"$kill_phase/cache.after"
+  xargs -0 "$latc" file-digest >"$kill_phase/cache.after"
 cmp "$kill_phase/cache.before" "$kill_phase/cache.after"
 kill -TERM "$kill_pid"
 wait "$kill_pid"
@@ -259,6 +261,7 @@ stop_service
 
 start_service same-source-workers "$script_dir/fake-latc-slow.sh" --workers 2
 python3 - "$socket" "$guest" "$script_dir" <<'PY'
+from file_digest import file_hash
 import array
 import hashlib
 import os
@@ -271,7 +274,7 @@ import tempfile
 socket_path, source_path, script_dir = sys.argv[1:]
 sys.path.insert(0, script_dir)
 from tb_key_set import write_key_set
-source_sha = hashlib.sha256(open(source_path, "rb").read()).hexdigest()
+source_sha = file_hash(open(source_path, "rb").read()).hex()
 with open(source_path, "rb") as source:
     source.seek(24)
     entry = struct.unpack("<Q", source.read(8))[0]
@@ -301,7 +304,7 @@ for request_id, flags in ((101, 3), (102, 3)):
         tbset_fd = os.open(tbset.name, os.O_RDONLY)
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         connection.connect(socket_path)
-        request = struct.pack("=IHHIIQQ", 0x4c415444, 2, 32,
+        request = struct.pack("=IHHIIQQ", 0x4c415444, 4, 32,
                               1, 100, request_id, request_id)
         connection.sendmsg(
             [request],
@@ -330,6 +333,7 @@ assert values["accepted_sequence"] == values["published_sequence"], values
 PY
 wait_stats 's["compiled"] == 1 and s["active_jobs"] == 0 and s["running_sources"] == 0'
 python3 - "$cache" "$guest" "$script_dir" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
@@ -340,7 +344,7 @@ cache = Path(sys.argv[1])
 source = Path(sys.argv[2])
 sys.path.insert(0, sys.argv[3])
 from tb_key_set import read_key_set
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 with source.open("rb") as elf:
     elf.seek(24)
     entry = struct.unpack("<Q", elf.read(8))[0]
@@ -362,7 +366,7 @@ assert records == [(entry_rva, 3)], records
 assert sequence >= 1, sequence
 assert not (cache / f"{source_sha}.so").exists()
 current = json.loads((cache / f"{source_sha}.current").read_text())
-assert current["version"] == 3, current
+assert current["version"] == 7, current
 assert (cache / current["module"]).is_file(), current
 assert (cache / current["native"]).is_file(), current
 assert (cache / current["tbset"]).is_file(), current
@@ -423,7 +427,7 @@ with tempfile.NamedTemporaryFile() as tbset:
     tbset_fd = os.open(tbset.name, os.O_RDONLY)
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     connection.connect(socket_path)
-    request = struct.pack("=IHHIIQQ", 0x4c415444, 2, 32, 1, 100, 103, 103)
+    request = struct.pack("=IHHIIQQ", 0x4c415444, 4, 32, 1, 100, 103, 103)
     connection.sendmsg([request], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
                                     array.array("i", [source_fd, tbset_fd]))])
     response = connection.recv(264)
@@ -438,6 +442,7 @@ PY
 grep -q '^status=0$' "$phase/compact-flush.client"
 wait_stats 's["compiled"] == 2 and s["active_jobs"] == 0'
 python3 - "$cache" "$guest" "$script_dir" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
@@ -447,7 +452,7 @@ import sys
 cache, source = Path(sys.argv[1]), Path(sys.argv[2])
 sys.path.insert(0, sys.argv[3])
 from tb_key_set import read_key_set
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 with source.open("rb") as elf:
     elf.seek(24)
     entry = struct.unpack("<Q", elf.read(8))[0]
@@ -466,7 +471,7 @@ current = json.loads((cache / f"{source_sha}.current").read_text())
 _, sequence, records = read_key_set(cache / current["tbset"])
 assert sequence >= 2, sequence
 assert records == [(entry_rva, 3), (entry_rva + 5, 3)], records
-assert current["version"] == 3, current
+assert current["version"] == 7, current
 assert (cache / current["native"]).is_file(), current
 assert len(list(cache.glob(f"{source_sha}-*.so"))) == 1
 assert len(list(cache.glob(f"{source_sha}-*.native*"))) == 1
@@ -504,19 +509,21 @@ submit_source "$socket" "$guest" "$phase/initial.client"
   >"$phase/initial-flush.client"
 test "$(wc -l <"$native_aware_counter")" -eq 1
 python3 - "$cache" "$guest" "$phase/initial-generation.json" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
 import sys
 
 cache, source, output = map(Path, sys.argv[1:])
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 manifest = json.loads((cache / f"{source_sha}.current").read_text())
 output.write_text(json.dumps({name: manifest[name]
                               for name in ("module", "native")},
                              sort_keys=True))
 PY
 python3 - "$cache" "$guest" "$phase/covered.tbset" "$script_dir" "$latc" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
@@ -528,7 +535,7 @@ cache, source, output = map(Path, sys.argv[1:4])
 sys.path.insert(0, sys.argv[4])
 from tb_key_set import read_key_set, write_key_set
 latc = Path(sys.argv[5])
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 manifest = json.loads((cache / f"{source_sha}.current").read_text())
 _, _, records = read_key_set(cache / manifest["tbset"])
 assert len(records) == 1
@@ -563,6 +570,7 @@ grep -q '^status=0$' "$phase/covered-flush.client"
 test "$(wc -l <"$native_aware_counter")" -eq 1
 python3 - "$cache" "$guest" "$phase/initial-generation.json" \
   "$script_dir" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
@@ -571,7 +579,7 @@ import sys
 cache, source, initial = map(Path, sys.argv[1:4])
 sys.path.insert(0, sys.argv[4])
 from tb_key_set import read_key_set
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 manifest = json.loads((cache / f"{source_sha}.current").read_text())
 assert {name: manifest[name] for name in ("module", "native")} == \
        json.loads(initial.read_text())
@@ -602,7 +610,7 @@ start_service retained-coverage "$retained_compiler" --flush-only
 submit_source "$socket" "$guest" "$phase/initial.client"
 "$latcd" --flush-source --socket "$socket" "$guest" \
   >"$phase/initial-flush.client"
-retained_sha=$(sha256sum "$guest" | cut -d ' ' -f 1)
+retained_sha=$("$latc" file-digest "$guest" | cut -d ' ' -f 1)
 retained_old_module=$(python3 - "$cache/$retained_sha.current" <<'PY'
 import json
 import sys
@@ -612,6 +620,7 @@ PY
 "$latc" emit-module-tbset "$cache/$retained_old_module" \
   -o "$phase/old-actual.tbset"
 python3 - "$cache" "$guest" "$phase" "$script_dir" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
@@ -620,7 +629,7 @@ import sys
 cache, source, phase = map(Path, sys.argv[1:4])
 sys.path.insert(0, sys.argv[4])
 from tb_key_set import read_key_set, write_key_set
-sha = hashlib.sha256(source.read_bytes()).hexdigest()
+sha = file_hash(source.read_bytes()).hex()
 manifest = json.loads((cache / f"{sha}.current").read_text())
 _, _, observed = read_key_set(cache / manifest["tbset"])
 _, _, actual = read_key_set(phase / "old-actual.tbset")
@@ -668,22 +677,24 @@ submit_source "$socket" "$guest" "$phase/initial.client"
   >"$phase/initial-flush.client"
 grep -q '^status=0$' "$phase/initial-flush.client"
 python3 - "$cache" "$guest" "$phase/published.json" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
 import sys
 
 cache, source, output = map(Path, sys.argv[1:])
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 manifest_path = cache / f"{source_sha}.current"
 manifest = json.loads(manifest_path.read_text())
 paths = [manifest_path] + [cache / manifest[name]
                            for name in ("module", "native", "tbset")]
-state = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+state = {path.name: file_hash(path.read_bytes()).hex()
          for path in paths}
 output.write_text(json.dumps(state, sort_keys=True))
 PY
 python3 - "$cache" "$guest" "$phase/delta.tbset" "$script_dir" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
@@ -692,7 +703,7 @@ import sys
 cache, source, output = map(Path, sys.argv[1:4])
 sys.path.insert(0, sys.argv[4])
 from tb_key_set import read_key_set, write_key_set
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 manifest = json.loads((cache / f"{source_sha}.current").read_text())
 _, _, records = read_key_set(cache / manifest["tbset"])
 assert records
@@ -708,19 +719,20 @@ atomic_status=$?
 set -e
 test "$atomic_status" -ne 0
 python3 - "$cache" "$guest" "$phase/published.json" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
 import sys
 
 cache, source, snapshot = map(Path, sys.argv[1:])
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 manifest_path = cache / f"{source_sha}.current"
 manifest = json.loads(manifest_path.read_text())
 paths = [manifest_path] + [cache / manifest[name]
                            for name in ("module", "native", "tbset")]
 expected = json.loads(snapshot.read_text())
-actual = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+actual = {path.name: file_hash(path.read_bytes()).hex()
           for path in paths}
 assert actual == expected, (actual, expected)
 assert len(list(cache.glob(f"{source_sha}-*.so"))) == 1
@@ -734,6 +746,7 @@ sleep 0.05
   >"$phase/retry-flush.client"
 grep -q '^status=0$' "$phase/retry-flush.client"
 python3 - "$cache" "$guest" "$script_dir" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
@@ -742,7 +755,7 @@ import sys
 cache, source = map(Path, sys.argv[1:3])
 sys.path.insert(0, sys.argv[3])
 from tb_key_set import read_key_set
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 manifest = json.loads((cache / f"{source_sha}.current").read_text())
 _, _, records = read_key_set(cache / manifest["tbset"])
 assert {flags for _, flags in records} == {3}, records
@@ -831,8 +844,8 @@ if submit_source "$socket" "$work/d.elf" "$phase/d.client" --priority 1 \
 fi
 grep -q '^status=6$' "$phase/d.client"
 wait_stats 's["compiled"] == 3 and s["active_jobs"] == 0'
-b_sha=$(sha256sum "$work/b.elf" | cut -d ' ' -f 1)
-c_sha=$(sha256sum "$work/c.elf" | cut -d ' ' -f 1)
+b_sha=$("$latc" file-digest "$work/b.elf" | cut -d ' ' -f 1)
+c_sha=$("$latc" file-digest "$work/c.elf" | cut -d ' ' -f 1)
 python3 - "$cache" "$b_sha" "$c_sha" <<'PY'
 import json
 import os
@@ -877,22 +890,24 @@ submit_source "$socket" "$guest" "$phase/initial.client"
   >"$phase/initial-flush.client"
 grep -q '^status=0$' "$phase/initial-flush.client"
 python3 - "$cache" "$guest" "$phase/published.json" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
 import sys
 
 cache, source, output = map(Path, sys.argv[1:])
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 manifest_path = cache / f"{source_sha}.current"
 manifest = json.loads(manifest_path.read_text())
 paths = [manifest_path] + [cache / manifest[name]
                            for name in ("module", "native", "tbset")]
 output.write_text(json.dumps(
-    {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+    {path.name: file_hash(path.read_bytes()).hex()
      for path in paths}, sort_keys=True))
 PY
 python3 - "$cache" "$guest" "$phase/delta.tbset" "$script_dir" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 import sys
@@ -901,7 +916,7 @@ from pathlib import Path
 cache, source, output = map(Path, sys.argv[1:4])
 sys.path.insert(0, sys.argv[4])
 from tb_key_set import read_key_set, write_key_set
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 manifest = json.loads((cache / f"{source_sha}.current").read_text())
 _, _, records = read_key_set(cache / manifest["tbset"])
 candidate = records[0][0] + 5
@@ -917,31 +932,33 @@ grep -q 'incremental compile failed, retrying full compile' \
   "$phase/server.stderr"
 wait_stats 's["compiled"] == 2 and s["failed"] == 0 and s["active_jobs"] == 0'
 python3 - "$cache" "$guest" "$phase/published.json" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
 import sys
 
 cache, source, snapshot = map(Path, sys.argv[1:])
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 manifest_path = cache / f"{source_sha}.current"
 manifest = json.loads(manifest_path.read_text())
 paths = [manifest_path] + [cache / manifest[name]
                            for name in ("module", "native", "tbset")]
 expected = json.loads(snapshot.read_text())
-actual = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+actual = {path.name: file_hash(path.read_bytes()).hex()
           for path in paths}
 assert actual != expected, (actual, expected)
 print(cache / manifest["module"])
 PY
 module=$(python3 - "$cache" "$guest" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
 import sys
 
 cache, source = map(Path, sys.argv[1:])
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 manifest = json.loads((cache / f"{source_sha}.current").read_text())
 print(cache / manifest["module"])
 PY
@@ -955,19 +972,20 @@ submit_source "$socket" "$guest" "$phase/a.client"
   >"$phase/a-flush.client"
 grep -q '^status=0$' "$phase/a-flush.client"
 python3 - "$cache" "$guest" "$phase/published.json" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
 import sys
 
 cache, source, output = map(Path, sys.argv[1:])
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 manifest_path = cache / f"{source_sha}.current"
 manifest = json.loads(manifest_path.read_text())
 paths = [manifest_path] + [cache / manifest[name]
                            for name in ("module", "native", "tbset")]
 output.write_text(json.dumps(
-    {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+    {path.name: file_hash(path.read_bytes()).hex()
      for path in paths}, sort_keys=True))
 PY
 orphan=$cache/0000000000000000000000000000000000000000000000000000000000000000-1111111111111111111111111111111111111111111111111111111111111111.native
@@ -983,19 +1001,20 @@ set -e
 test "$capacity_status" -ne 0
 wait_stats 's["failed"] == 1 and s["active_jobs"] == 0'
 python3 - "$cache" "$guest" "$phase/published.json" <<'PY'
+from file_digest import file_hash
 import hashlib
 import json
 from pathlib import Path
 import sys
 
 cache, source, snapshot = map(Path, sys.argv[1:])
-source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+source_sha = file_hash(source.read_bytes()).hex()
 manifest_path = cache / f"{source_sha}.current"
 manifest = json.loads(manifest_path.read_text())
 paths = [manifest_path] + [cache / manifest[name]
                            for name in ("module", "native", "tbset")]
 expected = json.loads(snapshot.read_text())
-actual = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+actual = {path.name: file_hash(path.read_bytes()).hex()
           for path in paths}
 assert actual == expected, (actual, expected)
 PY

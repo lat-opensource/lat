@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "lat-file-digest.h"
 #include "plan-cfg.h"
 #include "latc-build-id.h"
 #include "lat-translation-config.h"
@@ -17,7 +18,7 @@
 
 /* Version 2: fixed little-endian header, then tables in this order. */
 enum {
-    CFG_VERSION = 2, CFG_HEADER_BYTES = 304,
+    CFG_VERSION = 4, CFG_HEADER_BYTES = 304,
     CFG_FUNCTION_BYTES = 48, CFG_TB_BYTES = 48, CFG_EDGE_BYTES = 24,
     CFG_RANGE_BYTES = 16, CFG_INBOUND_BYTES = 16,
     CFG_OPTIONS = 16, CFG_PAYLOAD_BYTES = 24, CFG_COUNTS = 32,
@@ -101,11 +102,11 @@ static uint64_t get64(const uint8_t *src)
 
 static void hash_bytes(const void *data, size_t bytes, uint8_t digest[32])
 {
-    GChecksum *sha = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *sha = lat_file_digest_new();
     gsize length = 32;
-    g_checksum_update(sha, data, bytes);
-    g_checksum_get_digest(sha, digest, &length);
-    g_checksum_free(sha);
+    lat_file_digest_update(sha, data, bytes);
+    lat_file_digest_get(sha, digest, &length);
+    lat_file_digest_free(sha);
 }
 
 static bool payload_size(const uint64_t count[COUNT_FIELDS], uint64_t *size)
@@ -132,14 +133,14 @@ static bool payload_size(const uint64_t count[COUNT_FIELDS], uint64_t *size)
     return true;
 }
 
-static int write_record(FILE *file, GChecksum *sha, const void *record, size_t n)
+static int write_record(FILE *file, LatFileDigest *sha, const void *record, size_t n)
 {
     if (fwrite(record, 1, n, file) != n) return -1;
-    g_checksum_update(sha, record, n);
+    lat_file_digest_update(sha, record, n);
     return 0;
 }
 
-static int write_tables(FILE *file, GChecksum *sha, const CfgProgram *cfg)
+static int write_tables(FILE *file, LatFileDigest *sha, const CfgProgram *cfg)
 {
     uint8_t data[CFG_FUNCTION_BYTES];
     uint64_t name_offset = 0;
@@ -230,12 +231,12 @@ int latc_plan_cfg_write(const char *path, const LatcPlanCfgIdentity *identity,
     int fd = open(path, O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_WRONLY, 0600);
     if (fd < 0) return fail(error, error_size, "cannot create base CFG artifact");
     FILE *file = fdopen(fd, "wb");
-    GChecksum *sha = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *sha = lat_file_digest_new();
     int result = -1;
     if (file && fwrite(header, 1, sizeof(header), file) == sizeof(header) &&
         !write_tables(file, sha, program)) {
         gsize len = sizeof(info->payload_sha);
-        g_checksum_get_digest(sha, header + CFG_PAYLOAD_SHA, &len);
+        lat_file_digest_get(sha, header + CFG_PAYLOAD_SHA, &len);
         if (!fseeko(file, 0, SEEK_SET) &&
             fwrite(header, 1, sizeof(header), file) == sizeof(header) &&
             !fflush(file) && !fchmod(fd, 0400) && !fsync(fd)) {
@@ -249,7 +250,7 @@ int latc_plan_cfg_write(const char *path, const LatcPlanCfgIdentity *identity,
         unlink(path);
         result = fail(error, error_size, "cannot write or sync base CFG artifact");
     }
-    g_checksum_free(sha);
+    lat_file_digest_free(sha);
     return result;
 }
 

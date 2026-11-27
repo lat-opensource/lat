@@ -248,6 +248,7 @@ static void check_registration_clients(const LatcdConfig *config, int source,
     free(canonical);
     int channel = latcd_client_open_channel(config->socket_path, LATC_BUILD_ID,
         cache_digest, error, sizeof(error));
+    if (channel < 0) g_test_message("channel hello failed: %s", error);
     g_assert_cmpint(channel, >=, 0);
     for (unsigned mode = 0; mode < 2; mode++) {
         if (!mode) {
@@ -538,8 +539,7 @@ static void check_bitmap_inventory(const char *parent, const char *source,
     for (uint32_t i = 0; i < 174; i++) {
         memcpy(input + length, &i, sizeof(i));
         g_assert_true(g_file_set_contents(snapshot, input, length + sizeof(i), NULL));
-        g_autofree char *hex = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
-            (uint8_t *)input, length + sizeof(i));
+        g_autofree char *hex = lat_file_digest_hex((uint8_t *)input, length + sizeof(i));
         uint8_t digest[32];
         g_assert_cmpint(hex_digest(hex, digest), ==, 0);
         int fd;

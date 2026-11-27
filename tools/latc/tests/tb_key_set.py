@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Read and write the binary LAT TB key-set test format."""
 
-import hashlib
+from file_digest import file_hash
 from pathlib import Path
 import struct
 import sys
 
 
 MAGIC = b"LATTBKS\0"
-VERSION = 1
+VERSION = 3
 CODE64 = 1
 PARALLEL = 2
 HEADER = struct.Struct("<8sII32sQQ")
@@ -16,7 +16,7 @@ RECORD = struct.Struct("<QII")
 
 
 def write_key_set(source: Path, output: Path, records, sequence: int = 0):
-    write_key_set_digest(hashlib.sha256(source.read_bytes()).digest(), output,
+    write_key_set_digest(file_hash(source.read_bytes()), output,
                          records, sequence)
 
 

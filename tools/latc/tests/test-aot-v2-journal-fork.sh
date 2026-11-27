@@ -41,7 +41,7 @@ while [ ! -S "$socket" ] && kill -0 "$daemon_pid" 2>/dev/null; do
 done
 test -S "$socket"
 
-source_sha=$(sha256sum "$guest" | awk '{print $1}')
+source_sha=$("$prefix/bin/latc" file-digest "$guest" | awk '{print $1}')
 python3 "$script_dir/make-symbol-tbset.py" "$guest" '^fork_hot_value$' \
     "$work/fork.tbset"
 LD_LIBRARY_PATH="$prefix/lib" LAT_LD_PREFIX="$rootfs" \
@@ -49,7 +49,7 @@ LD_LIBRARY_PATH="$prefix/lib" LAT_LD_PREFIX="$rootfs" \
     "$prefix/bin/latc" "$prefix/bin/latx-x86_64" "$guest" "$prefix/lib" \
     "$work/fork.so" "$work/fork.tbset" >"$work/compile.stdout"
 cp "$work/fork.so" "$work/cache/$source_sha.so"
-printf '{"version":2,"module":"%s.so"}\n' "$source_sha" \
+printf '{"version":6,"module":"%s.so"}\n' "$source_sha" \
     >"$work/cache/$source_sha.current"
 chmod 444 "$work/cache/$source_sha.current"
 

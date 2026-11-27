@@ -92,7 +92,7 @@ connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
 connection.connect(sys.argv[1])
 source = os.open(sys.argv[2], os.O_RDWR)
 tbset = os.open(sys.argv[3], os.O_RDONLY)
-request = struct.pack("=IHHIIQQ", 0x4c415444, 2, 32, 1, 100, 42, 42)
+request = struct.pack("=IHHIIQQ", 0x4c415444, 4, 32, 1, 100, 42, 42)
 connection.sendmsg([request], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
                                array.array("i", [source, tbset]))])
 response = connection.recv(264)
@@ -127,11 +127,11 @@ test -z "$(find "$invalid_cache/.tmp" -mindepth 1 -maxdepth 1 -print -quit)"
 cache=$work/cache
 mkdir -m 700 "$cache"
 published_cache=$cache
-source_sha=$(sha256sum "$guest" | cut -d ' ' -f 1)
-tbset_sha=$(sha256sum "$guest_tbset" | cut -d ' ' -f 1)
+source_sha=$("$latc" file-digest "$guest" | cut -d ' ' -f 1)
+tbset_sha=$("$latc" file-digest "$guest_tbset" | cut -d ' ' -f 1)
 module_name=$source_sha-$tbset_sha.so
 cp /bin/true "$cache/$module_name"
-bad_module_sha=$(sha256sum "$cache/$module_name" | cut -d ' ' -f 1)
+bad_module_sha=$("$latc" file-digest "$cache/$module_name" | cut -d ' ' -f 1)
 start_once "$work/publish.sock" "$cache" "$latc"
 timeout 60 "$latcd" --submit --socket "$work/publish.sock" \
   --tbset "$guest_tbset" "$guest" >"$work/publish.client"
@@ -146,7 +146,7 @@ PY
 module=$cache/$module_name
 test -f "$module"
 test "$(stat -c %a "$module")" = 444
-test "$(sha256sum "$module" | cut -d ' ' -f 1)" != "$bad_module_sha"
+test "$("$latc" file-digest "$module" | cut -d ' ' -f 1)" != "$bad_module_sha"
 "$latc" inspect-module --json "$module" >"$work/module.json"
 python3 - "$work/module.json" "$source_sha" <<'PY'
 import json
@@ -215,10 +215,10 @@ chmod 0444 "$eviction_cache/$module_name"
 touch -t 200001010000 "$eviction_cache/$module_name"
 cp "$guest" "$work/eviction-input.elf"
 printf x >>"$work/eviction-input.elf"
-eviction_sha=$(sha256sum "$work/eviction-input.elf" | cut -d ' ' -f 1)
+eviction_sha=$("$latc" file-digest "$work/eviction-input.elf" | cut -d ' ' -f 1)
 eviction_tbset=$work/eviction.tbset
 python3 "$script_dir/make-tbset.py" "$work/eviction-input.elf" "$eviction_tbset"
-eviction_tbset_sha=$(sha256sum "$eviction_tbset" | cut -d ' ' -f 1)
+eviction_tbset_sha=$("$latc" file-digest "$eviction_tbset" | cut -d ' ' -f 1)
 eviction_module=$eviction_sha-$eviction_tbset_sha.so
 cache_limit=$(python3 - "$cache" "$source_sha" <<'PY'
 import json
@@ -247,7 +247,7 @@ test ! -e "$eviction_cache/$source_sha.current"
 
 versioned_cache=$work/versioned-eviction-cache
 mkdir -m 700 "$versioned_cache"
-old_tbset=$(printf old-tbset | sha256sum | cut -d ' ' -f 1)
+old_tbset=$(printf old-tbset | "$latc" file-digest | cut -d ' ' -f 1)
 old_name=$source_sha-$old_tbset.so
 cp "$module" "$versioned_cache/$old_name"
 chmod 0444 "$versioned_cache/$old_name"

@@ -189,8 +189,7 @@ static int test_deferred_request(const char *work)
     if (!g_file_set_contents(source_path, (void *)&elf, sizeof(elf), NULL)) {
         return test_fail("cannot create deferred source");
     }
-    char *digest_text = g_compute_checksum_for_data(
-        G_CHECKSUM_SHA256, (const guchar *)&elf, sizeof(elf));
+    char *digest_text = lat_file_digest_hex((const guchar *)&elf, sizeof(elf));
     uint8_t digest[32];
     if (!digest_text || hex_digest(digest_text, digest)) {
         g_free(digest_text);

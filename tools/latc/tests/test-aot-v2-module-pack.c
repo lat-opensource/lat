@@ -1,3 +1,4 @@
+#include "lat-file-digest.h"
 #include "lat-native-image.h"
 #include "lat-eflags-link.h"
 #include "lat-aot-v2.h"
@@ -279,11 +280,11 @@ static void test_pe_config(const char *directory, const char *path)
            fixture_size - old->code_offset);
     LatNativeTbV1 *tb = (void *)(image + header->tb_table_offset);
     tb->flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL;
-    GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(sum, pe, sizeof(pe));
+    LatFileDigest *sum = lat_file_digest_new();
+    lat_file_digest_update(sum, pe, sizeof(pe));
     gsize digest_size = sizeof(header->guest_sha256);
-    g_checksum_get_digest(sum, header->guest_sha256, &digest_size);
-    g_checksum_free(sum);
+    lat_file_digest_get(sum, header->guest_sha256, &digest_size);
+    lat_file_digest_free(sum);
 
     LatTranslationConfig config;
     g_assert_cmpint(lat_translation_config_init(&config, build,

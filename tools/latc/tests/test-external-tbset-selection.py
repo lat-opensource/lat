@@ -82,7 +82,7 @@ def main():
 
         duplicate = work / "duplicate.tbset"
         duplicate.write_bytes(
-            HEADER.pack(b"LATTBKS\0", 1, HEADER.size, digest,
+            HEADER.pack(b"LATTBKS\0", 3, HEADER.size, digest,
                         len(selected) + 1, sequence) +
             b"".join(RECORD.pack(rva, flags, 0) for rva, flags in selected) +
             RECORD.pack(selected[0][0], selected[0][1], 0))
@@ -110,7 +110,7 @@ def main():
         overflow = work / "overflow.tbset"
         write_key_set_digest(digest, overflow, [((1 << 64) - 1, 3)])
         excessive = work / "excessive.tbset"
-        excessive.write_bytes(HEADER.pack(b"LATTBKS\0", 1, HEADER.size, digest,
+        excessive.write_bytes(HEADER.pack(b"LATTBKS\0", 3, HEADER.size, digest,
                                           (1 << 64) - 1, sequence))
         one = work / "one.tbset"
         write_key_set_digest(digest, one, selected[:1], sequence)

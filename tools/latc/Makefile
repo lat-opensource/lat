@@ -36,6 +36,19 @@ CFG_SRC := \
 CFG_OBJ := $(CFG_SRC:%.c=$(BUILD)/%.o)
 CAPSTONE_OBJ := $(CAPSTONE_SRC:%.c=$(BUILD)/capstone/%.o)
 FORMAT_OBJ := $(BUILD)/format/bundle.o
+FILE_DIGEST_OBJ := $(BUILD)/aot-v2/common/file-digest.o \
+	$(addprefix $(BUILD)/aot-v2/common/blake3/,blake3.o blake3_dispatch.o blake3_portable.o)
+ifneq ($(filter loongarch64-%,$(shell $(CC) -dumpmachine)),)
+FILE_DIGEST_OBJ += $(BUILD)/aot-v2/common/blake3/blake3_lsx.o
+$(FILE_DIGEST_OBJ): CPPFLAGS += -DLAT_BLAKE3_HAS_LSX=1
+$(BUILD)/aot-v2/common/blake3/blake3_lsx.o: CFLAGS += -mlsx -fno-lto
+ifeq ($(shell $(CC) -mlasx -x c -fsyntax-only /dev/null >/dev/null 2>&1 && printf yes),yes)
+FILE_DIGEST_OBJ += $(BUILD)/aot-v2/common/blake3/blake3_lasx.o
+$(FILE_DIGEST_OBJ): CPPFLAGS += -DLAT_BLAKE3_HAS_LASX=1
+$(BUILD)/aot-v2/common/blake3/blake3_lasx.o: CPPFLAGS += -DLAT_BLAKE3_HAS_LSX=1
+$(BUILD)/aot-v2/common/blake3/blake3_lasx.o: CFLAGS += -mlasx -fno-lto
+endif
+endif
 
 .PHONY: test-aot-v2-long-host-tb
 .PHONY: all clean test test-native test-native-shell test-native-long-tb \
@@ -352,6 +365,7 @@ $(BUILD)/tests/test-cfg: tests/test-cfg.c $(BUILD)/liblatc_cfg.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 test: all $(BUILD)/tests/cfg-fixture $(BUILD)/tests/test-cfg \
+	$(BUILD)/tests/test-file-digest \
 	$(BUILD)/tests/test-native-constants \
 $(BUILD)/tests/test-native-migration-v12 \
 	$(BUILD)/tests/test-native-tu-plan \
@@ -494,6 +508,7 @@ $(BUILD)/tests/test-native-migration-v12 \
 	mkdir -p "$${TMPDIR:-$$HOME/tmp}"
 	TMPDIR="$${TMPDIR:-$$HOME/tmp}" $(BUILD)/tests/test-auto-config
 	$(BUILD)/tests/test-precompile
+	$(BUILD)/tests/test-file-digest
 	$(BUILD)/tests/test-translation-config
 	$(BUILD)/tests/test-single-current
 	$(BUILD)/tests/test-aot-v2-guest-elf-map \
@@ -1014,6 +1029,7 @@ $(BUILD)/tests/test-aot-v2-translated-module: \
 	  $(BUILD)/aot-v2/runtime/pe-image.o \
 	  $(BUILD)/aot-v2/common/translation-config.o \
 	  native/runtime/guest-loader.c \
+	  $(FILE_DIGEST_OBJ) \
 	  -L$(BUILD)/aot-v2 -Wl,--no-as-needed \
 	  -l:liblat-aot-runtime.so.2 -ldl -pthread $(LDLIBS)
 
@@ -1427,7 +1443,20 @@ $(BUILD)/tests/test-aot-v2-guest-pe-map: \
 		aot-v2/runtime/pe-image.c aot-v2/runtime/pe-image.h \
 		aot-v2/runtime/guest-pe-map.c aot-v2/runtime/guest-pe-map.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c %.o,$^) $(LDLIBS)
+
+$(BUILD)/tests/test-file-digest: aot-v2/tests/test-file-digest.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(BUILD)/latc $(BUILD)/latcd/latcd $(addprefix $(BUILD)/tests/, \
+	test-file-digest test-journal-store test-tb-key-set test-latcd-channel \
+	test-latcd-coverage test-latcd-session test-tb-closure test-static-capability \
+	test-plan-cfg test-tbset-selection test-module-coverage test-precompile \
+	test-aot-v2-translated-module test-native-format test-native-constants \
+	make-provenance-tu-bundle test-native-migration-v12 test-native-tu-plan \
+	test-native-tu-extract test-native-tu-audit test-aot-v2-module-pack \
+	test-aot-v2-guest-elf-map test-aot-v2-guest-pe-map): $(FILE_DIGEST_OBJ)
 
 $(BUILD)/tests/test-x86-linux-user: tests/test-x86-linux-user.c \
 		native/runtime/x86-linux-user.c
@@ -1640,7 +1669,14 @@ $(BUILD)/compiler/tbplan.d $(BUILD)/compiler/plan-cfg.d \
 	$(BUILD)/compiler/tbset.d $(BUILD)/format/bundle.d \
 	$(BUILD)/native/format/native-tu-plan.d \
 	$(BUILD)/native/format/native-tu-audit.d \
+	$(BUILD)/native/format/native-migration-v12.d \
 	$(BUILD)/native/format/native-image.d \
+	$(FILE_DIGEST_OBJ:.o=.d) \
+	$(BUILD)/latcd/protocol.d $(BUILD)/latcd/main.d $(BUILD)/latcd/precompile.d \
+	$(BUILD)/aot-v2/runtime/latcd-client.d \
+	$(BUILD)/aot-v2/common/tb-key-set.d \
+	$(BUILD)/aot-v2/common/single-current.d \
+	$(BUILD)/aot-v2/compiler/module-inspect.d \
 	$(BUILD)/aot-v2/compiler/module-pack.d \
 	$(BUILD)/aot-v2/runtime/elf-validate.d \
 	$(BUILD)/aot-v2/runtime/registry.d \

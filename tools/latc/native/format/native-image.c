@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "lat-file-digest.h"
 #include "native-image.h"
 #include "lat-translation-config.h"
 #include "../../aot-v2/runtime/pe-image.h"
@@ -149,10 +150,10 @@ static int validate_pe_guest(const LatNativeImageHeaderV2 *header,
     if (sealed) return 0; /* The supervisor verified and sealed these bytes. */
     uint8_t digest[32];
     gsize digest_size = sizeof(digest);
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(checksum, guest, header->guest_image_size);
-    g_checksum_get_digest(checksum, digest, &digest_size);
-    g_checksum_free(checksum);
+    LatFileDigest *checksum = lat_file_digest_new();
+    lat_file_digest_update(checksum, guest, header->guest_image_size);
+    lat_file_digest_get(checksum, digest, &digest_size);
+    lat_file_digest_free(checksum);
     if (memcmp(digest, header->guest_sha256, sizeof(digest))) {
         return invalid(error, error_size, "PE native guest digest mismatch");
     }

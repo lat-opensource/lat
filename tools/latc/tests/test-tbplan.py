@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Audit real discovery plans, rechunk identity and corrupt-plan refusal."""
 import configparser
-import hashlib
+from file_digest import file_hash
 import json
 import os
 from pathlib import Path
@@ -27,8 +27,8 @@ def main():
                    for i in range(phnum)
                    if struct.unpack_from('<I', data, phoff + i * phsize)[0] == 1)
         source = root / 'input.tbset'
-        source.write_bytes(HEADER.pack(b'LATTBKS\0', 1, 64,
-            hashlib.sha256(data).digest(), 1, 17) + KEY.pack(entry-base, 3, 0))
+        source.write_bytes(HEADER.pack(b'LATTBKS\0', 3, 64,
+            file_hash(data), 1, 17) + KEY.pack(entry-base, 3, 0))
         env = {**os.environ, 'LATC_TBSET_SELECTION': 'bounded',
                'LATC_TBSET_CLOSURE_LIMIT': '1'}
         for mode in ('exact', 'exact-static'):
@@ -52,8 +52,8 @@ def main():
             tb = struct.unpack_from('<6QII', content, tb_offset)
             assert tb == (entry, entry+1, entry, 0, 0, 1, 0, 7), tb
         invalid = root / 'invalid.tbset'
-        invalid.write_bytes(HEADER.pack(b'LATTBKS\0', 1, 64,
-            hashlib.sha256(data).digest(), 1, 17) + KEY.pack(0, 3, 0))
+        invalid.write_bytes(HEADER.pack(b'LATTBKS\0', 3, 64,
+            file_hash(data), 1, 17) + KEY.pack(0, 3, 0))
         for mode in ('exact', 'exact-static'):
             command = [latc, 'compile', guest, '-o', root/'invalid.bundle',
                        '--runner', guest, '--tbset', invalid]
@@ -88,8 +88,8 @@ def main():
         assert len(set(identities)) == 1
         exact_keys = [(entry - base + n, 3, 0) for n in range(5)]
         exact_input = root/'exact-input.tbset'
-        exact_input.write_bytes(HEADER.pack(b'LATTBKS\0', 1, 64,
-            hashlib.sha256(data).digest(), len(exact_keys), 19) +
+        exact_input.write_bytes(HEADER.pack(b'LATTBKS\0', 3, 64,
+            file_hash(data), len(exact_keys), 19) +
             b''.join(KEY.pack(*key) for key in exact_keys))
         exact_env = dict(env, LATC_TBSET_SELECTION='exact-static')
         exact_identities = []
@@ -121,8 +121,8 @@ def main():
         # always ignored non-executable input keys rather than translating them.
         invalid_key = (0, 3, 0)
         original = source.read_bytes()
-        source.write_bytes(HEADER.pack(b'LATTBKS\0', 1, 64,
-            hashlib.sha256(data).digest(), 2, 17) + KEY.pack(*invalid_key) + original[64:])
+        source.write_bytes(HEADER.pack(b'LATTBKS\0', 3, 64,
+            file_hash(data), 2, 17) + KEY.pack(*invalid_key) + original[64:])
         subprocess.run([latc, 'plan-tbset', guest, source, root/'outside-plan'], env=env, check=True)
         outside = configparser.ConfigParser()
         outside.read(root/'outside-plan/plan.ini')

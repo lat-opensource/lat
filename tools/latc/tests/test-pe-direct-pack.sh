@@ -19,7 +19,7 @@ export LD_LIBRARY_PATH="$prefix/lib" LATX_AOT=0 LATX_AOT_V2=1 LATX_AOT_V2_AUTOST
 export LATC_SINGLE_GEN_CONFIG_VERIFY="$PWD/effective"
 export LATC_SINGLE_GEN_PUBLISH_REQUESTS="$PWD/requests"
 export LATC_SINGLE_GEN_STATIC_REQUESTS=1 LATC_TBSET_SELECTION=exact-static
-export LATC_TRUSTED_SOURCE_SHA256=$(sha256sum "$guest" | cut -d ' ' -f 1)
+export LATC_TRUSTED_SOURCE_BLAKE3_256=$("$latc" file-digest "$guest" | cut -d ' ' -f 1)
 export LATC_TBPLAN_BATCH_SIZE=256 LATC_COMPILE_TIMING=1
 unset LATC_SINGLE_GEN_DIRECT_PACK LATC_REUSE_STAGE1_BUNDLE LATC_EXPERIMENT_SEALED_STAGE1 LATC_STAGE1_CFG_MODE
 "$prefix/libexec/latc/scripts/compile-aot-v2-module.sh" "$latc" "$runner" \

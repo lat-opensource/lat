@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise original PE identity and executable RVAs in an exact bundle."""
 
-import hashlib
+from file_digest import file_hash
 import json
 import os
 from pathlib import Path
@@ -44,7 +44,7 @@ def test(latc, work):
     pe.write_bytes(source)
     write_key_set(pe, keys, [(ENTRY, 3)])
     env = os.environ | {"LATC_TBSET_SELECTION": "exact",
-                        "LATC_TRUSTED_SOURCE_SHA256": "0" * 64}
+                        "LATC_TRUSTED_SOURCE_BLAKE3_256": "0" * 64}
     cmd = [latc, "compile", pe, "-o", bundle, "--runner", latc, "--tbset", keys]
 
     def run(argv, failure=None, **kwargs):
@@ -57,7 +57,7 @@ def test(latc, work):
 
     run(cmd, env=env)
     info = json.loads(run([latc, "inspect", "--json", bundle]))
-    assert info["guest_sha256"] == hashlib.sha256(source).hexdigest(), info
+    assert info["guest_sha256"] == file_hash(source).hex(), info
     assert info["selected_tbs"] == info["tbs"] == 1, info
     data = bundle.read_bytes()
     cfg = info["runner_size"] + info["guest_size"]

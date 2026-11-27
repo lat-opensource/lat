@@ -36,7 +36,7 @@ environment file is required for the default deployment.
 The default cache is `${XDG_CACHE_HOME:-$HOME/.cache}/lat-aot-v2/<build-id>/live`.
 
 `latcd` defaults to single generation. It publishes only the `.so` module and
-version-4 `.current` for each ELF. Once the first publication is durable,
+version-6 `.current` for each ELF. Once the first publication is durable,
 new runner process trees use that cache read-only without contacting `latcd`.
 No separate cold or warm environment variable is required. Uncovered code
 continues to use JIT unless strict AOT is requested. `LATCD_SINGLE_GENERATION=0`
@@ -54,7 +54,7 @@ precompilation on a cold single-generation cache, launch the guest with
 In multi-generation mode, persisted native images use the versioned
 `.native.zst` container: a 64-byte
 header records the raw native size and SHA256, followed by a checksummed zstd
-frame. Version-3 current manifests record both the decompressed raw identity and
+frame. Version-7 current manifests record both the decompressed raw identity and
 the compressed file identity. The runner only reads the `.so` module; `latcd`
 decompresses a native image into its private temporary directory only when an
 incremental compile needs a native base. Historical version-2 manifests with raw
@@ -635,17 +635,23 @@ to disable recording and backfill. The runner uses those records by default
 in read-only warm mode. Use a **private, trusted** cache, or set
 `LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES=0` to disable the runner's fast path.
 
-To also reuse a PE source digest, register the exact file the guest maps
-after a compatible current module exists:
+After a path-only cold run, `latcd` automatically records the verified
+snapshot digest for eligible PE sources while resolving paths for compilation.
+It does not rehash the file to create this record. A manually published or
+previously generated cache can register the exact file the guest maps after a
+compatible current module exists:
 
 ```sh
 latcd --register-pe-source --cache-dir "$LATX_AOT_V2_CACHE_DIR" /path/to/program.dll
 ```
 
-Registration hashes the PE file once. It requires a user-owned, read-only
-regular PE file with one link and an existing private cache. Register again
-after replacing the file. Missing or invalid records fall back to full
-hashing; canonical SHA-256 keys and module build, configuration, request
+Manual registration hashes the PE file once. Both forms require a user-owned,
+read-only regular PE file with one link and an existing private cache. Register
+again after replacing the file. Missing or invalid records fall back to full
+hashing. File identities use BLAKE3-256, with runtime LASX or LSX dispatch on
+supported LoongArch Linux hosts. `latc file-digest FILE...` prints these
+digests. The current and file-identity formats are distinct from older caches. Start with a separate
+cache when switching builds. Module build, configuration, request
 coverage, and load checks do not change. The records match device, inode,
 size, and nanosecond mtime/ctime; they are not tamper protection. Do not
 enable the runner switch for shared or externally writable filesystems,

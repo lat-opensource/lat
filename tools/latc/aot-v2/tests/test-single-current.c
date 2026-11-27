@@ -42,7 +42,7 @@ int main(void)
     assert(lat_single_current_decode(text, strlen(text) - 3, source, &out) == -1);
     const char *v3 = "{\"version\":3,\"module\":\"old.so\"}";
     assert(lat_single_current_decode(v3, strlen(v3), source, &out) == -1);
-    g_autofree char *duplicate = g_strconcat(text, "version=4\n", NULL);
+    g_autofree char *duplicate = g_strconcat(text, "version=6\n", NULL);
     assert(lat_single_current_decode(duplicate, strlen(duplicate), source, &out) == -1);
     g_autofree char *changed = g_strdup(text);
     strstr(changed, "config_sha256=")[14] = 'z';

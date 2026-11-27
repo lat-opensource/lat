@@ -12,7 +12,7 @@ cache=$work/cache
 pe=$work/source.exe
 latcd=$prefix/bin/latcd
 runner=$prefix/bin/latx-x86_64
-digest=$(sha256sum "$source")
+digest=$("$prefix/bin/latc" file-digest "$source")
 digest=${digest%% *}
 current=$digest.current
 module=$(sed -n 's/^module=//p' "$published/$current")
@@ -48,7 +48,7 @@ if "$latcd" --register-pe-source --cache-dir "$cache" "$pe" >"$work/writable.log
 fi
 chmod 0444 "$pe"
 "$latcd" --register-pe-source --cache-dir "$cache" "$pe"
-set -- "$cache"/.identities/*.sha256
+set -- "$cache"/.identities/*.blake3_256
 test "$#" -eq 1
 record=$1
 test -f "$record"
@@ -73,4 +73,36 @@ warm new-inode 1
 grep -Eq 'trusted PE source identity hits pid=[0-9]+ count=0$' "$work/new-inode.log"
 grep -Eq 'PE identity stats pid=[0-9]+ hashes=[1-9]' "$work/new-inode.log"
 
-echo 'test-latcd-trusted-pe: PASS default, registration, matching identity, and full-hash fallback'
+cache=$work/cold-cache
+socket=$work/cold.sock
+mkdir -m 700 "$cache"
+unset LATCD_TRUSTED_CACHE_IDENTITIES
+export LATC_SCRIPT_DIR="$prefix/libexec/latc/scripts"
+"$latcd" --serve --flush-only --session-close-ms 60000 --socket "$socket" \
+    --cache-dir "$cache" --latc "$prefix/bin/latc" --runner "$runner" \
+    --runtime-dir "$prefix/lib" >"$work/cold-daemon.log" 2>&1 &
+daemon=$!
+trap 'kill "$daemon" 2>/dev/null || :; wait "$daemon" || :' EXIT
+i=0
+while [ ! -S "$socket" ]; do
+    kill -0 "$daemon"
+    i=$((i + 1))
+    test "$i" -lt 200
+    sleep .05
+done
+LD_LIBRARY_PATH="$prefix/lib" LATX_AOT=0 LATX_AOT_V2=1 LATX_AOT_V2_AUTOSTART=0 \
+    LATX_AOT_V2_CACHE_DIR="$cache" LATX_AOT_V2_LATCD_SOCKET="$socket" \
+    timeout -k 2 20 "$runner" -L "$rootfs" "$launcher" "$pe" \
+    >"$work/cold.stdout" 2>"$work/cold.log"
+cmp "$work/default.stdout" "$work/cold.stdout"
+test ! -e "$cache/.identities"
+timeout -k 2 90 "$latcd" --flush-all --socket "$socket" >"$work/flush.log"
+kill "$daemon"
+wait "$daemon"
+trap - EXIT
+test -f "$cache/$current"
+grep -Fxq "$digest" "$cache"/.identities/*.blake3_256
+warm cold-published-default
+grep -Eq 'trusted PE source identity hits pid=[0-9]+ count=[1-9]' "$work/cold-published-default.log"
+
+echo 'test-latcd-trusted-pe: PASS manual and cold publication, matching identity, and full-hash fallback'

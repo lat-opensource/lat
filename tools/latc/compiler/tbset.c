@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "lat-file-digest.h"
 #include "tbset.h"
 #include "cfg_decoder.h"
 #include "elf_image.h"
@@ -215,15 +216,15 @@ static int source_identity(const char *path, uint8_t digest[32],
         if (lat_pe_image_parse_v2(contents, size, pe, error, error_size)) {
             return -1;
         }
-        GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
-        g_checksum_update(sum, (const guchar *)contents, size);
+        LatFileDigest *sum = lat_file_digest_new();
+        lat_file_digest_update(sum, (const guchar *)contents, size);
         gsize digest_size = 32;
-        g_checksum_get_digest(sum, digest, &digest_size);
-        g_checksum_free(sum);
+        lat_file_digest_get(sum, digest, &digest_size);
+        lat_file_digest_free(sum);
         *base = pe->preferred_base;
         return digest_size == 32 ? 0 : -1;
     }
-    const char *trusted_digest = getenv("LATC_TRUSTED_SOURCE_SHA256");
+    const char *trusted_digest = getenv("LATC_TRUSTED_SOURCE_BLAKE3_256");
     bool digest_supplied = trusted_digest && strlen(trusted_digest) == 64;
     for (size_t i = 0; digest_supplied && i < 32; i++) {
         int high = g_ascii_xdigit_value(trusted_digest[i * 2]);
@@ -280,11 +281,11 @@ static int source_identity(const char *path, uint8_t digest[32],
         g_clear_error(&gerror);
         return -1;
     }
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(checksum, (const guchar *)contents, size);
+    LatFileDigest *checksum = lat_file_digest_new();
+    lat_file_digest_update(checksum, (const guchar *)contents, size);
     gsize digest_size = 32;
-    g_checksum_get_digest(checksum, digest, &digest_size);
-    g_checksum_free(checksum);
+    lat_file_digest_get(checksum, digest, &digest_size);
+    lat_file_digest_free(checksum);
     if (digest_size != 32) goto malformed;
     Elf64_Ehdr header;
     if (size < sizeof(header)) goto malformed;
@@ -1464,9 +1465,9 @@ int latc_tbset_write_static_pe(const char *path, const char *source_path,
     }
     if (!keys->len) return fail(error, error_size, "no supported PE static candidates");
     LatTbKeySet set = { .count = keys->len, .keys = (LatTbKey *)keys->data };
-    g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(sum, pe.data, size);
+    g_autoptr(LatFileDigest) sum = lat_file_digest_new();
+    lat_file_digest_update(sum, pe.data, size);
     gsize length = sizeof(set.source_sha256);
-    g_checksum_get_digest(sum, set.source_sha256, &length);
+    lat_file_digest_get(sum, set.source_sha256, &length);
     return write_static_keys(path, &set, written, error, error_size);
 }

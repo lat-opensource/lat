@@ -34,7 +34,7 @@ def main():
         if not success:
             return
         data = output.read_bytes()
-        assert struct.unpack_from('<8sII', data) == (b'LATTBKS\0', 1, 64)
+        assert struct.unpack_from('<8sII', data) == (b'LATTBKS\0', 3, 64)
         assert struct.unpack_from('<Q', data, 56)[0] == 0
         keys = list(struct.iter_unpack('<QII', data[64:]))
         assert len(keys) == struct.unpack_from('<Q', data, 48)[0]

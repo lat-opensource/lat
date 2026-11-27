@@ -31,9 +31,9 @@ LAT_LD_PREFIX="$rootfs" \
   "$script_dir/../scripts/compile-aot-v2-module.sh" \
   "$latc" "$runner" "$plugin" "$runtime_dir" "$work/plugin.so" \
   "$work/plugin.tbset" >/dev/null
-plugin_sha=$(sha256sum "$plugin" | awk '{print $1}')
+plugin_sha=$("$latc" file-digest "$plugin" | awk '{print $1}')
 cp "$work/plugin.so" "$work/cache/$plugin_sha.so"
-printf '{"version":2,"module":"%s.so"}\n' "$plugin_sha" \
+printf '{"version":6,"module":"%s.so"}\n' "$plugin_sha" \
   >"$work/cache/$plugin_sha.current"
 chmod 444 "$work/cache/$plugin_sha.current"
 

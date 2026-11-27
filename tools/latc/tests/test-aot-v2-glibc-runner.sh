@@ -62,7 +62,7 @@ LC_ALL=C readelf -lW "$work/module.so" | \
   awk '/ LOAD / && $0 ~ /W/ && $0 ~ /E/ { bad=1 } END { exit bad }'
 
 mkdir "$work/empty-cache" "$work/hot-cache"
-guest_sha=$(sha256sum "$guest" | awk '{print $1}')
+guest_sha=$("$latc" file-digest "$guest" | awk '{print $1}')
 cp "$work/module.so" "$work/hot-cache/$guest_sha.so"
 
 LD_LIBRARY_PATH="$runtime_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \

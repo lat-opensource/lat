@@ -2,7 +2,7 @@
 """Verify deterministic closed-session batch scheduling and thread bounds."""
 
 import array
-import hashlib
+from file_digest import file_hash
 import json
 import os
 from pathlib import Path
@@ -29,7 +29,7 @@ def request(socket_path, operation, request_id, sequence,
             source=None, tbset=None, priority=100):
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     connection.connect(str(socket_path))
-    payload = struct.pack("=IHHIIQQ", REQUEST_MAGIC, 2, 32, operation,
+    payload = struct.pack("=IHHIIQQ", REQUEST_MAGIC, 4, 32, operation,
                           priority, request_id, sequence)
     source_fd = tbset_fd = -1
     try:
@@ -48,7 +48,7 @@ def request(socket_path, operation, request_id, sequence,
         response = connection.recv(RESPONSE_SIZE)
         assert len(response) == RESPONSE_SIZE, len(response)
         magic, version, size, status = struct.unpack_from("=IHHi", response)
-        assert (magic, version, size, status) == (0x4C415452, 2, RESPONSE_SIZE, 0)
+        assert (magic, version, size, status) == (0x4C415452, 4, RESPONSE_SIZE, 0)
         return response
     finally:
         if source_fd >= 0:
@@ -112,7 +112,7 @@ def main():
         "set -eu\n"
         f"if [ \"${{1:-}}\" = build-id ]; then exec {real_latc} \"$@\"; fi\n"
         "source=$2\n"
-        f"sha256sum \"$source\" | cut -d' ' -f1 >>{trace}\n"
+        f"{real_latc} file-digest \"$source\" | cut -d' ' -f1 >>{trace}\n"
         f"printf '%s\\n' \"${{LATC_TBPLAN_BATCH_SIZE:-unset}}\" >>{batch_trace}\n"
         f"awk '{{print $19}}' /proc/self/stat >>{nice_trace}\n"
         f"ionice -p $$ >>{io_trace} 2>/dev/null || echo unknown >>{io_trace}\n"
@@ -136,7 +136,7 @@ def main():
         sources[name] = {
             "path": path,
             "tbset": tbset_path,
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "sha256": file_hash(path.read_bytes()).hex(),
         }
 
     environment = dict(os.environ)
@@ -233,7 +233,7 @@ def main():
         exclusive_sources[name] = {
             "path": path,
             "tbset": tbset_path,
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "sha256": file_hash(path.read_bytes()).hex(),
         }
     exclusive_tmp = exclusive_root / "tmp"
     exclusive_tmp.mkdir()

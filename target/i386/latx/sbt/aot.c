@@ -1042,7 +1042,7 @@ int do_generate_aot(int first_seg_in_lib, int end_seg_in_lib)
         if (getenv("LATC_COMPILE_TIMING")) {
             uint64_t finished = latc_monotonic_ns();
             const char *timing_source =
-                getenv("LATC_TRUSTED_SOURCE_SHA256");
+                getenv("LATC_TRUSTED_SOURCE_BLAKE3_256");
             if (!timing_source || !*timing_source) timing_source = "unknown";
             fprintf(stderr,
                     "latc: compile timing source=%s aot_prepare_ms=%llu "

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "lat-file-digest.h"
 #include "cfg_program.h"
 #include "cfg-timing.h"
 #include "bundle.h"
@@ -74,6 +75,7 @@ static void usage(const char *name)
     fprintf(stderr, "  %s validate-module-replacement OLD_MODULE NEW_MODULE\n",
             name);
     fprintf(stderr, "  %s build-id\n", name);
+    fprintf(stderr, "  %s file-digest FILE...\n", name);
 }
 
 static int inspect_native(const char *path, int json)
@@ -139,13 +141,42 @@ static int file_digest(const char *path, uint8_t digest[32],
         g_clear_error(&gerror);
         return -1;
     }
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(checksum, (const guchar *)contents, size);
+    LatFileDigest *checksum = lat_file_digest_new();
+    lat_file_digest_update(checksum, (const guchar *)contents, size);
     gsize digest_size = 32;
-    g_checksum_get_digest(checksum, digest, &digest_size);
-    g_checksum_free(checksum);
+    lat_file_digest_get(checksum, digest, &digest_size);
+    lat_file_digest_free(checksum);
     g_free(contents);
     return digest_size == 32 ? 0 : -1;
+}
+
+static int print_file_digests(int count, char **paths)
+{
+    for (int i = 0; i < count; ++i) {
+        bool standard_input = !strcmp(paths[i], "-");
+        int fd = standard_input ? STDIN_FILENO :
+            open(paths[i], O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            fprintf(stderr, "latc: cannot open %s: %s\n", paths[i], strerror(errno));
+            return 1;
+        }
+        g_autoptr(LatFileDigest) hash = lat_file_digest_new();
+        uint8_t data[64 * 1024];
+        for (;;) {
+            ssize_t n = read(fd, data, sizeof(data));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) {
+                fprintf(stderr, "latc: cannot read %s: %s\n", paths[i], strerror(errno));
+                if (!standard_input) close(fd);
+                return 1;
+            }
+            if (!n) break;
+            lat_file_digest_update(hash, data, n);
+        }
+        if (!standard_input) close(fd);
+        printf("%s  %s\n", lat_file_digest_get_hex(hash), paths[i]);
+    }
+    return fflush(stdout) != 0;
 }
 
 static int split_tbset(const char *input, const char *left, const char *right)
@@ -606,6 +637,14 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "build-id") == 0) {
         puts(LATC_BUILD_ID);
         return 0;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "file-digest")) {
+        if (argc == 2) {
+            char standard_input[] = "-";
+            char *paths[] = { standard_input };
+            return print_file_digests(1, paths);
+        }
+        return print_file_digests(argc - 2, argv + 2);
     }
     if (argc < 3) {
         usage(argv[0]);

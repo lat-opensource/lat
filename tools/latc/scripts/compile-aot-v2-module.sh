@@ -18,7 +18,7 @@ runtime_dir=$4
 output=$5
 tbset=${6:-}
 timing=${LATC_COMPILE_TIMING:-0}
-timing_source=${LATC_TRUSTED_SOURCE_SHA256:-unknown}
+timing_source=${LATC_TRUSTED_SOURCE_BLAKE3_256:-unknown}
 if [ "$timing" -eq 1 ]; then
     timing_start=$(date +%s%N)
     timing_last=$timing_start

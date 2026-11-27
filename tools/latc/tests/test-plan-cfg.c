@@ -1,3 +1,4 @@
+#include "lat-file-digest.h"
 #include "plan-cfg.h"
 #include "tbset.h"
 #include "module-pack.h"
@@ -52,10 +53,10 @@ static void file_digest(const char *path, uint8_t digest[32])
     g_autofree char *data = NULL;
     gsize size, length = 32;
     assert(g_file_get_contents(path, &data, &size, NULL));
-    GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(sum, (const uint8_t *)data, size);
-    g_checksum_get_digest(sum, digest, &length);
-    g_checksum_free(sum);
+    LatFileDigest *sum = lat_file_digest_new();
+    lat_file_digest_update(sum, (const uint8_t *)data, size);
+    lat_file_digest_get(sum, digest, &length);
+    lat_file_digest_free(sum);
 }
 
 int main(int argc, char **argv)

@@ -176,11 +176,7 @@ int main(void)
     int source = open(source_path, O_RDONLY | O_CLOEXEC);
     g_assert_cmpint(source, >=, 0);
     uint8_t digest[32], cache_digest[32];
-    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(checksum, (void *)&elf, sizeof(elf));
-    gsize size = sizeof(digest);
-    g_checksum_get_digest(checksum, digest, &size);
-    g_checksum_free(checksum);
+    lat_file_digest_bytes(&elf, sizeof(elf), digest);
     LatcdConfig config = {
         .socket_path = socket_path, .cache_dir = cache, .stats_path = stats,
         .workers = 1, .flush_only = true, .idle_seconds = 1,
@@ -197,9 +193,9 @@ int main(void)
         g_usleep(10000);
     }
     g_assert_cmpint(access(socket_path, F_OK), ==, 0);
-    checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
     g_checksum_update(checksum, (void *)cache, strlen(cache));
-    size = sizeof(cache_digest);
+    gsize size = sizeof(cache_digest);
     g_checksum_get_digest(checksum, cache_digest, &size);
     g_checksum_free(checksum);
     char error[256];

@@ -3,6 +3,7 @@
 #include "latc-bundle-loader.h"
 #include "latc-bundle-format.h"
 #include "lat-aot-v2.h"
+#include "lat-file-digest.h"
 #include "lat-tb-key-set.h"
 #include "native-image.h"
 
@@ -564,20 +565,20 @@ static int verify_range(int fd, uint64_t offset, uint64_t size,
                         const char expected[64])
 {
     unsigned char buffer[64 * 1024];
-    GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *sum = lat_file_digest_new();
     while (size) {
         size_t want = size < sizeof(buffer) ? (size_t)size : sizeof(buffer);
         ssize_t got = pread(fd, buffer, want, (off_t)offset);
         if (got != (ssize_t)want) {
-            g_checksum_free(sum);
+            lat_file_digest_free(sum);
             return -1;
         }
-        g_checksum_update(sum, buffer, want);
+        lat_file_digest_update(sum, buffer, want);
         offset += want;
         size -= want;
     }
-    int match = memcmp(g_checksum_get_string(sum), expected, 64) == 0;
-    g_checksum_free(sum);
+    int match = memcmp(lat_file_digest_get_hex(sum), expected, 64) == 0;
+    lat_file_digest_free(sum);
     return match ? 0 : -1;
 }
 
@@ -630,7 +631,7 @@ int latc_bundle_open_sealed_guest(void)
 static int prepare_sealed_guest(void)
 {
     g_autofree char *digest = NULL;
-    const char *expected = getenv("LATC_TRUSTED_SOURCE_SHA256");
+    const char *expected = getenv("LATC_TRUSTED_SOURCE_BLAKE3_256");
     int self = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
     int fd = -1, result = -1;
     struct stat st;

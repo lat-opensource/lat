@@ -1,6 +1,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "lat-file-digest.h"
 #include "journal-store.h"
 #include "lat-aot-v2.h"
 #include "lat-translation-config.h"
@@ -152,7 +153,7 @@ static int readonly_file(int directory, const char *name, uint64_t limit,
 
 static bool hash_fd(int fd, uint8_t digest[32])
 {
-    GChecksum *hash = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *hash = lat_file_digest_new();
     uint8_t buffer[65536];
     off_t offset = 0;
     struct stat before, after;
@@ -161,7 +162,7 @@ static bool hash_fd(int fd, uint8_t digest[32])
         ssize_t count = pread(fd, buffer, MIN(sizeof(buffer), (size_t)(before.st_size - offset)), offset);
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) { ok = false; break; }
-        g_checksum_update(hash, buffer, count);
+        lat_file_digest_update(hash, buffer, count);
         offset += count;
     }
     ok = ok && !fstat(fd, &after) && before.st_size == after.st_size &&
@@ -170,8 +171,8 @@ static bool hash_fd(int fd, uint8_t digest[32])
         before.st_ctim.tv_sec == after.st_ctim.tv_sec &&
         before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
     gsize size = 32;
-    if (ok) g_checksum_get_digest(hash, digest, &size);
-    g_checksum_free(hash);
+    if (ok) lat_file_digest_get(hash, digest, &size);
+    lat_file_digest_free(hash);
     return ok;
 }
 
@@ -181,7 +182,7 @@ static bool copy_bound_source(int source, const struct stat *before, int directo
     int output = openat(directory, "source", O_WRONLY | O_CLOEXEC | O_CREAT |
                         O_EXCL | O_NOFOLLOW, 0600);
     if (output < 0) return false;
-    GChecksum *hash = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *hash = lat_file_digest_new();
     uint8_t buffer[65536], digest[32];
     off_t offset = 0;
     bool ok = true;
@@ -196,12 +197,12 @@ static bool copy_bound_source(int source, const struct stat *before, int directo
             if (written <= 0) { ok = false; break; }
             done += written;
         }
-        g_checksum_update(hash, buffer, count);
+        lat_file_digest_update(hash, buffer, count);
         offset += count;
     }
     gsize size = sizeof(digest);
-    g_checksum_get_digest(hash, digest, &size);
-    g_checksum_free(hash);
+    lat_file_digest_get(hash, digest, &size);
+    lat_file_digest_free(hash);
     struct stat after;
     ok = ok && !memcmp(digest, expected, size) && !fstat(source, &after) &&
         before->st_size == after.st_size && before->st_mtim.tv_sec == after.st_mtim.tv_sec &&

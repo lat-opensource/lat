@@ -17,6 +17,7 @@
 #include "journal-store.h"
 #include "auto-config.h"
 #include "lat-tb-key-set.h"
+#include "lat-file-digest.h"
 #include "lat-single-current.h"
 #include "lat-translation-config.h"
 #include "latx-config.h"
@@ -4616,7 +4617,7 @@ static bool supported_manifest_version(const char *contents)
     char *end = NULL;
     unsigned long version = strtoul(begin, &end, 10);
     return end != begin && (*end == ',' || *end == '}') &&
-           (version == 2 || version == 3);
+           (version == 6 || version == 7);
 }
 
 static GPtrArray *read_module_manifest(const char *cache,
@@ -6146,7 +6147,7 @@ static int inspect_source(const char *path, LatAotExpectedV2 *expected,
         return -1;
     }
     if (!bundled) {
-        digest_bytes(file, size, expected->source_sha256);
+        lat_file_digest_bytes(file, size, expected->source_sha256);
         digest_bytes(LATC_BUILD_ID, strlen(LATC_BUILD_ID),
                      expected->codegen_id);
         expected->available_features = available_aot_features();

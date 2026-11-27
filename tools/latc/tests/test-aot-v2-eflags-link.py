@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compare live/dead flag successors with an x86-native reference output."""
-import hashlib
+from file_digest import file_hash
 import json
 import os
 from pathlib import Path
@@ -140,7 +140,7 @@ def main():
                 assert all(p['changed'] == changed for p in sites), name
     cache = work / 'cache'
     cache.mkdir()
-    digest = hashlib.sha256(Path(guest).read_bytes()).hexdigest()
+    digest = file_hash(Path(guest).read_bytes()).hex()
     cached = cache / (digest + '.so')
     cached.write_bytes(module.read_bytes())
     cached.chmod(0o444)

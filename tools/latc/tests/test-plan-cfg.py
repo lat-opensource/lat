@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the complete, pre-discovery CFG artifact and private publication."""
 import configparser
-import hashlib
+from file_digest import file_hash
 import os
 from pathlib import Path
 import select
@@ -59,7 +59,7 @@ def check_pe_static_discovery(latc, root, config):
     assert run(args).returncode and not output.exists()
     success(args + ['--translation-config', config])
     result = output.read_bytes()
-    assert result[16:48] == hashlib.sha256(data).digest()
+    assert result[16:48] == file_hash(data)
     assert list(KEY.iter_unpack(result[64:])) == [
         (rva, 3, 0) for rva in (0x1000, 0x1005, 0x1007, 0x1009,
                                 0x1010, 0x1020, 0x1030, 0x1050)]
@@ -171,9 +171,9 @@ def main():
         payload = artifact.read_bytes()
         assert payload[:8] == b'LATPCFG\0' and artifact.stat().st_mode & 0o777 == 0o400
         assert len(payload) == int(cfg['bytes'])
-        assert hashlib.sha256(payload[304:]).hexdigest() == cfg['payload-sha256']
-        assert hashlib.sha256(payload[:304]).hexdigest() == cfg['header-sha256']
-        assert hashlib.sha256(input_set.read_bytes()).hexdigest() == cfg['input-sha256']
+        assert file_hash(payload[304:]).hex() == cfg['payload-sha256']
+        assert file_hash(payload[:304]).hex() == cfg['header-sha256']
+        assert file_hash(input_set.read_bytes()).hex() == cfg['input-sha256']
         bad_input = root / 'bad.tbset'
         bad_input.write_bytes(input_set.read_bytes()[:-1])
         command = [probe, guest, input_set]
@@ -204,7 +204,7 @@ def main():
             broken = bytearray(payload)
             struct.pack_into(fmt, broken, offset, value)
             if name in graph_errors:
-                broken[272:304] = hashlib.sha256(broken[304:]).digest()
+                broken[272:304] = file_hash(broken[304:])
             path = root / ('bad-artifact-' + name)
             path.write_bytes(broken)
             path.chmod(0o400)

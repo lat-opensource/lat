@@ -12,6 +12,7 @@ import array
 import errno
 import gzip
 import hashlib
+from file_digest import file_hash
 import json
 import os
 from pathlib import Path
@@ -110,7 +111,7 @@ def process_executable_identity(pid):
 
 def collect(endpoint, work):
     request_id = 88
-    request = struct.pack('<IHHIIQQ', 0x4c415444, 2, 32, 9, 0, request_id, 0)
+    request = struct.pack('<IHHIIQQ', 0x4c415444, 4, 32, 9, 0, request_id, 0)
     (work / 'collect-request.bin').write_bytes(request)
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
         peer.settimeout(10)
@@ -122,7 +123,7 @@ def collect(endpoint, work):
     require(len(response) == 264, 'wrong collector response length')
     magic, version, size, status, reserved, identity = struct.unpack_from('<IHH i I Q', response)
     require((magic, version, size, reserved, identity) ==
-            (0x4c415452, 2, 264, 0, request_id), 'wrong collector response identity')
+            (0x4c415452, 4, 264, 0, request_id), 'wrong collector response identity')
     accepted, published = struct.unpack_from('<QQ', response, 16)
     return {'status': status, 'accepted': accepted, 'published': published}
 
@@ -131,7 +132,7 @@ def open_channel(endpoint):
     peer = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     peer.settimeout(5)
     peer.connect(endpoint)
-    request = struct.pack('<IHHIIQQ', 0x4c415444, 2, 32, 7, 0, 1, 0)
+    request = struct.pack('<IHHIIQQ', 0x4c415444, 4, 32, 7, 0, 1, 0)
     if peer.send(request) != len(request):
         raise AssertionError('short channel-open request')
     response, ancillary, flags, _ = peer.recvmsg(265, socket.CMSG_SPACE(0))
@@ -180,7 +181,7 @@ def channel_flood_worker(endpoint, stop, completed, errors, worker):
         receiver.start()
         fds = array.array('i', [reply_send.fileno()])
         while not stop.is_set():
-            request = struct.pack('<IHHIIQQ', 0x4c415443, 2, 32, 5, 0,
+            request = struct.pack('<IHHIIQQ', 0x4c415443, 4, 32, 5, 0,
                                   worker * 1000000 + completed[worker], 0)
             if peer.sendmsg(
                     [request],
@@ -219,7 +220,7 @@ def receipt_keys(path, guest):
     raw = path.read_bytes()
     require(len(raw) >= 64, 'short receipt')
     magic, version, size, source, count, sequence = struct.unpack_from('<8sII32sQQ', raw)
-    require((magic, version, size) == (b'LATTBKS\0', 1, 64), 'bad receipt header')
+    require((magic, version, size) == (b'LATTBKS\0', 3, 64), 'bad receipt header')
     require(source.hex() == digest(guest), 'wrong receipt source')
     require(sequence == 0, 'unexpected receipt publication sequence')
     require(len(raw) == 64 + count * 16, 'wrong receipt record count')
@@ -525,7 +526,7 @@ def run_case(prefix, guests, root, mode):
             if receipt.exists():
                 receipt_data = receipt.read_bytes()
                 (work / 'received.tbset').write_bytes(receipt_data)
-                evidence['receipt_sha256'] = hashlib.sha256(receipt_data).hexdigest()
+                evidence['receipt_sha256'] = file_hash(receipt_data).hex()
                 keys = receipt_keys(receipt, guest)
                 evidence['received'] = keys
                 if target[1:] not in map(tuple, keys):
@@ -696,7 +697,7 @@ def run_exec_case(prefix, guests, root):
             destination = work / f'received-{journal_path.parent.name}.tbset'
             destination.write_bytes(receipt_data)
             receipts[journal_path.parent.name] = {
-                'sha256': hashlib.sha256(receipt_data).hexdigest(),
+                'sha256': file_hash(receipt_data).hex(),
                 'keys': receipt_keys(receipt, guest),
             }
             received.update((rva, flags) for rva, flags, _ in receipts[

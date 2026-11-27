@@ -2,7 +2,7 @@
 """Compare identical complex-application JIT and stable warm-AOT phases."""
 
 import argparse
-import hashlib
+from file_digest import file_hash
 import json
 import os
 import pathlib
@@ -40,9 +40,9 @@ def cache_manifest():
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root)
         tracked = path.suffix in (
-            ".so", ".native", ".current", ".tbset", ".sha256")
+            ".so", ".native", ".current", ".tbset", ".blake3_256")
         if path.is_file() and tracked:
-            result[str(relative)] = hashlib.sha256(path.read_bytes()).hexdigest()
+            result[str(relative)] = file_hash(path.read_bytes()).hex()
     return result
 
 
@@ -59,7 +59,7 @@ registered_sources = {}
 for name in (name for application in args.applications
              for name in application_binaries[application]):
     source = pathlib.Path(args.rootfs) / "usr/bin" / name
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    digest = file_hash(source.read_bytes()).hex()
     current = pathlib.Path(args.cache) / f"{digest}.current"
     if not current.is_file():
         raise SystemExit(f"stable cache has no registered module for {name}")

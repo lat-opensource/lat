@@ -2,6 +2,8 @@
 set -eu
 
 latc=$1
+export LATC_TEST_FILE_DIGEST="$latc"
+export PYTHONPATH="$(dirname -- "$0")${PYTHONPATH:+:$PYTHONPATH}"
 guest=$2
 bundle=$3
 script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
@@ -11,6 +13,7 @@ python3 "$script_dir/tb_key_set.py" "$guest" "$tbset" 0x1000:0x3 0x1001:0x3
 static="$bundle.static.tbset"
 "$latc" emit-static-tbset "$guest" -o "$static" >"$bundle.static.out"
 python3 - "$static" "$guest" "$script_dir" <<'PY'
+from file_digest import file_hash
 from pathlib import Path
 import hashlib
 import sys
@@ -19,7 +22,7 @@ sys.path.insert(0, sys.argv[3])
 from tb_key_set import read_key_set
 
 digest, sequence, records = read_key_set(Path(sys.argv[1]))
-assert digest == hashlib.sha256(Path(sys.argv[2]).read_bytes()).digest()
+assert digest == file_hash(Path(sys.argv[2]).read_bytes())
 assert sequence == 0 and records
 assert all(flags == 3 for _, flags in records)
 assert len({rva for rva, _ in records}) == len(records)

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "lat-file-digest.h"
 #include "lat-tb-key-set.h"
 #include "lat-aot-v2.h"
 
@@ -155,13 +156,13 @@ static int read_fd(int fd, size_t max_records, const uint8_t expected_source[32]
         return fail(error, error_size, "cannot read TB key records");
     }
     if (expected_sha256) {
-        GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+        LatFileDigest *sum = lat_file_digest_new();
         uint8_t digest[32];
         gsize len = sizeof(digest);
-        g_checksum_update(sum, (const uint8_t *)&header, sizeof(header));
-        if (bytes) g_checksum_update(sum, (const uint8_t *)keys, bytes);
-        g_checksum_get_digest(sum, digest, &len);
-        g_checksum_free(sum);
+        lat_file_digest_update(sum, (const uint8_t *)&header, sizeof(header));
+        if (bytes) lat_file_digest_update(sum, (const uint8_t *)keys, bytes);
+        lat_file_digest_get(sum, digest, &len);
+        lat_file_digest_free(sum);
         if (memcmp(digest, expected_sha256, sizeof(digest))) {
             free(keys);
             errno = ENOEXEC;

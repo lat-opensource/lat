@@ -38,9 +38,9 @@ compile_module()
     LAT_LD_PREFIX="$rootfs" \
       "$script_dir/../scripts/compile-aot-v2-module.sh" \
       "$latc" "$runner" "$source" "$runtime_dir" "$output" "$@" >/dev/null
-    sha=$(sha256sum "$source" | awk '{print $1}')
+    sha=$("$latc" file-digest "$source" | awk '{print $1}')
     cp "$output" "$work/hot-cache/$sha.so"
-    printf '{"version":2,"module":"%s.so"}\n' "$sha" \
+    printf '{"version":6,"module":"%s.so"}\n' "$sha" \
       >"$work/hot-cache/$sha.current"
     chmod 444 "$work/hot-cache/$sha.current"
 }
@@ -49,29 +49,29 @@ python3 "$script_dir/make-symbol-tbset.py" "$plugin" \
   '^(latc_plugin_apply|latc_plugin_signal_site|latc_plugin_signal_resume)$' \
   "$work/plugin.tbset"
 compile_module "$plugin" "$work/plugin.so" "$work/plugin.tbset"
-plugin_sha=$(sha256sum "$plugin" | awk '{print $1}')
+plugin_sha=$("$latc" file-digest "$plugin" | awk '{print $1}')
 cp "$work/plugin.so" "$work/race-cache/$plugin_sha.so"
-printf '{"version":2,"module":"%s.so"}\n' "$plugin_sha" \
+printf '{"version":6,"module":"%s.so"}\n' "$plugin_sha" \
   >"$work/race-cache/$plugin_sha.current"
 chmod 444 "$work/race-cache/$plugin_sha.current"
 compile_module "$interp" "$work/interp.so"
-interp_sha=$(sha256sum "$interp" | awk '{print $1}')
+interp_sha=$("$latc" file-digest "$interp" | awk '{print $1}')
 cp "$work/interp.so" "$work/loader-cache/$interp_sha.so"
-printf '{"version":2,"module":"%s.so"}\n' "$interp_sha" \
+printf '{"version":6,"module":"%s.so"}\n' "$interp_sha" \
   >"$work/loader-cache/$interp_sha.current"
 chmod 444 "$work/loader-cache/$interp_sha.current"
 cp "$work/interp.so" "$work/mixed-cache/$interp_sha.so"
-printf '{"version":2,"module":"%s.so"}\n' "$interp_sha" \
+printf '{"version":6,"module":"%s.so"}\n' "$interp_sha" \
   >"$work/mixed-cache/$interp_sha.current"
 chmod 444 "$work/mixed-cache/$interp_sha.current"
 compile_module "$libc" "$work/libc.so"
-libc_sha=$(sha256sum "$libc" | awk '{print $1}')
+libc_sha=$("$latc" file-digest "$libc" | awk '{print $1}')
 cp "$work/libc.so" "$work/libc-cache/$libc_sha.so"
-printf '{"version":2,"module":"%s.so"}\n' "$libc_sha" \
+printf '{"version":6,"module":"%s.so"}\n' "$libc_sha" \
   >"$work/libc-cache/$libc_sha.current"
 chmod 444 "$work/libc-cache/$libc_sha.current"
 cp "$work/libc.so" "$work/mixed-cache/$libc_sha.so"
-printf '{"version":2,"module":"%s.so"}\n' "$libc_sha" \
+printf '{"version":6,"module":"%s.so"}\n' "$libc_sha" \
   >"$work/mixed-cache/$libc_sha.current"
 chmod 444 "$work/mixed-cache/$libc_sha.current"
 

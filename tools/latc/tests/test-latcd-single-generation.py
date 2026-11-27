@@ -4,7 +4,7 @@
 import configparser
 from contextlib import contextmanager
 import fcntl
-import hashlib
+from file_digest import file_hash
 import json
 import os
 from pathlib import Path
@@ -29,7 +29,7 @@ def main():
                           for name in ("latc", "latcd", "latx-x86_64"))
     runtime = prefix / "lib"
     sock = work / "latcd.sock"
-    digest = hashlib.sha256(guest.read_bytes()).hexdigest()
+    digest = file_hash(guest.read_bytes()).hex()
     env = {**os.environ, "LD_LIBRARY_PATH": str(runtime), "TMPDIR": str(tmp),
            "LATCD_COMPILE_TMPDIR": str(tmp), "LATX_AOT": "0", "LATX_AOT_V2": "1",
            "LATX_AOT_V2_AUTOSTART": "0", "LATX_AOT_V2_LATCD_SOCKET": str(sock),
@@ -85,16 +85,16 @@ def main():
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
             connection.settimeout(5)
             connection.connect(str(sock))
-            connection.sendall(struct.pack("=IHHIIQQ", 0x4c415444, 2, 32,
+            connection.sendall(struct.pack("=IHHIIQQ", 0x4c415444, 4, 32,
                                            operation, 0, session_id, participant))
             reply = connection.recv(264)
-        assert struct.unpack_from("=IHHi", reply) == (0x4c415452, 2, 264, 0), reply
+        assert struct.unpack_from("=IHHi", reply) == (0x4c415452, 4, 264, 0), reply
 
     def identity_record(module, digest):
         st = module.stat()
         fields = (st.st_dev, st.st_ino, st.st_size, *divmod(st.st_mtime_ns, 10**9),
                   *divmod(st.st_ctime_ns, 10**9))
-        name = "-".join(f"{value:x}" for value in fields) + ".sha256"
+        name = "-".join(f"{value:x}" for value in fields) + ".blake3_256"
         record = module.parent / ".native-identities" / name
         assert record.read_text() == digest + "\n"
         return record
@@ -103,13 +103,13 @@ def main():
         manifest = configparser.ConfigParser()
         manifest.read(current(cache))
         data = manifest["lat-aot-single-generation"]
-        assert data["version"] == "4"
+        assert data["version"] == "6"
         module = cache / data["module"]
-        assert hashlib.sha256(module.read_bytes()).hexdigest() == data["module_sha256"]
+        assert file_hash(module.read_bytes()).hex() == data["module_blake3_256"]
         files = {path for path in cache.rglob("*") if path.is_file()}
         expected_files = {module, current(cache), cache / ".latcd.lock"}
         if has_identity:
-            expected_files.add(identity_record(module, data["module_sha256"]))
+            expected_files.add(identity_record(module, data["module_blake3_256"]))
         assert files == expected_files, files
         assert (cache / ".latcd.lock").read_bytes().startswith(b"W\n")
         return current(cache).read_bytes()
@@ -191,7 +191,7 @@ def main():
 
     identities = single / ".native-identities"
     trusted_warm("trusted-default-publication", None, 1)
-    record, = identities.glob("*.sha256")
+    record, = identities.glob("*.blake3_256")
     record.unlink()
     identities.rmdir()
     with serve("trusted-backfill-disabled", single, LATCD_TRUSTED_CACHE_IDENTITIES="0"):
@@ -201,9 +201,9 @@ def main():
         counters = json.loads((work / "trusted-backfill.json").read_text())
         assert counters["single_generation_complete_sources"] == 1
         assert counters["requests"] == counters["compiled"] == counters["failed"] == 0
-    record, = identities.glob("*.sha256")
+    record, = identities.glob("*.blake3_256")
     module, = single.glob("*.so")
-    expected_record = hashlib.sha256(module.read_bytes()).hexdigest().encode() + b"\n"
+    expected_record = file_hash(module.read_bytes()).hex().encode() + b"\n"
     assert record.read_bytes() == expected_record
     original = record.stat()
     with serve("trusted-idempotent", single, LATCD_TRUSTED_CACHE_IDENTITIES="1"):
@@ -235,7 +235,7 @@ def main():
         assert run("multi-cold", [runner, guest], guest_env(multi)).stdout == jit
         flush("multi-flush")
         legacy = current(multi).read_bytes()
-        assert json.loads(legacy)["version"] in (2, 3)
+        assert json.loads(legacy)["version"] in (6, 7)
     assert b"direct pack shards=" not in (work / "multi.daemon.log").read_bytes()
     run("refuse-single-on-multi", daemon_args("wrong-mode", multi), env, ok=False)
     assert current(multi).read_bytes() == legacy
@@ -277,7 +277,7 @@ def main():
             with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
                 connection.settimeout(5)
                 connection.connect(str(sock))
-                connection.sendmsg([struct.pack("=IHHIIQQ", 0x4c415444, 2, 32,
+                connection.sendmsg([struct.pack("=IHHIIQQ", 0x4c415444, 4, 32,
                                                23, 100, sid, participant)],
                                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("ii", *fds))])
                 reply = connection.recv(264)
@@ -373,7 +373,7 @@ def main():
     isolated = work / "direct-corrupt-tmp"
     isolated.mkdir(mode=0o700)
     compile_script = prefix / "libexec/latc/scripts/compile-aot-v2-module.sh"
-    compile_env = {**env, "TMPDIR": str(isolated), "LATC_TRUSTED_SOURCE_SHA256": digest,
+    compile_env = {**env, "TMPDIR": str(isolated), "LATC_TRUSTED_SOURCE_BLAKE3_256": digest,
                    "LATC_TBPLAN_BATCH_SIZE": "1", "LATC_SINGLE_GEN_CONFIG_VERIFY": str(effective),
                    "LATC_SINGLE_GEN_PUBLISH_REQUESTS": str(static)}
     modules = []
@@ -401,7 +401,7 @@ def main():
     batch_precompile = [latcd, "--precompile-manifest", "--socket", sock,
                         "--x86-rootfs", rootfs, "--latc", latc, "--jobs", "2"]
     sources = {digest: rootfs / guest.name,
-               hashlib.sha256(variant.read_bytes()).hexdigest(): variant}
+               file_hash(variant.read_bytes()).hex(): variant}
     with serve("batch", batch, workers=2, LATCD_COMPILE_TIMING="1"):
         run("batch-no-config", batch_precompile + [manifest], env, ok=False)
         args = batch_precompile + ["--translation-config", effective, manifest]
@@ -413,10 +413,10 @@ def main():
             reader = configparser.ConfigParser()
             reader.read(index)
             data = reader["lat-aot-single-generation"]
-            assert data["version"] == "4"
+            assert data["version"] == "6"
             module = batch / data["module"]
-            assert hashlib.sha256(module.read_bytes()).hexdigest() == data["module_sha256"]
-            contents.update((index, module, identity_record(module, data["module_sha256"])))
+            assert file_hash(module.read_bytes()).hex() == data["module_blake3_256"]
+            contents.update((index, module, identity_record(module, data["module_blake3_256"])))
             tbset = work / f"{source.name}.static.tbset"
             run(f"batch-static-{source.name}", [latc, "emit-static-tbset", source,
                 "-o", tbset, "--translation-config", effective], env)
@@ -439,7 +439,7 @@ def main():
         shutil.copy2(guest, large)
         with large.open("r+b") as stream:
             stream.truncate(8 * variant.stat().st_size)
-        large_sha = hashlib.sha256(large.read_bytes()).hexdigest()
+        large_sha = file_hash(large.read_bytes()).hex()
         three_roots = work / "three-roots.txt"
         three_roots.write_text(f"/{guest.name}\n/{variant.name}\n/{large.name}\n")
         slow_latc = work / "slow-latc"

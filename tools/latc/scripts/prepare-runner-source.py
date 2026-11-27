@@ -54,6 +54,25 @@ def main() -> None:
         shutil.copy2(adapter, destination)
     shutil.copy2(latc_root / "aot-v2/include/latc-build-id.h",
                  source / "include/latc-build-id.h")
+    digest_sources = ("common/file-digest.c", "common/blake3/blake3.c",
+                      "common/blake3/blake3_dispatch.c", "common/blake3/blake3_portable.c",
+                      "common/blake3/blake3.h", "common/blake3/blake3_impl.h",
+                      "common/blake3/blake3_lsx.c", "common/blake3/blake3_lasx.c",
+                      "common/blake3/LICENSE_CC0",
+                      "include/lat-file-digest.h")
+    for relative in digest_sources:
+        destination = source / "tools/latc/aot-v2" / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(latc_root / "aot-v2" / relative, destination)
+    if "lat_file_digest_dep" not in (source / "linux-user/meson.build").read_text():
+        shutil.copy2(latc_root / "aot-v2/include/lat-file-digest.h",
+                     source / "include/lat-file-digest.h")
+        replace_once(source / "linux-user/meson.build", "  'main.c',\n",
+                     "  'main.c',\n"
+                     "  '../tools/latc/aot-v2/common/file-digest.c',\n"
+                     "  '../tools/latc/aot-v2/common/blake3/blake3.c',\n"
+                     "  '../tools/latc/aot-v2/common/blake3/blake3_dispatch.c',\n"
+                     "  '../tools/latc/aot-v2/common/blake3/blake3_portable.c',\n")
 
     replace_once(source / "linux-user/meson.build",
                  "  'main.c',\n",

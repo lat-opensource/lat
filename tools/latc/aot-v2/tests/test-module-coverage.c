@@ -1,6 +1,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "lat-file-digest.h"
 #include "elf-fixture.h"
 #include "module-inspect.h"
 
@@ -144,9 +145,9 @@ static void test_single_module(const char *directory)
         module_tbs[2].guest_rva = i == 6 ? 0x200 : 0x300;
         uint8_t digest[32], verified[32];
         gsize length = sizeof(digest);
-        g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
-        g_checksum_update(sum, (const unsigned char *)data, size);
-        g_checksum_get_digest(sum, digest, &length);
+        g_autoptr(LatFileDigest) sum = lat_file_digest_new();
+        lat_file_digest_update(sum, (const unsigned char *)data, size);
+        lat_file_digest_get(sum, digest, &length);
         memcpy(verified, digest, sizeof(verified));
         if (i == 1) digest[0] ^= 1;
 

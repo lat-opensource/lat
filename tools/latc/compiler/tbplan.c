@@ -1,6 +1,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "lat-file-digest.h"
 #include "tbplan.h"
 #include "cfg-timing.h"
 #include "plan-cfg.h"
@@ -43,21 +44,21 @@ static char *file_sha(const char *path, bool source)
         close(fd);
         return NULL;
     }
-    GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *sum = lat_file_digest_new();
     unsigned char buffer[65536];
     ssize_t bytes;
     while ((bytes = read(fd, buffer, sizeof(buffer))) != 0) {
         if (bytes < 0) {
             if (errno == EINTR) continue;
-            g_checksum_free(sum);
+            lat_file_digest_free(sum);
             close(fd);
             return NULL;
         }
-        g_checksum_update(sum, buffer, bytes);
+        lat_file_digest_update(sum, buffer, bytes);
     }
     close(fd);
-    char *result = g_strdup(g_checksum_get_string(sum));
-    g_checksum_free(sum);
+    char *result = g_strdup(lat_file_digest_get_hex(sum));
+    lat_file_digest_free(sum);
     return result;
 }
 
@@ -99,14 +100,14 @@ static void unique_keys(GArray *keys)
 }
 
 /* Identity is independent of shard boundaries, but includes provenance. */
-static void hash_key(GChecksum *sum, unsigned kind, const LatTbKey *key)
+static void hash_key(LatFileDigest *sum, unsigned kind, const LatTbKey *key)
 {
     uint8_t type = kind;
     uint64_t pc = GUINT64_TO_LE(key->guest_rva);
     uint32_t flags = GUINT32_TO_LE(key->flags);
-    g_checksum_update(sum, &type, sizeof(type));
-    g_checksum_update(sum, (const guchar *)&pc, sizeof(pc));
-    g_checksum_update(sum, (const guchar *)&flags, sizeof(flags));
+    lat_file_digest_update(sum, &type, sizeof(type));
+    lat_file_digest_update(sum, (const guchar *)&pc, sizeof(pc));
+    lat_file_digest_update(sum, (const guchar *)&flags, sizeof(flags));
 }
 
 static int plan_fsync(int fd, gint64 *sync_us)
@@ -216,7 +217,7 @@ static int tbplan_write(const char *source, const char *input, const char *direc
                        g_array_new(FALSE, FALSE, sizeof(LatTbKey))};
     GPtrArray *created = g_ptr_array_new_with_free_func(g_free);
     GKeyFile *manifest = g_key_file_new();
-    GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *sum = lat_file_digest_new();
     LatcTbClosure *closure = NULL;
     char *source_sha = NULL;
     g_autofree char *staging = NULL;
@@ -393,11 +394,11 @@ write_shards:;
         }
     }
     if (!shards) { fail(error, error_size, "empty translation plan"); goto out; }
-    g_key_file_set_uint64(manifest, "plan", "version", 1);
+    g_key_file_set_uint64(manifest, "plan", "version", 3);
     g_key_file_set_boolean(manifest, "plan", "complete", true);
     g_key_file_set_string(manifest, "plan", "source", source_sha);
     g_key_file_set_string(manifest, "plan", "build", LATC_BUILD_ID);
-    g_key_file_set_string(manifest, "plan", "identity", g_checksum_get_string(sum));
+    g_key_file_set_string(manifest, "plan", "identity", lat_file_digest_get_hex(sum));
     g_key_file_set_uint64(manifest, "plan", "shards", shards);
     g_key_file_set_uint64(manifest, "plan", "keys", total);
     if (write_cfg) {
@@ -460,7 +461,7 @@ out:
     g_array_free(sets[1], TRUE);
     g_ptr_array_free(created, TRUE);
     g_key_file_free(manifest);
-    g_checksum_free(sum);
+    lat_file_digest_free(sum);
     return result;
 }
 
@@ -508,7 +509,7 @@ int latc_tbplan_load_base_cfg(const char *source,
     g_autofree char *path = g_build_filename(directory, "plan.ini", NULL);
     if (!private_directory(directory) || !private_file(path) ||
         !g_key_file_load_from_file(manifest, path, G_KEY_FILE_NONE, NULL) ||
-        g_key_file_get_uint64(manifest, "plan", "version", NULL) != 1 ||
+        g_key_file_get_uint64(manifest, "plan", "version", NULL) != 3 ||
         !g_key_file_get_boolean(manifest, "plan", "complete", NULL)) {
         return fail(error, error_size, "missing or invalid private plan manifest");
     }
@@ -554,7 +555,7 @@ static int inspect_plan(const char *source, const char *directory, const char *m
     int result = -1;
     char *actual_source = file_sha(source, true), *recorded_source = NULL, *build = NULL, *identity = NULL;
     GString *listing = g_string_new(NULL);
-    GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+    LatFileDigest *sum = lat_file_digest_new();
     if (!private_file(path) || !g_key_file_load_from_file(manifest, path, G_KEY_FILE_NONE, NULL)) goto out;
     recorded_source = g_key_file_get_string(manifest, "plan", "source", NULL);
     build = g_key_file_get_string(manifest, "plan", "build", NULL);
@@ -562,7 +563,7 @@ static int inspect_plan(const char *source, const char *directory, const char *m
     uint64_t shards = g_key_file_get_uint64(manifest, "plan", "shards", NULL);
     if (!actual_source || !recorded_source || strcmp(actual_source, recorded_source) ||
         !build || strcmp(build, LATC_BUILD_ID) || !identity ||
-        g_key_file_get_uint64(manifest, "plan", "version", NULL) != 1 ||
+        g_key_file_get_uint64(manifest, "plan", "version", NULL) != 3 ||
         !g_key_file_get_boolean(manifest, "plan", "complete", NULL) ||
         !shards || shards > G_MAXUINT) goto out;
     uint8_t digest[32];
@@ -610,13 +611,13 @@ static int inspect_plan(const char *source, const char *directory, const char *m
         if (!valid) goto out;
     }
     if (total != g_key_file_get_uint64(manifest, "plan", "keys", NULL) ||
-        strcmp(identity, g_checksum_get_string(sum))) goto out;
+        strcmp(identity, lat_file_digest_get_hex(sum))) goto out;
     if (!module && fwrite(listing->str, 1, listing->len, stdout) != listing->len) goto out;
     result = 0;
 out:
     if (result && error && error_size) fail(error, error_size, "invalid or incomplete translation plan");
     g_free(path); g_free(actual_source); g_free(recorded_source); g_free(build); g_free(identity);
-    g_key_file_free(manifest); g_string_free(listing, TRUE); g_checksum_free(sum);
+    g_key_file_free(manifest); g_string_free(listing, TRUE); lat_file_digest_free(sum);
     return result;
 }
 

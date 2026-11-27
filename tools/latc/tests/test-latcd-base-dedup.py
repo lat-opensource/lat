@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end incremental publication with a content-bound native/module pair."""
 
-import hashlib
+from file_digest import file_hash
 import json
 import os
 from pathlib import Path
@@ -39,7 +39,7 @@ def main():
     run([latc, 'compile-module', guest, '-o', work/'base.so', '--runner', runner,
          '--runtime-dir', runtime, '--tbset', work/'left.tbset', '--static-tbset'],
         {'LATC_NATIVE_OUTPUT': str(work/'base.native')})
-    sha = hashlib.sha256(guest.read_bytes()).hexdigest()
+    sha = file_hash(guest.read_bytes()).hex()
     cache = work/'cache'
     cache.mkdir()
     module_name, native_name, tbset_name = [sha+'-base'+suffix for suffix in ('.so', '.native', '.tbset')]
@@ -49,10 +49,10 @@ def main():
     note = json.loads(subprocess.check_output([latc, 'inspect-module', '--json', cache/module_name], env=env))
     # This controlled test seeds a genuine compile pair; product creates these
     # hashes only at successful publication, never by upgrading a historical hit.
-    old = {'version': 2, 'module': module_name, 'native': native_name, 'tbset': tbset_name,
+    old = {'version': 6, 'module': module_name, 'native': native_name, 'tbset': tbset_name,
            'source_sha256': sha, 'codegen_id': note['codegen_id'], 'published_sequence': 1,
-           'module_sha256': hashlib.sha256((cache/module_name).read_bytes()).hexdigest(),
-           'native_sha256': hashlib.sha256((cache/native_name).read_bytes()).hexdigest()}
+           'module_sha256': file_hash((cache/module_name).read_bytes()).hex(),
+           'native_sha256': file_hash((cache/native_name).read_bytes()).hex()}
     manifest = cache/(sha+'.current')
     manifest.write_text(json.dumps(old, separators=(',', ':')) + '\n')
     manifest.chmod(0o444)
@@ -91,7 +91,7 @@ os.execv({str(latc)!r}, [{str(latc)!r}, *sys.argv[1:]])
     current = json.loads(manifest.read_text())
     assert current['module'] != old['module']
     for kind in ('module', 'native'):
-        assert hashlib.sha256((cache/current[kind]).read_bytes()).hexdigest() == current[kind+'_sha256']
+        assert file_hash((cache/current[kind]).read_bytes()).hex() == current[kind+'_sha256']
     assert len((work/'worker-pair.jsonl').read_text().splitlines()) == 1
     assert 'retrying full compile' not in (work/'daemon.stderr').read_text()
     run([latc, 'validate-module-replacement', work/'base.so', cache/current['module']])

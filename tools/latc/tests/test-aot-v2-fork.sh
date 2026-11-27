@@ -16,7 +16,7 @@ script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 
 rm -rf "$work"
 mkdir -p "$work/cache"
-source_sha=$(sha256sum "$guest" | awk '{print $1}')
+source_sha=$("$latc" file-digest "$guest" | awk '{print $1}')
 python3 "$script_dir/make-symbol-tbset.py" "$guest" \
   '^fork_hot_value$' "$work/fork.tbset"
 
@@ -26,7 +26,7 @@ LAT_LD_PREFIX="$rootfs" \
   "$latc" "$runner" "$guest" "$runtime_dir" "$work/fork.so" \
   "$work/fork.tbset" >"$work/compile.stdout"
 cp "$work/fork.so" "$work/cache/$source_sha.so"
-printf '{"version":2,"module":"%s.so"}\n' "$source_sha" \
+printf '{"version":6,"module":"%s.so"}\n' "$source_sha" \
   >"$work/cache/$source_sha.current"
 chmod 444 "$work/cache/$source_sha.current"
 

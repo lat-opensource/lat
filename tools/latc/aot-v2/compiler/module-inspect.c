@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "lat-file-digest.h"
 #include "module-inspect.h"
 
 #include "elf-validate.h"
@@ -312,14 +313,14 @@ static int inspect_single_fd(
     uint8_t digest[32];
     if (!verified_sha256) {
         gsize length = sizeof(digest);
-        GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+        LatFileDigest *sum = lat_file_digest_new();
         for (size_t offset = 0; offset < size;) {
             size_t chunk = MIN(size - offset, 1024 * 1024);
-            g_checksum_update(sum, file + offset, chunk);
+            lat_file_digest_update(sum, file + offset, chunk);
             offset += chunk;
         }
-        g_checksum_get_digest(sum, digest, &length);
-        g_checksum_free(sum);
+        lat_file_digest_get(sum, digest, &length);
+        lat_file_digest_free(sum);
         verified_sha256 = digest;
     }
     if (module_sha256 && memcmp(verified_sha256, module_sha256, sizeof(digest))) {

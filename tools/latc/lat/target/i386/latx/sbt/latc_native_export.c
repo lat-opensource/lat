@@ -1,4 +1,5 @@
 #include "qemu/osdep.h"
+#include "lat-file-digest.h"
 
 #include "latc_native_export.h"
 #include "lat-aot-v2.h"
@@ -394,12 +395,8 @@ static int read_guest(const char *path, GByteArray *guest,
             return -1;
         }
         if (latc_bundle_sealed_guest_fd(NULL) < 0) {
-            GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
             uint8_t actual[32];
-            gsize digest_size = sizeof(actual);
-            g_checksum_update(sum, (const guchar *)data, size);
-            g_checksum_get_digest(sum, actual, &digest_size);
-            g_checksum_free(sum);
+            lat_file_digest_bytes(data, size, actual);
             if (digest_verified && memcmp(actual, digest, sizeof(actual))) {
                 fprintf(stderr, "latc: original PE source identity changed\n");
                 return -1;
@@ -441,11 +438,7 @@ static int read_guest(const char *path, GByteArray *guest,
         return -1;
     }
     if (!digest_verified) {
-        GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
-        g_checksum_update(sum, (const guchar *)data, size);
-        gsize digest_size = 32;
-        g_checksum_get_digest(sum, digest, &digest_size);
-        g_checksum_free(sum);
+        lat_file_digest_bytes(data, size, digest);
     }
     *entry = elf->e_entry;
     return 0;

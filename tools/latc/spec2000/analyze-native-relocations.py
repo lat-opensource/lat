@@ -52,7 +52,7 @@ def parse_image(path):
         raise ValueError("%s: invalid LAT native image magic" % path)
     version, header_size = struct.unpack_from("<II", data, 8)
     expected_header = 280 if version >= 9 else 240 if version >= 7 else 224
-    if version not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11) or header_size != expected_header or len(data) < header_size:
+    if version not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14) or header_size != expected_header or len(data) < header_size:
         raise ValueError("%s: unsupported LAT native image header" % path)
     flags = struct.unpack_from("<I", data, 16)[0]
     code_offset, code_size, tb_offset, tb_count, reloc_offset, reloc_count = \

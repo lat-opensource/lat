@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include "lat-file-digest.h"
 #include "precompile.h"
 #include "latcd-protocol.h"
 #include "lat-translation-config.h"
@@ -410,8 +411,7 @@ int main(void)
         g_autofree char *image = NULL;
         gsize size;
         if (!g_file_get_contents(dep->host_path, &image, &size, NULL)) die("cannot read fixture source");
-        g_autofree char *sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
-                                                          (const guchar *)image, size);
+        g_autofree char *sha = lat_file_digest_hex((const guchar *)image, size);
         g_strlcpy(dep->source_sha256, sha, sizeof(dep->source_sha256));
     }
     test_backpressure(root, dependencies, 4, true, manifest);

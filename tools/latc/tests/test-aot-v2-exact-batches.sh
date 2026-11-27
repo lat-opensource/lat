@@ -45,11 +45,11 @@ LATC_TBSET_SELECTION=bounded LATC_TBPLAN_BATCH_SIZE=invalid \
 test "$bad_batch" -eq 2
 grep -Fq 'latc: invalid LATC_TBPLAN_BATCH_SIZE' "$work/bad-batch.stderr"
 test ! -e "$work/bad-batch.so"
-source_sha=$(sha256sum "$guest")
+source_sha=$("$latc" file-digest "$guest")
 LATC_TBSET_SELECTION=bounded LATC_NATIVE_OUTPUT="$work/sealed.native" \
 LATC_REUSE_STAGE1_BUNDLE=1 LATC_STAGE1_CFG_MODE=ranges \
 LATC_EXPERIMENT_SEALED_STAGE1=1 LATC_COMPILE_TIMING=1 \
-LATC_TRUSTED_SOURCE_SHA256="${source_sha%% *}" \
+LATC_TRUSTED_SOURCE_BLAKE3_256="${source_sha%% *}" \
     "$latc" compile-module "$guest" -o "$work/sealed.so" --runner "$runner" \
     --runtime-dir "$runtime" --tbset "$work/requested.tbset" --static-tbset \
     >"$work/sealed-compile.stdout" 2>"$work/sealed-compile.stderr"
@@ -81,7 +81,7 @@ record = struct.Struct('<QII')
 def read(name):
     data = (root / name).read_bytes()
     magic, version, size, digest, count, _ = header.unpack_from(data)
-    assert (magic, version, size) == (b'LATTBKS\0', 1, 64)
+    assert (magic, version, size) == (b'LATTBKS\0', 3, 64)
     keys = list(record.iter_unpack(data[size:]))
     assert len(keys) == count
     return digest, set(keys)

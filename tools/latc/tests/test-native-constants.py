@@ -57,7 +57,7 @@ def main():
 
     def objects(path):
         data = path.read_bytes()
-        assert struct.unpack_from('<II', data, 8) == (11, 280)
+        assert struct.unpack_from('<II', data, 8) == (13, 280)
         code, code_size = struct.unpack_from('<QQ', data, 56)
         rel, count = struct.unpack_from('<QQ', data, 88)
         result = {}
@@ -140,7 +140,7 @@ def main():
         altered = work / f'{mode}-extract-input.native'
         altered.write_bytes(raw)
         removal = bytearray(64)
-        struct.pack_into('<8sII', removal, 0, b'LATTBKS\0', 1, 64)
+        struct.pack_into('<8sII', removal, 0, b'LATTBKS\0', 3, 64)
         removal[16:48] = raw[136:168]
         struct.pack_into('<Q', removal, 48, len(first))
         bias = struct.unpack_from('<Q', raw, 32)[0]

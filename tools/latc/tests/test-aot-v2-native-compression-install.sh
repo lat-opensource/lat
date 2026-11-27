@@ -83,14 +83,14 @@ done
 "$latcd" --flush-all --socket "$socket" >"$phase/flush.client"
 grep -q '^status=0$' "$phase/flush.client"
 
-source_sha=$(sha256sum "$guest" | cut -d' ' -f 1)
+source_sha=$("$latc" file-digest "$guest" | cut -d' ' -f 1)
 python3 - "$cache/$source_sha.current" <<'PY'
 import json
 import sys
 from pathlib import Path
 manifest_path = Path(sys.argv[1])
 manifest = json.loads(manifest_path.read_text())
-assert manifest["version"] == 3, manifest
+assert manifest["version"] == 7, manifest
 assert manifest["native_storage"] == "zstd", manifest
 assert manifest["native"].endswith(".native.zst"), manifest
 assert manifest["native_size"] > 0, manifest

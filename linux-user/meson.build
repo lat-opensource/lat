@@ -28,6 +28,7 @@ linux_user_ss.add(files(
   'steam.c'
 ))
 linux_user_ss.add(rt)
+linux_user_ss.add(lat_file_digest_dep)
 linux_user_ss.add(when: 'TARGET_X86_64',
                   if_true: files('latc-aot-v2-runner.c'),
                   if_false: files('latc-aot-v2-runner-stub.c'))

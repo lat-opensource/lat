@@ -48,10 +48,10 @@ PY
       "$work/module-$threads.so"
     cache=$work/cache-$threads
     mkdir -p "$cache"
-    source=$(sha256sum "$guest" | awk '{print $1}')
+    source=$("$latc" file-digest "$guest" | awk '{print $1}')
     cp "$work/module-$threads.so" "$cache/$source.so"
     rm -f "$cache/$source.current"
-    printf '{"version":2,"module":"%s.so"}\n' "$source" \
+    printf '{"version":6,"module":"%s.so"}\n' "$source" \
       >"$cache/$source.current"
     chmod 444 "$cache/$source.current"
     status=0
