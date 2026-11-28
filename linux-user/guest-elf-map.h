@@ -36,6 +36,11 @@ struct stat;
 bool lat_guest_cached_digest_v2(const char *cache, const struct stat *status,
                                 bool native_module, uint8_t digest[32]);
 
+/* A hint only selects work. Verify the actual PE digest before opening it. */
+bool lat_guest_pe_preparation_hint_v2(const char *cache,
+                                     const struct stat *status,
+                                     uint8_t digest[32]);
+
 /* Return zero only if the live executable pages match; EAGAIN permits retry. */
 typedef int (*LatGuestElfVerifyReservationV2)(int fd,
                                               const LatGuestElfInfoV2 *info,

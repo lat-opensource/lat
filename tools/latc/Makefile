@@ -434,6 +434,7 @@ $(BUILD)/tests/test-native-migration-v12 \
 	  tests/test-aot-v2-cfi-entry.sh \
 	  tests/fake-latc-invalid-module.sh tests/fake-latc-fail.sh \
 	  tests/test-latcd-service.sh \
+	  tests/test-latcd-pe-preparation.sh \
 	  tests/fake-latc-slow.sh tests/fake-latc-cpu.sh \
 	  tests/test-latcd-runner.sh tests/test-aot-v2-real-app.sh \
 	  tests/test-aot-v2-complex-apps.sh tests/test-compile-native-one-pass.sh \

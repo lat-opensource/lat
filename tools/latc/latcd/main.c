@@ -979,9 +979,10 @@ static char *file_identity_name(const struct stat *status)
         (unsigned long)status->st_ctim.tv_nsec);
 }
 
-static bool publish_file_identity(const LatcdConfig *config, bool native_module,
-                                  const struct stat *status,
-                                  const uint8_t digest[32])
+static bool publish_file_digest_record(const LatcdConfig *config,
+                                       bool native_module, const char *prefix,
+                                       const struct stat *status,
+                                       const uint8_t digest[32])
 {
     char error[128];
     char *directory = g_build_filename(config->cache_dir,
@@ -990,7 +991,8 @@ static bool publish_file_identity(const LatcdConfig *config, bool native_module,
         g_free(directory);
         return false;
     }
-    char *name = file_identity_name(status);
+    g_autofree char *identity = file_identity_name(status);
+    char *name = g_strconcat(prefix, identity, NULL);
     char *final = g_build_filename(directory, name, NULL);
     char *temporary = g_strdup_printf("%s.tmp.%ld", final, (long)getpid());
     bool published = false;
@@ -1019,6 +1021,13 @@ static bool publish_file_identity(const LatcdConfig *config, bool native_module,
     g_free(name);
     g_free(directory);
     return published;
+}
+
+static bool publish_file_identity(const LatcdConfig *config, bool native_module,
+                                  const struct stat *status,
+                                  const uint8_t digest[32])
+{
+    return publish_file_digest_record(config, native_module, "", status, digest);
 }
 
 static int open_native_identity_directory(const LatcdConfig *config)
@@ -6750,11 +6759,20 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         return response->status == LATCD_STATUS_OK ? 0 : -1;
     }
     /* Reuse the verified snapshot digest after cold-path resolution. */
-    bool cold_pe_identity = resolved_path && trusted_identities_enabled() &&
-        trusted_pe_source_stat(&identity) && lat_pe_image_has_magic_fd_v2(source_fd);
+    bool cold_pe = resolved_path && trusted_identities_enabled() &&
+        identity.st_uid == geteuid() &&
+        (trusted_pe_source_stat(&identity) ||
+         identity.st_size >= LAT_PE_PREPARATION_MIN_SIZE) &&
+        lat_pe_image_has_magic_fd_v2(source_fd);
+    bool cold_pe_identity = cold_pe && trusted_pe_source_stat(&identity);
     if (!source_reused && (!effective || cold_pe_identity)) {
         publish_file_identity(service->config, false, &identity,
                               response->source_sha256);
+    }
+    if (cold_pe && !cold_pe_identity && identity.st_size >= LAT_PE_PREPARATION_MIN_SIZE) {
+        publish_file_digest_record(service->config, false,
+                                   LAT_PE_PREPARATION_HINT_PREFIX,
+                                   &identity, response->source_sha256);
     }
     if (tbset_fd >= 0 && snapshot_tbset(
             tbset_fd, snapshot, temporary_dir, response->source_sha256,

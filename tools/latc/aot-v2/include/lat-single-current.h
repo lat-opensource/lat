@@ -5,6 +5,8 @@
 #include <stdint.h>
 
 #define LAT_SINGLE_CURRENT_MODULE_SIZE 133
+#define LAT_PE_PREPARATION_MIN_SIZE (64 * 1024 * 1024)
+#define LAT_PE_PREPARATION_HINT_PREFIX "hint-"
 
 typedef struct LatSingleCurrent {
     char module[LAT_SINGLE_CURRENT_MODULE_SIZE];

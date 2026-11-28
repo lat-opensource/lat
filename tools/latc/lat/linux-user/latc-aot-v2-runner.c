@@ -1,4 +1,5 @@
 #include "qemu/osdep.h"
+#include "qemu/thread.h"
 #include "qemu/rcu.h"
 
 #include "qemu.h"
@@ -280,6 +281,27 @@ typedef struct LatAotV2PeSourceMapping {
     LatGuestPeInfoV2 info;
     struct LatAotV2PeSourceMapping *next;
 } LatAotV2PeSourceMapping;
+
+typedef struct LatPeModulePipeline {
+    const char *cache;
+    uint8_t digest[32];
+    pthread_t thread;
+    QemuSemaphore gate;
+    bool started;
+    bool allow_open;
+    bool trusted_identity;
+    LatAotV2RuntimeModule *module;
+    int result;
+    int error_number;
+    char error[256];
+} LatPeModulePipeline;
+
+static void start_pe_pipeline(const struct stat *st, LatPeModulePipeline *pipeline);
+static void discard_pe_pipeline(LatPeModulePipeline *pipeline);
+static int register_pe_source_with_pipeline(LatAotV2PeSourceMapping *source,
+                                            uint32_t cflags,
+                                            LatPeModulePipeline *pipeline);
+
 static LatAotV2PeSourceMapping *pe_source_mappings;
 static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
                                      uint32_t cflags);
@@ -3828,6 +3850,7 @@ static void note_pe_image(int fd, uint64_t guest_start,
     LatGuestPeInfoV2 info;
     struct stat file_stat;
     char error[256] = {0};
+    LatPeModulePipeline pipeline = {0};
 
     assert(have_mmap_lock());
     int inspected = image_view ?
@@ -3856,10 +3879,18 @@ static void note_pe_image(int fd, uint64_t guest_start,
             file_stat.st_uid == geteuid() && file_stat.st_nlink == 1 &&
             !(file_stat.st_mode & 0222) &&
             trusted_pe_digest(lat_aot_cache_path(), &file_stat, digest);
+        if (!reused && !identity_hit && info.exec_range_count &&
+            !getenv("LATX_AOT_V2_DISABLE_PE_LOAD")) {
+            start_pe_pipeline(&file_stat, &pipeline);
+        }
         inspected = lat_guest_pe_identify_v2(fd, &file_stat,
                                               (reused || identity_hit) ? digest : NULL,
                                               &info,
                                               error, sizeof(error));
+        if (pipeline.started && (inspected ||
+            memcmp(info.source_sha256, pipeline.digest, sizeof(pipeline.digest)))) {
+            discard_pe_pipeline(&pipeline);
+        }
         if (!inspected && reused) {
             atomic_fetch_add_explicit(&pe_source_hash_reuses, 1, memory_order_relaxed);
         } else if (!inspected && identity_hit) {
@@ -3931,8 +3962,8 @@ static void note_pe_image(int fd, uint64_t guest_start,
             }
             if (covers_exec &&
                 !getenv("LATX_AOT_V2_DISABLE_PE_LOAD")) {
-                register_pe_source_locked(
-                    source, thread_cpu ? thread_cpu->tcg_cflags : 0);
+                register_pe_source_with_pipeline(
+                    source, thread_cpu ? thread_cpu->tcg_cflags : 0, &pipeline);
             }
         }
     }
@@ -3959,6 +3990,9 @@ static void note_pe_image(int fd, uint64_t guest_start,
                 source != NULL, source_path);
     }
     pthread_mutex_unlock(&elf_tracker_lock);
+    if (pipeline.started) {
+        discard_pe_pipeline(&pipeline);
+    }
 }
 
 void latc_aot_v2_note_pe_mmap(int fd, uint64_t guest_start,
@@ -4967,10 +5001,18 @@ static int run_lifecycle_stress(LatAotV2RuntimeModule *module)
     return 0;
 }
 
-static int prepare_single_module(const char *cache,
+typedef struct LatVerifiedSingleModule {
+    LatSingleCurrent current;
+    LatAotExpectedV2 expected;
+    LatAotVerifiedTbRangeV2 tb_range;
+    struct stat module_before;
+    bool identity_hit;
+    int fd;
+} LatVerifiedSingleModule;
+
+static int inspect_single_module(const char *cache,
                                  const uint8_t source_sha256[32],
-                                 LatAotV2RuntimeModule **prepared,
-                                 bool *trusted_identity,
+                                 LatVerifiedSingleModule *verified,
                                  char *error, size_t error_size)
 {
     if (!single_config_ready) {
@@ -5015,7 +5057,7 @@ static int prepare_single_module(const char *cache,
     digest_bytes(LATC_BUILD_ID, strlen(LATC_BUILD_ID), expected.codegen_id);
     LatAotModuleInfoV2 metadata;
     LatAotVerifiedTbRangeV2 tb_range = {0};
-    struct stat module_before;
+    struct stat module_before = {0};
     uint8_t cached_digest[32];
     bool identity_hit = trusted_cache_identities &&
         !fstat(fd, &module_before) &&
@@ -5044,10 +5086,29 @@ static int prepare_single_module(const char *cache,
             return -1;
         }
     }
+    *verified = (LatVerifiedSingleModule) {
+        .current = current,
+        .expected = expected,
+        .tb_range = tb_range,
+        .module_before = module_before,
+        .identity_hit = identity_hit,
+        .fd = fd,
+    };
+    return 1;
+}
+
+static int open_inspected_single_module(const char *cache,
+                                        const LatVerifiedSingleModule *verified,
+                                        LatAotV2RuntimeModule **prepared,
+                                        bool *trusted_identity,
+                                        char *error, size_t error_size)
+{
+    int fd = verified->fd;
+    bool identity_hit = verified->identity_hit;
     LatAotV2RuntimeModule *module = g_new0(LatAotV2RuntimeModule, 1);
     const LatAotVerifiedTbRangeV2 *verified_tb =
-        identity_hit && tb_range.size ? &tb_range : NULL;
-    if (lat_aot_v2_module_open_verified_tb_fd(fd, &expected, verified_tb,
+        identity_hit && verified->tb_range.size ? &verified->tb_range : NULL;
+    if (lat_aot_v2_module_open_verified_tb_fd(fd, &verified->expected, verified_tb,
             &module->loaded, error, error_size)) {
         g_free(module);
         return -1;
@@ -5055,7 +5116,7 @@ static int prepare_single_module(const char *cache,
     if (verified_tb) {
         struct stat loaded_stat;
         if (fstat(fd, &loaded_stat) ||
-            !lat_guest_pe_same_file_v2(&module_before, &loaded_stat)) {
+            !lat_guest_pe_same_file_v2(&verified->module_before, &loaded_stat)) {
             dlclose(module->loaded.dl_handle);
             close(fd);
             g_free(module);
@@ -5065,12 +5126,28 @@ static int prepare_single_module(const char *cache,
         }
     }
     if (identity_hit) {
-        module->pe_bounds_identity = module_before;
+        module->pe_bounds_identity = verified->module_before;
     }
-    module->path = g_build_filename(cache, current.module, NULL);
+    module->path = g_build_filename(cache, verified->current.module, NULL);
     *trusted_identity = identity_hit;
     *prepared = module;
     return 1;
+}
+
+static int prepare_single_module(const char *cache,
+                                 const uint8_t source_sha256[32],
+                                 LatAotV2RuntimeModule **prepared,
+                                 bool *trusted_identity,
+                                 char *error, size_t error_size)
+{
+    LatVerifiedSingleModule verified;
+    int result = inspect_single_module(cache, source_sha256, &verified,
+                                       error, error_size);
+    if (result <= 0) {
+        return result;
+    }
+    return open_inspected_single_module(cache, &verified, prepared,
+                                        trusted_identity, error, error_size);
 }
 
 static int publish_single_module(LatAotV2RuntimeModule *module,
@@ -5885,18 +5962,9 @@ static void *prepare_pe_module_worker(void *opaque)
     return NULL;
 }
 
-static bool start_pe_module_preparation(const LatAotV2PeSourceMapping *source,
-                                        LatAotV2PeModulePreparation *job,
-                                        pthread_t *thread)
+static bool create_pe_prepare_thread(pthread_t *thread,
+                                     void *(*worker)(void *), void *job)
 {
-    const char *cache = lat_aot_cache_path();
-    if (!lat_aot_read_only() || aot_v2_collect_only || !single_config_ready ||
-        source->file_stat.st_size < 64 * 1024 * 1024 || !cache || !*cache ||
-        find_runtime_module(source->info.source_sha256) || ensure_registry()) {
-        return false;
-    }
-    job->cache = cache;
-    memcpy(job->source_digest, source->info.source_sha256, sizeof(job->source_digest));
     sigset_t blocked, previous;
     sigfillset(&blocked);
     sigdelset(&blocked, SIGSEGV);
@@ -5906,9 +5974,24 @@ static bool start_pe_module_preparation(const LatAotV2PeSourceMapping *source,
     if (pthread_sigmask(SIG_SETMASK, &blocked, &previous)) {
         return false;
     }
-    int result = pthread_create(thread, NULL, prepare_pe_module_worker, job);
+    int result = pthread_create(thread, NULL, worker, job);
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     return result == 0;
+}
+
+static bool start_pe_module_preparation(const LatAotV2PeSourceMapping *source,
+                                        LatAotV2PeModulePreparation *job,
+                                        pthread_t *thread)
+{
+    const char *cache = lat_aot_cache_path();
+    if (!lat_aot_read_only() || aot_v2_collect_only || !single_config_ready ||
+        source->file_stat.st_size < LAT_PE_PREPARATION_MIN_SIZE || !cache || !*cache ||
+        find_runtime_module(source->info.source_sha256) || ensure_registry()) {
+        return false;
+    }
+    job->cache = cache;
+    memcpy(job->source_digest, source->info.source_sha256, sizeof(job->source_digest));
+    return create_pe_prepare_thread(thread, prepare_pe_module_worker, job);
 }
 
 static bool pe_mapping_files_unchanged_locked(
@@ -5924,8 +6007,73 @@ static bool pe_mapping_files_unchanged_locked(
     return true;
 }
 
-static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
-                                     uint32_t cflags)
+static void *pe_pipeline_worker(void *opaque)
+{
+    LatPeModulePipeline *p = opaque;
+    LatVerifiedSingleModule verified;
+    p->result = inspect_single_module(p->cache, p->digest, &verified,
+                                      p->error, sizeof(p->error));
+    p->error_number = errno;
+    /* A stat-keyed hint may only drive file inspection. The guest thread
+     * authorizes opening the module once it has verified the source bytes.
+     */
+    qemu_sem_wait(&p->gate);
+    if (p->result > 0) {
+        if (!p->allow_open) {
+            close(verified.fd);
+        } else {
+            p->result = open_inspected_single_module(
+                p->cache, &verified, &p->module, &p->trusted_identity,
+                p->error, sizeof(p->error));
+            p->error_number = errno;
+        }
+    }
+    return NULL;
+}
+
+static void start_pe_pipeline(const struct stat *st, LatPeModulePipeline *p)
+{
+    if (!trusted_cache_identities || aot_v2_collect_only || !single_config_ready ||
+        st->st_size < LAT_PE_PREPARATION_MIN_SIZE) {
+        return;
+    }
+    p->cache = lat_aot_cache_path();
+    if (!lat_guest_pe_preparation_hint_v2(p->cache, st, p->digest)) {
+        return;
+    }
+    pthread_mutex_lock(&elf_tracker_lock);
+    bool loaded = find_runtime_module(p->digest) != NULL;
+    pthread_mutex_unlock(&elf_tracker_lock);
+    if (loaded) {
+        return;
+    }
+    qemu_sem_init(&p->gate, 0);
+    p->started = create_pe_prepare_thread(&p->thread, pe_pipeline_worker, p);
+    if (!p->started) {
+        qemu_sem_destroy(&p->gate);
+    }
+}
+
+static void join_pe_pipeline(LatPeModulePipeline *p)
+{
+    if (pthread_join(p->thread, NULL)) {
+        abort();
+    }
+    qemu_sem_destroy(&p->gate);
+    p->started = false;
+}
+
+static void discard_pe_pipeline(LatPeModulePipeline *p)
+{
+    int saved_errno = errno;
+    qemu_sem_post(&p->gate);
+    join_pe_pipeline(p);
+    errno = saved_errno;
+}
+
+static int register_pe_source_with_pipeline(LatAotV2PeSourceMapping *source,
+                                            uint32_t cflags,
+                                            LatPeModulePipeline *pipeline)
 {
     const LatGuestPeInfoV2 *info = &source->info;
     char error[256] = {0};
@@ -5946,22 +6094,43 @@ static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
     const char *range_reason = NULL;
     LatAotV2PeModulePreparation preparation = {0};
     pthread_t worker;
-    bool parallel = start_pe_module_preparation(source, &preparation, &worker);
+    bool pipelined = pipeline && pipeline->started && !ensure_registry() &&
+        !memcmp(info->source_sha256, pipeline->digest, sizeof(pipeline->digest));
+    bool parallel = pipelined ||
+        start_pe_module_preparation(source, &preparation, &worker);
     bool ranges_valid = false;
     int loaded;
     if (parallel) {
+        if (pipelined) {
+            pipeline->allow_open = true;
+            qemu_sem_post(&pipeline->gate);
+        }
         /* The worker owns only the module fd. The caller retains both locks
          * and verifies the actual guest mappings before publishing an instance.
          */
         ranges_valid = collect_live_pe_exec_ranges_locked(
             source, ranges, G_N_ELEMENTS(ranges), &range_count, &range_reason);
-        if (pthread_join(worker, NULL)) {
+        if (pipelined) {
+            join_pe_pipeline(pipeline);
+            preparation.result = pipeline->result;
+            preparation.module = pipeline->module;
+            preparation.trusted_identity = pipeline->trusted_identity;
+            preparation.error_number = pipeline->error_number;
+            memcpy(preparation.error, pipeline->error, sizeof(preparation.error));
+        } else if (pthread_join(worker, NULL)) {
             abort();
         }
         loaded = preparation.result;
         if (loaded > 0) {
             loaded = publish_single_module(preparation.module,
                 preparation.trusted_identity, false, true, error, sizeof(error));
+            if (pipelined && loaded > 0 && getenv("LATX_AOT_V2_REPORT")) {
+                fprintf(stderr, "latx: AOT v2 PE module prepared early pid=%d\n",
+                        getpid());
+            }
+        } else if (pipelined) {
+            loaded = load_cached_modules(info->source_sha256, false, true,
+                                         error, sizeof(error));
         } else {
             memcpy(error, preparation.error, sizeof(error));
             errno = preparation.error_number;
@@ -6068,6 +6237,12 @@ static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
                 (unsigned long long)info->guest_base, digest, module->path);
     }
     return 1;
+}
+
+static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
+                                     uint32_t cflags)
+{
+    return register_pe_source_with_pipeline(source, cflags, NULL);
 }
 
 bool latc_aot_v2_revalidate_range(uint64_t guest_start,

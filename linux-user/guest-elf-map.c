@@ -3,6 +3,7 @@
 #endif
 
 #include "lat-file-digest.h"
+#include "lat-single-current.h"
 #include "guest-elf-map.h"
 
 #include <elf.h>
@@ -69,7 +70,7 @@ static int same_identity(const struct stat *left, const struct stat *right)
 }
 
 static char *digest_cache_path(const char *cache, const struct stat *status,
-                               bool native_module)
+                               bool native_module, const char *prefix)
 {
     if (!cache || !*cache) {
         return NULL;
@@ -88,7 +89,7 @@ static char *digest_cache_path(const char *cache, const struct stat *status,
         return NULL;
     }
     char *name = g_strdup_printf(
-        "%llx-%llx-%llx-%llx-%lx-%llx-%lx" LAT_FILE_DIGEST_SUFFIX,
+        "%s%llx-%llx-%llx-%llx-%lx-%llx-%lx" LAT_FILE_DIGEST_SUFFIX, prefix,
         (unsigned long long)status->st_dev,
         (unsigned long long)status->st_ino,
         (unsigned long long)status->st_size,
@@ -137,7 +138,16 @@ static int read_cached_digest(const char *path, uint8_t digest[32])
 bool lat_guest_cached_digest_v2(const char *cache, const struct stat *status,
                                 bool native_module, uint8_t digest[32])
 {
-    g_autofree char *path = digest_cache_path(cache, status, native_module);
+    g_autofree char *path = digest_cache_path(cache, status, native_module, "");
+    return path && !read_cached_digest(path, digest);
+}
+
+bool lat_guest_pe_preparation_hint_v2(const char *cache,
+                                     const struct stat *status,
+                                     uint8_t digest[32])
+{
+    g_autofree char *path = digest_cache_path(cache, status, false,
+                                             LAT_PE_PREPARATION_HINT_PREFIX);
     return path && !read_cached_digest(path, digest);
 }
 
