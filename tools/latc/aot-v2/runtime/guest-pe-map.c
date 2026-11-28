@@ -17,6 +17,7 @@ _Static_assert(LAT_GUEST_PE_MAX_EXEC_RANGES >= LAT_PE_MAX_SECTIONS,
                "PE mapping can include every executable section");
 
 struct LatGuestPeTrackerV2 {
+    /* Disjoint, sorted by guest address. */
     GArray *ranges;
 };
 
@@ -264,6 +265,20 @@ void lat_guest_pe_tracker_free_v2(LatGuestPeTrackerV2 *tracker)
     }
 }
 
+static guint pe_range_after(const GArray *ranges, uint64_t address)
+{
+    guint lo = 0, hi = ranges->len;
+    while (lo < hi) {
+        guint mid = lo + (hi - lo) / 2;
+        if (g_array_index(ranges, LatGuestPeSourceV2, mid).guest_end <= address) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
 size_t lat_guest_pe_tracker_remove_range_v2(LatGuestPeTrackerV2 *tracker,
                                              uint64_t start, uint64_t size)
 {
@@ -271,26 +286,39 @@ size_t lat_guest_pe_tracker_remove_range_v2(LatGuestPeTrackerV2 *tracker,
         return 0;
     }
     uint64_t end = start + size;
-    size_t removed = 0;
-    for (guint i = tracker->ranges->len; i > 0; i--) {
-        LatGuestPeSourceV2 *range = &g_array_index(tracker->ranges,
-                                                   LatGuestPeSourceV2, i - 1);
-        if (start >= range->guest_end || end <= range->guest_begin) {
-            continue;
-        }
-        removed++;
-        if (start <= range->guest_begin && end >= range->guest_end) {
-            g_array_remove_index_fast(tracker->ranges, i - 1);
-        } else if (start <= range->guest_begin) {
-            range->guest_begin = end;
-        } else if (end >= range->guest_end) {
-            range->guest_end = start;
-        } else {
-            LatGuestPeSourceV2 suffix = *range;
-            range->guest_end = start;
-            suffix.guest_begin = end;
-            g_array_append_val(tracker->ranges, suffix);
-        }
+    GArray *ranges = tracker->ranges;
+    guint first = pe_range_after(ranges, start);
+    guint last = first;
+    while (last < ranges->len &&
+           g_array_index(ranges, LatGuestPeSourceV2, last).guest_begin < end) {
+        last++;
+    }
+    size_t removed = last - first;
+    if (!removed) {
+        return 0;
+    }
+
+    LatGuestPeSourceV2 *left = &g_array_index(ranges, LatGuestPeSourceV2, first);
+    LatGuestPeSourceV2 *right = &g_array_index(ranges, LatGuestPeSourceV2, last - 1);
+    bool keep_left = left->guest_begin < start;
+    bool keep_right = right->guest_end > end;
+    if (keep_left && keep_right && left == right) {
+        LatGuestPeSourceV2 suffix = *right;
+        left->guest_end = start;
+        suffix.guest_begin = end;
+        g_array_insert_val(ranges, first + 1, suffix);
+        return removed;
+    }
+    if (keep_left) {
+        left->guest_end = start;
+        first++;
+    }
+    if (keep_right) {
+        right->guest_begin = end;
+        last--;
+    }
+    if (first < last) {
+        g_array_remove_range(ranges, first, last - first);
     }
     return removed;
 }
@@ -317,7 +345,8 @@ void lat_guest_pe_tracker_note_v2(LatGuestPeTrackerV2 *tracker,
         memcpy(range.sha256, info->source_sha256, sizeof(range.sha256));
         lat_guest_pe_tracker_remove_range_v2(tracker, exec->begin,
                                              exec->end - exec->begin);
-        g_array_append_val(tracker->ranges, range);
+        guint index = pe_range_after(tracker->ranges, exec->begin);
+        g_array_insert_val(tracker->ranges, index, range);
     }
 }
 
@@ -327,16 +356,18 @@ bool lat_guest_pe_tracker_lookup_v2(const LatGuestPeTrackerV2 *tracker,
     if (!tracker) {
         return false;
     }
-    for (guint i = 0; i < tracker->ranges->len; i++) {
-        const LatGuestPeSourceV2 *range = &g_array_index(tracker->ranges,
-                                                         LatGuestPeSourceV2, i);
-        if (pc >= range->guest_begin && pc < range->guest_end) {
-            if (source) {
-                *source = *range;
-                source->rva = pc - range->guest_base;
-            }
-            return true;
-        }
+    guint index = pe_range_after(tracker->ranges, pc);
+    if (index == tracker->ranges->len) {
+        return false;
     }
-    return false;
+    const LatGuestPeSourceV2 *range = &g_array_index(tracker->ranges,
+                                                     LatGuestPeSourceV2, index);
+    if (pc < range->guest_begin) {
+        return false;
+    }
+    if (source) {
+        *source = *range;
+        source->rva = pc - range->guest_base;
+    }
+    return true;
 }

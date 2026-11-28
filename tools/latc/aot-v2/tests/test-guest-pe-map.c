@@ -356,6 +356,40 @@ static void file_identity(int fd, uint8_t data[FIXTURE_SIZE])
     assert(memcmp(digest, info.source_sha256, sizeof(digest)));
 }
 
+static void tracker_overlapping_replacements(void)
+{
+    LatGuestPeTrackerV2 *tracker = lat_guest_pe_tracker_new_v2();
+    LatGuestPeInfoV2 info = {
+        .guest_base = 0x1000,
+        .image_size = 0x100,
+        .exec_range_count = 3,
+        .exec_ranges = { {0x1060, 0x1070}, {0x1020, 0x1030}, {0x1040, 0x1050} },
+        .source_sha256 = {1},
+    };
+    lat_guest_pe_tracker_note_v2(tracker, &info);
+    assert(lat_guest_pe_tracker_remove_range_v2(tracker, 0x1028, 0x40) == 3);
+    for (uint64_t pc = 0x1028; pc < 0x1068; pc++) {
+        assert(!lat_guest_pe_tracker_lookup_v2(tracker, pc, NULL));
+    }
+    info.exec_range_count = 1;
+    info.exec_ranges[0] = (LatGuestPeRangeV2){0x1024, 0x106c};
+    info.guest_base = 0xff0;
+    info.source_sha256[0] = 2;
+    lat_guest_pe_tracker_note_v2(tracker, &info);
+    for (uint64_t pc = 0x1020; pc < 0x1070; pc++) {
+        LatGuestPeSourceV2 found;
+        bool replacement = pc >= 0x1024 && pc < 0x106c;
+        assert(lat_guest_pe_tracker_lookup_v2(tracker, pc, &found));
+        assert(found.sha256[0] == (replacement ? 2 : 1));
+        assert(found.rva == pc - (replacement ? 0xff0u : 0x1000u));
+    }
+    assert(!lat_guest_pe_tracker_lookup_v2(tracker, 0x101f, NULL));
+    assert(!lat_guest_pe_tracker_lookup_v2(tracker, 0x1070, NULL));
+    assert(lat_guest_pe_tracker_remove_range_v2(tracker, 0x1020, 0x50) == 3);
+    assert(!lat_guest_pe_tracker_lookup_v2(tracker, 0x1020, NULL));
+    lat_guest_pe_tracker_free_v2(tracker);
+}
+
 int main(void)
 {
     uint8_t data[FIXTURE_SIZE];
@@ -367,6 +401,7 @@ int main(void)
     malformed_headers(fd, data);
     flat_image(fd, data);
     file_identity(fd, data);
+    tracker_overlapping_replacements();
     assert(!close(fd));
     puts("test-aot-v2-guest-pe-map: PASS bases=2 exact-ranges invalidation malformed file-identity");
     return 0;

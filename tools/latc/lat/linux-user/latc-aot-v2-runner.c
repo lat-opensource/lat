@@ -326,9 +326,19 @@ static void trace_generated_file_tb_with_stats(LatAotV2ModuleStats *stats,
 static __thread LatAotModuleInstanceV2 *aot_v2_current_instance;
 static __thread uint64_t aot_v2_current_generation;
 static __thread bool aot_v2_execution_active;
-static __thread LatAotModuleInstanceV2 *aot_v2_execution_instance;
-static __thread LatAotModuleInstanceV2 *aot_v2_idle_reader;
+/* A retained PE reader is idle unless generated code is executing. */
+static __thread LatAotModuleInstanceV2 *aot_v2_reader_instance;
 static bool reuse_pe_dispatch_reader;
+
+static inline LatAotModuleInstanceV2 *aot_v2_execution_instance(void)
+{
+    return aot_v2_execution_active ? aot_v2_reader_instance : NULL;
+}
+
+static inline LatAotModuleInstanceV2 *aot_v2_idle_reader(void)
+{
+    return aot_v2_execution_active ? NULL : aot_v2_reader_instance;
+}
 static __thread LatAotV2TargetCacheEntry *aot_v2_target_cache;
 static _Atomic uint64_t unattributed_aot_lookups[LAT_AOT_V2_DISPATCH_KINDS];
 static uint64_t inherited_pe_aot_lookups;
@@ -1455,8 +1465,7 @@ void latc_aot_v2_fork_end(CPUState *cpu, bool child)
     aot_v2_current_instance = NULL;
     aot_v2_current_generation = 0;
     aot_v2_execution_active = false;
-    aot_v2_execution_instance = NULL;
-    aot_v2_idle_reader = NULL;
+    aot_v2_reader_instance = NULL;
     aot_v2_target_cache = NULL;
     signal_recovery_pending = 0;
     atomic_store_explicit(&pe_source_hashes, 0, memory_order_relaxed);
@@ -4394,7 +4403,7 @@ bool latc_aot_v2_invalidate_range(CPUState *cpu, uint64_t guest_start,
             aot_v2_current_instance = NULL;
             aot_v2_current_generation = 0;
         }
-        if (aot_v2_idle_reader == instance) {
+        if (aot_v2_idle_reader() == instance) {
             latc_aot_v2_drop_idle_reader();
         }
 #ifdef CONFIG_LATX_FAST_JMPCACHE
@@ -7395,27 +7404,27 @@ static __attribute__((noinline)) void trace_pe_entry(
 
 void latc_aot_v2_drop_idle_reader(void)
 {
-    LatAotModuleInstanceV2 *instance = aot_v2_idle_reader;
+    LatAotModuleInstanceV2 *instance = aot_v2_idle_reader();
     if (instance) {
-        aot_v2_idle_reader = NULL;
+        aot_v2_reader_instance = NULL;
         atomic_fetch_sub_explicit(&instance->readers, 1, memory_order_seq_cst);
     }
 }
 
-static void acquire_dispatch_reader(LatAotModuleInstanceV2 *instance,
+static bool acquire_dispatch_reader(LatAotModuleInstanceV2 *instance,
                                     bool already_held)
 {
-    if (!already_held && aot_v2_idle_reader == instance) {
+    if (!already_held && aot_v2_idle_reader() == instance) {
         /* The retained reader prevents recycling, not invalidation. The
          * caller must still check active, generation and live configuration.
          */
-        aot_v2_idle_reader = NULL;
-        return;
+        return true;
     }
     latc_aot_v2_drop_idle_reader();
     if (!already_held) {
         atomic_fetch_add_explicit(&instance->readers, 1, memory_order_seq_cst);
     }
+    return false;
 }
 
 bool latc_aot_v2_activate_target(CPUState *cpu,
@@ -7426,36 +7435,24 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
         return false;
     }
     bool acquired = !target->reader_held;
-    acquire_dispatch_reader(instance, target->reader_held);
+    bool reused = acquire_dispatch_reader(instance, target->reader_held);
     CPUArchState *env = (CPUArchState *)cpu->env_ptr;
     if (!atomic_load_explicit(&instance->active, memory_order_acquire) ||
         target->generation != atomic_load_explicit(
             &instance->generation, memory_order_acquire)) {
-        if (acquired) {
-            atomic_fetch_sub_explicit(&instance->readers, 1,
-                                      memory_order_seq_cst);
-        }
-        return false;
+        goto reject;
     }
     LatAotV2RuntimeInstance *runtime = (void *)instance;
     LatAotV2RuntimeModule *module = runtime->runtime_module;
     bool is_pe = module && module->pe_config;
     if (is_pe && (!(env->hflags & HF_CS64_MASK) ||
                   !pe_module_live_config_matches(module, cpu, target->cflags))) {
-        if (acquired) {
-            atomic_fetch_sub_explicit(&instance->readers, 1,
-                                      memory_order_seq_cst);
-        }
-        return false;
+        goto reject;
     }
     if (cached_disable_exec ||
         (unlikely(cached_filter_exec_source) && module &&
          exec_source_excluded(module))) {
-        if (acquired) {
-            atomic_fetch_sub_explicit(&instance->readers, 1,
-                                      memory_order_seq_cst);
-        }
-        return false;
+        goto reject;
     }
 #ifdef CONFIG_LATX_FAST_JMPCACHE
     latx_aot_v2_fast_jmp_cache_install_slots(cpu, instance, target->generation,
@@ -7475,7 +7472,9 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
 #endif
     aot_v2_current_instance = instance;
     aot_v2_current_generation = target->generation;
-    aot_v2_execution_instance = instance;
+    if (!reused) {
+        aot_v2_reader_instance = instance;
+    }
     aot_v2_execution_active = true;
     if (is_pe) {
         if (runtime->stats && target->guest_pc >= instance->guest_load_bias) {
@@ -7488,7 +7487,7 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
         }
     }
 #ifdef CONFIG_LATX_FAST_JMPCACHE
-    latx_aot_v2_fast_jmp_cache_set_context(cpu, instance);
+    qatomic_set(&env->aot_v2_current_context, instance);
     if (!is_pe && lat_aot_cache_path()) {
         uint32_t hash = tb_jmp_cache_hash_func(target->guest_pc);
         latx_aot_v2_fast_jmp_cache_add(
@@ -7508,18 +7507,27 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
         coverage_c_hit(env);
     }
     return true;
+
+reject:
+    if (reused) {
+        aot_v2_reader_instance = NULL;
+    }
+    if (acquired) {
+        atomic_fetch_sub_explicit(&instance->readers, 1, memory_order_seq_cst);
+    }
+    return false;
 }
 
 void latc_aot_v2_release_current_execution(CPUState *cpu)
 {
     latc_aot_v2_drop_idle_reader();
-    LatAotModuleInstanceV2 *instance = aot_v2_execution_instance;
-    if (!aot_v2_execution_active || !instance) {
+    LatAotModuleInstanceV2 *instance = aot_v2_execution_instance();
+    if (!instance) {
         return;
     }
     atomic_fetch_sub_explicit(&instance->readers, 1,
                               memory_order_seq_cst);
-    aot_v2_execution_instance = NULL;
+    aot_v2_reader_instance = NULL;
     aot_v2_current_instance = NULL;
     aot_v2_current_generation = 0;
     aot_v2_execution_active = false;
@@ -7535,13 +7543,15 @@ void latc_aot_v2_release_current_execution(CPUState *cpu)
 void latc_aot_v2_release_target(CPUState *cpu, LatcAotV2Target *target,
                                 bool normal_native_return)
 {
+    if (unlikely(signal_recovery_pending)) {
+        latc_aot_v2_drain_signal_recovery(cpu);
+    }
     if (!target || !target->reader_held || !target->context) {
         return;
     }
     LatAotModuleInstanceV2 *instance = (void *)target->context;
     bool keep_reader = false;
-    if (aot_v2_execution_active &&
-        aot_v2_execution_instance == instance) {
+    if (aot_v2_execution_instance() == instance) {
         LatAotV2RuntimeInstance *runtime = (void *)instance;
         bool is_pe = runtime->runtime_module && runtime->runtime_module->pe_config;
         if (unlikely(cached_trace_pe_entry) && is_pe &&
@@ -7555,8 +7565,8 @@ void latc_aot_v2_release_target(CPUState *cpu, LatcAotV2Target *target,
             trace_guest_registers("return", env, target->guest_pc);
         }
         keep_reader = normal_native_return && reuse_pe_dispatch_reader && is_pe;
-        aot_v2_execution_instance = NULL;
         if (!keep_reader) {
+            aot_v2_reader_instance = NULL;
             atomic_fetch_sub_explicit(&instance->readers, 1,
                                       memory_order_seq_cst);
         }
@@ -7567,14 +7577,12 @@ void latc_aot_v2_release_target(CPUState *cpu, LatcAotV2Target *target,
     aot_v2_execution_active = false;
 #ifdef CONFIG_LATX_FAST_JMPCACHE
     if (cpu) {
-        latx_aot_v2_fast_jmp_cache_set_context(cpu, NULL);
+        CPUArchState *env = cpu->env_ptr;
+        qatomic_set(&env->aot_v2_current_context, NULL);
     }
 #else
     (void)cpu;
 #endif
-    if (keep_reader) {
-        aot_v2_idle_reader = instance;
-    }
 }
 
 bool latc_aot_v2_contains_host_pc(uintptr_t host_pc)
@@ -7622,7 +7630,7 @@ bool latc_aot_v2_diagnose_host_pc(CPUState *cpu, uintptr_t host_pc,
         miss_reason = "host-module-miss";
         goto miss;
     }
-    instance = aot_v2_execution_instance;
+    instance = aot_v2_execution_instance();
     if (!instance) {
         miss_reason = "execution-instance-null";
         goto miss;
@@ -7803,7 +7811,7 @@ bool latc_aot_v2_diagnose_host_pc(CPUState *cpu, uintptr_t host_pc,
 
 miss:
     report = signal_diagnostic_enabled();
-    reported_instance = instance ? instance : aot_v2_execution_instance;
+    reported_instance = instance ? instance : aot_v2_execution_instance();
     if (report) {
         snapshot = capture_signal_debug_snapshot(reported_instance,
                                                  runtime_module);
@@ -7858,8 +7866,7 @@ bool latc_aot_v2_restore_state(CPUState *cpu, uintptr_t host_pc)
 bool latc_aot_v2_defer_signal_recovery(CPUState *cpu, uintptr_t host_pc,
                                        target_ulong *guest_pc)
 {
-    if (!cpu || !guest_pc || !aot_v2_execution_active ||
-        !aot_v2_execution_instance) {
+    if (!cpu || !guest_pc || !aot_v2_execution_instance()) {
         return false;
     }
     signal_recovery.host_pc = host_pc;
@@ -7878,7 +7885,7 @@ void latc_aot_v2_drain_signal_recovery(CPUState *cpu)
     const char *abort_reason = NULL;
     uintptr_t saved_host_pc = signal_recovery.host_pc;
     LatcAotV2SignalDiagnostic diagnostic;
-    LatAotModuleInstanceV2 *instance = aot_v2_execution_instance;
+    LatAotModuleInstanceV2 *instance = aot_v2_execution_instance();
 
     if (!instance) {
         abort_reason = "execution-instance-null";

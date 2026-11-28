@@ -401,7 +401,6 @@ cpu_aot_v2_exec(CPUState *cpu, const LatcAotV2Target *target, int *tb_exit)
     qemu_thread_jit_execute();
     env->fpu_clobber = false;
     ret = tcg_qemu_tb_exec(env, target->host_address);
-    latc_aot_v2_drain_signal_recovery(cpu);
 
     int tbexit = ret & TB_EXIT_MASK;
     uintptr_t return_host_pc = ret & ~TB_EXIT_MASK;
