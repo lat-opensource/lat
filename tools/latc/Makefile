@@ -849,9 +849,14 @@ ifeq ($(HOST_ARCH),loongarch64)
 ifeq ($(shell $(CC) -mlsx -x c -fsyntax-only /dev/null >/dev/null 2>&1 && printf yes),yes)
 AOT_V2_PC_MAP_SIMD_OBJ := $(BUILD)/aot-v2/runtime/pc-map-lsx.o
 AOT_V2_PC_MAP_SIMD_CPPFLAGS := -DLAT_AOT_PC_MAP_HAS_LSX=1
-$(BUILD)/aot-v2/runtime/module-loader.o: CPPFLAGS += $(AOT_V2_PC_MAP_SIMD_CPPFLAGS)
-$(AOT_V2_PC_MAP_SIMD_OBJ): CFLAGS += -mlsx -fno-lto
+$(BUILD)/aot-v2/runtime/pc-map-lsx.o: CFLAGS += -mlsx -fno-lto
 endif
+ifeq ($(shell $(CC) -mlasx -x c -fsyntax-only /dev/null >/dev/null 2>&1 && printf yes),yes)
+AOT_V2_PC_MAP_SIMD_OBJ += $(BUILD)/aot-v2/runtime/pc-map-lasx.o
+AOT_V2_PC_MAP_SIMD_CPPFLAGS += -DLAT_AOT_PC_MAP_HAS_LASX=1
+$(BUILD)/aot-v2/runtime/pc-map-lasx.o: CFLAGS += -mlasx -fno-lto
+endif
+$(BUILD)/aot-v2/runtime/module-loader.o: CPPFLAGS += $(AOT_V2_PC_MAP_SIMD_CPPFLAGS)
 $(BUILD)/aot-v2/liblat-aot-runtime.so.2: aot-v2/runtime/runtime-abi.c \
 		aot-v2/runtime/runtime-entry.S \
 		aot-v2/runtime/runtime.map
@@ -964,6 +969,21 @@ $(BUILD)/aot-v2/fixture-compact-bad-pc-map.so: aot-v2/tests/fixture.c \
 	  aot-v2/tests/fixture.c aot-v2/tests/fixture-entry.S
 	chmod go-w $@
 
+$(BUILD)/aot-v2/fixture-split.so $(BUILD)/aot-v2/fixture-split-bad-pc-map.so: \
+		aot-v2/tests/fixture.c aot-v2/tests/fixture-entry.S \
+		aot-v2/tests/module.map $(BUILD)/aot-v2/liblat-aot-runtime.so.2
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) -O2 -fPIC -shared -nostdlib \
+	  -DLAT_AOT_FIXTURE_SPLIT_PC_MAP=1 \
+	  -DLAT_AOT_FIXTURE_BAD_PC_MAP=$(if $(findstring -bad-,$(@F)),1,0) \
+	  -Wl,-z,defs -Wl,-z,now -Wl,-z,relro \
+	  -Wl,--unique=.text.lat.tu -Wl,--unique=.rodata.lat.tb \
+	  -Wl,--unique=.rodata.lat.map -Wl,--unique=.data.rel.ro.lat.module \
+	  -Wl,--version-script=aot-v2/tests/module.map -Wl,--build-id=sha1 \
+	  -L$(BUILD)/aot-v2 -Wl,--no-as-needed -l:liblat-aot-runtime.so.2 \
+	  -o $@ aot-v2/tests/fixture.c aot-v2/tests/fixture-entry.S
+	chmod go-w $@
+
 $(BUILD)/aot-v2/fixture-compact-tb.so: aot-v2/tests/fixture.c \
 		aot-v2/tests/fixture-entry.S aot-v2/tests/module.map \
 		$(BUILD)/aot-v2/liblat-aot-runtime.so.2
@@ -1049,6 +1069,8 @@ AOT_V2_NATIVE_TESTS := $(BUILD)/aot-v2/liblat-aot-runtime.so.2 \
 	$(BUILD)/aot-v2/fixture-bad-pc-map.so \
 	$(BUILD)/aot-v2/fixture-stack-delta.so \
 		$(BUILD)/aot-v2/fixture-compact.so \
+		$(BUILD)/aot-v2/fixture-split.so \
+		$(BUILD)/aot-v2/fixture-split-bad-pc-map.so \
 		$(BUILD)/aot-v2/fixture-compact-tb.so \
 		$(BUILD)/aot-v2/fixture-compact-bad-tb.so \
 		$(BUILD)/aot-v2/fixture-compact-bad-pc-map.so \
@@ -1084,6 +1106,11 @@ ifeq ($(HOST_ARCH),loongarch64)
 	LD_LIBRARY_PATH=$(abspath $(BUILD)/aot-v2) \
 	  $(BUILD)/tests/test-aot-v2-loader \
 	  $(abspath $(BUILD)/aot-v2/fixture-compact.so)
+	LD_LIBRARY_PATH=$(abspath $(BUILD)/aot-v2) \
+	  $(BUILD)/tests/test-aot-v2-loader $(abspath $(BUILD)/aot-v2/fixture-split.so)
+	LD_LIBRARY_PATH=$(abspath $(BUILD)/aot-v2) \
+	  $(BUILD)/tests/test-aot-v2-loader --expect-pc-map-reject \
+	  $(abspath $(BUILD)/aot-v2/fixture-split-bad-pc-map.so)
 	LD_LIBRARY_PATH=$(abspath $(BUILD)/aot-v2) \
 	  $(BUILD)/tests/test-aot-v2-loader \
 	  $(abspath $(BUILD)/aot-v2/fixture-compact-tb.so)

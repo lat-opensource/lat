@@ -86,12 +86,12 @@ static int module_inspect_memory(const unsigned char *file, size_t size,
     const size_t tb_entry_size = info->note.module_flags &
         LAT_AOT_MODULE_COMPACT_TB_TABLE ?
         sizeof(LatAotTbCompactV1) : sizeof(LatAotTbV2);
-    const size_t pc_map_size = info->note.module_flags &
-        LAT_AOT_MODULE_COMPACT_PC_MAP ?
-        sizeof(LatAotPcMapCompactV1) : sizeof(LatAotPcMapV2);
+    const size_t pc_map_size = lat_aot_pc_map_entry_size(info->note.module_flags);
     if (!text || !text->sh_size || !tbs || !tbs->sh_size ||
-        tbs->sh_size % tb_entry_size || !maps ||
+        tbs->sh_size % tb_entry_size || !maps || !pc_map_size ||
         maps->sh_size % pc_map_size || !slots ||
+        ((info->note.module_flags & LAT_AOT_MODULE_SPLIT_PC_MAP) &&
+         (maps->sh_addr % 8 || maps->sh_offset % 8)) ||
         slots->sh_size % sizeof(LatAotGuestSlotV2) ||
         text->sh_offset > size || text->sh_size > size - text->sh_offset ||
         tbs->sh_offset > size || tbs->sh_size > size - tbs->sh_offset ||

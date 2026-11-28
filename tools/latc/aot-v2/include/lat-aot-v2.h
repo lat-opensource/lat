@@ -49,6 +49,8 @@ enum LatAotModuleFlagV2 {
     LAT_AOT_MODULE_COMPACT_TB_TABLE = 1u << 6,
     /* .rodata.lat.map contains LatAotPcMapCompactV1 records. */
     LAT_AOT_MODULE_COMPACT_PC_MAP = 1u << 7,
+    /* Host records followed by the same number of uint32_t guest RVAs. */
+    LAT_AOT_MODULE_SPLIT_PC_MAP = 1u << 8,
 };
 
 #define LAT_AOT_MODULE_SYNTHETIC_FIXTURE (UINT64_C(1) << 63)
@@ -113,6 +115,37 @@ typedef struct LatAotPcMapCompactV1 {
     /* Non-zero selects DYNAMIC_STATE | STACK_POINTER_DELTA. */
     int16_t stack_pointer_delta;
 } LatAotPcMapCompactV1;
+
+typedef struct LatAotPcMapHostV1 {
+    uint32_t host_offset_begin;
+    uint16_t host_size;
+    int16_t stack_pointer_delta;
+} LatAotPcMapHostV1;
+
+static inline size_t lat_aot_pc_map_entry_size(uint64_t flags)
+{
+    if (flags & LAT_AOT_MODULE_SPLIT_PC_MAP) {
+        return flags & LAT_AOT_MODULE_COMPACT_PC_MAP ? 0 :
+            sizeof(LatAotPcMapHostV1) + sizeof(uint32_t);
+    }
+    return flags & LAT_AOT_MODULE_COMPACT_PC_MAP ?
+        sizeof(LatAotPcMapCompactV1) : sizeof(LatAotPcMapV2);
+}
+
+static inline size_t lat_aot_pc_map_split_upper_bound(
+    const LatAotPcMapHostV1 *host, size_t count, uint64_t offset)
+{
+    size_t left = 0;
+    while (left < count) {
+        size_t middle = left + (count - left) / 2;
+        if (host[middle].host_offset_begin <= offset) {
+            left = middle + 1;
+        } else {
+            count = middle;
+        }
+    }
+    return left;
+}
 
 typedef struct LatAotGuestSlotV2 {
     uint64_t guest_rva;
@@ -266,6 +299,10 @@ _Static_assert(sizeof(LatAotPcMapV2) == 32,
                "AOT v2 PC map ABI size changed");
 _Static_assert(sizeof(LatAotPcMapCompactV1) == 16,
                "AOT v2 compact PC map ABI size changed");
+_Static_assert(sizeof(LatAotPcMapHostV1) == 8 &&
+               offsetof(LatAotPcMapHostV1, host_size) == 4 &&
+               offsetof(LatAotPcMapHostV1, stack_pointer_delta) == 6,
+               "AOT v2 split host PC map layout changed");
 _Static_assert(offsetof(LatAotPcMapCompactV1, guest_rva) == 0,
                "AOT v2 compact PC map guest offset changed");
 _Static_assert(offsetof(LatAotPcMapCompactV1, host_offset_begin) == 8,

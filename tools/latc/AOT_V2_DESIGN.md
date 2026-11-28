@@ -112,7 +112,12 @@ Modules may encode `.rodata.lat.map` as either the original 32-byte
 `LAT_AOT_MODULE_COMPACT_PC_MAP`. The compact form stores a 64-bit guest RVA,
 32-bit host offset, 16-bit host size and signed 16-bit stack delta. If any
 selected map exceeds those widths, the compiler emits the complete legacy table
-for that module. The loader and signal lookup accept both forms.
+for that module. Eligible PE modules use `LAT_AOT_MODULE_SPLIT_PC_MAP` instead:
+all 8-byte `LatAotPcMapHostV1` records first, then one `uint32_t` guest RVA per
+host record in the same order. The section size is 12 bytes per entry, with an
+8-byte aligned start and no internal padding. The flag is mutually exclusive
+with `LAT_AOT_MODULE_COMPACT_PC_MAP`. The loader checks each host range and RVA
+before use, and the signal lookup uses the host table index to read the RVA.
 
 The `.rodata.lat.tb` index similarly supports 16-byte `LatAotTbCompactV1`
 records selected by `LAT_AOT_MODULE_COMPACT_TB_TABLE`. Its fields are a 64-bit

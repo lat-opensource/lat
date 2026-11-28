@@ -6,8 +6,10 @@
 #include <stdio.h>
 #include <string.h>
 
-#ifdef LAT_AOT_PC_MAP_HAS_LSX
+#if defined(LAT_AOT_PC_MAP_HAS_LSX) || defined(LAT_AOT_PC_MAP_HAS_LASX)
 #include <sys/auxv.h>
+#endif
+#ifdef LAT_AOT_PC_MAP_HAS_LSX
 #include "pc-map-lsx.h"
 
 static void test_compact_pc_map_lsx(void)
@@ -58,6 +60,51 @@ static void fill(unsigned char value, unsigned char output[32])
     memset(output, value, 32);
 }
 
+#ifdef LAT_AOT_PC_MAP_HAS_LASX
+#include "pc-map-lasx.h"
+
+static void test_split_pc_map_lasx(void)
+{
+    if (!(getauxval(AT_HWCAP) & (1UL << 5))) {
+        return;
+    }
+    _Alignas(32) const LatAotPcMapHostV1 valid[] = {
+        {10, 5, -8}, {15, 5, 0}, {20, 5, 24}, {25, 5, 0},
+        {30, 5, 0}, {35, 5, 0}, {40, 5, 0}, {UINT32_MAX, 20, 0},
+    };
+    _Alignas(16) const uint32_t guest[] = {1, 2, 3, 4, 5, 6, 7, UINT32_MAX};
+    uint64_t limit = (uint64_t)UINT32_MAX + 20;
+    uint64_t prior = 10;
+    LatAotRvaBoundsV2 bounds = {UINT64_MAX, 0};
+    assert(lat_aot_split_pc_map_lasx(valid, guest, 8, limit, &prior, &bounds));
+    assert(prior == limit && bounds.first == 1 && bounds.last == UINT32_MAX);
+    for (size_t i = 0; i < 8; ++i) {
+        for (unsigned fault = 0; fault < 4; ++fault) {
+            _Alignas(32) LatAotPcMapHostV1 host[8];
+            _Alignas(16) uint32_t rvas[8];
+            memcpy(host, valid, sizeof(host));
+            memcpy(rvas, guest, sizeof(rvas));
+            uint64_t text_size = limit;
+            switch (fault) {
+            case 0: rvas[i] = 0; break;
+            case 1: host[i].host_size = 0; break;
+            case 2: --host[i].host_offset_begin; break;
+            case 3: text_size = limit - 1; break;
+            }
+            /* The last record follows a gap, so use a real overlap there. */
+            if (i == 7 && fault == 2) {
+                host[i].host_offset_begin = 44;
+            }
+            prior = 10;
+            bounds = (LatAotRvaBoundsV2){UINT64_MAX, 0};
+            assert(!lat_aot_split_pc_map_lasx(host, rvas, 8, text_size,
+                                               &prior, &bounds));
+            assert(prior == 10 && bounds.first == UINT64_MAX && !bounds.last);
+        }
+    }
+}
+#endif
+
 static void test_guest_range_coverage(const LatAotLoadedModuleV2 *loaded)
 {
     const uint64_t bias = 0x400000;
@@ -76,6 +123,17 @@ static void test_guest_range_coverage(const LatAotLoadedModuleV2 *loaded)
     assert(lat_aot_v2_module_check_guest_ranges(loaded, UINT64_MAX - 0xfff,
                                                 ranges, 1, true)
            == LAT_AOT_TB_OUTSIDE_GUEST_RANGES);
+    if (loaded->descriptor->module_flags & LAT_AOT_MODULE_SPLIT_PC_MAP) {
+        const LatAotPcMapHostV1 *host =
+            (const void *)loaded->descriptor->pc_map_begin;
+        const uint32_t *rvas = (const void *)(host + 3);
+        assert(lat_aot_pc_map_split_upper_bound(host, 3, 0) == 0);
+        assert(lat_aot_pc_map_split_upper_bound(host, 3, 7) == 1);
+        assert(lat_aot_pc_map_split_upper_bound(host, 3, 8) == 2);
+        assert(lat_aot_pc_map_split_upper_bound(host, 3, 16) == 3);
+        assert(rvas[2] == 0x1000 && host[0].stack_pointer_delta == -8 &&
+               host[2].stack_pointer_delta == 24);
+    }
 
     const LatAotTbV2 tbs[] = {{.guest_rva = 0x1000}, {.guest_rva = 0x3000}};
     const LatAotPcMapV2 maps[] = {{.guest_rva = 0x3000}, {.guest_rva = 0x1000}};
@@ -116,6 +174,9 @@ int main(int argc, char **argv)
 {
 #ifdef LAT_AOT_PC_MAP_HAS_LSX
     test_compact_pc_map_lsx();
+#endif
+#ifdef LAT_AOT_PC_MAP_HAS_LASX
+    test_split_pc_map_lasx();
 #endif
     int expect_reject = argc == 3 && !strcmp(argv[1], "--expect-reject");
     int expect_pc_reject =

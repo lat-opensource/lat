@@ -581,6 +581,16 @@ if 'CONFIG_LATX' in config_host
       pic: true,
     )]
   endif
+  if host_machine.system() == 'linux' and host_machine.cpu_family() == 'loongarch64' and cc.has_argument('-mlasx')
+    lat_aot_runtime_args += ['-DLAT_AOT_PC_MAP_HAS_LASX=1']
+    lat_aot_runtime_lsx += [static_library('lat-aot-pc-map-lasx',
+      'tools/latc/aot-v2/runtime/pc-map-lasx.c',
+      include_directories: lat_aot_runtime_inc,
+      c_args: ['-mlasx'],
+      override_options: ['b_lto=false'],
+      pic: true,
+    )]
+  endif
   lat_aot_runtime = shared_library(
     'lat-aot-runtime',
     files(

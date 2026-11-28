@@ -56,6 +56,7 @@ typedef struct ModulePack {
     bool compact_layout;
     bool compact_tb_table;
     bool compact_pc_map;
+    bool split_pc_map;
     bool preserve_native_layout;
     bool local_dispatch_sentinel;
     GArray *code_order;
@@ -1977,7 +1978,8 @@ static int emit_metadata(const char *path, const ModulePack *pack,
     const char *relocatable_flag =
         pack->header->flags & LAT_NATIVE_IMAGE_PIE ?
         "LAT_AOT_MODULE_RELOCATABLE_GUEST|" : "";
-    const char *compact_pc_map_flag = pack->compact_pc_map ?
+    const char *compact_pc_map_flag = pack->split_pc_map ?
+        "LAT_AOT_MODULE_SPLIT_PC_MAP|" : pack->compact_pc_map ?
         "LAT_AOT_MODULE_COMPACT_PC_MAP|" : "";
     const char *compact_tb_flag = pack->compact_tb_table ?
         "LAT_AOT_MODULE_COMPACT_TB_TABLE|" : "";
@@ -2125,12 +2127,18 @@ static int emit_tables(const char *directory, ModulePack *pack,
         g_array_sort(map_order, compare_pc_map_code);
     }
     pack->compact_pc_map = true;
+    pack->split_pc_map = (pack->header->flags & LAT_NATIVE_IMAGE_PE_CONFIG) != 0;
     for (guint i = 0; i < map_order->len; i++) {
         const LatNativePcMapV2 *map = g_array_index(
             map_order, const LatNativePcMapV2 *, i);
         if (!pc_map_compact_eligible(map)) {
             pack->compact_pc_map = false;
+            pack->split_pc_map = false;
             break;
+        }
+        if (map->guest_pc <= pack->header->preferred_guest_base ||
+            map->guest_pc - pack->header->preferred_guest_base > UINT32_MAX) {
+            pack->split_pc_map = false;
         }
     }
     for (guint i = 0; i < map_order->len; i++) {
@@ -2147,7 +2155,15 @@ static int emit_tables(const char *directory, ModulePack *pack,
                     LAT_NATIVE_PC_MAP_STACK_POINTER_DELTA ?
                     (int16_t)(int32_t)native_map->state_record_offset : 0,
             };
-            if (fwrite(&map, sizeof(map), 1, map_file) != 1) {
+            size_t written;
+            if (pack->split_pc_map) {
+                LatAotPcMapHostV1 host = {map.host_offset_begin, map.host_size,
+                                          map.stack_pointer_delta};
+                written = fwrite(&host, sizeof(host), 1, map_file);
+            } else {
+                written = fwrite(&map, sizeof(map), 1, map_file);
+            }
+            if (written != 1) {
                 result = fail(error, error_size,
                               "cannot write compact binary PC map");
                 goto out;
@@ -2166,6 +2182,22 @@ static int emit_tables(const char *directory, ModulePack *pack,
                               "cannot write binary PC map");
                 goto out;
             }
+        }
+    }
+    if (pack->split_pc_map) {
+        uint32_t rvas[1024];
+        for (size_t first = 0; first < map_order->len;) {
+            size_t n = MIN(G_N_ELEMENTS(rvas), map_order->len - first);
+            for (size_t i = 0; i < n; i++) {
+                const LatNativePcMapV2 *map = g_array_index(
+                    map_order, const LatNativePcMapV2 *, first + i);
+                rvas[i] = map->guest_pc - pack->header->preferred_guest_base;
+            }
+            if (fwrite(rvas, sizeof(*rvas), n, map_file) != n) {
+                result = fail(error, error_size, "cannot write split PC map RVAs");
+                goto out;
+            }
+            first += n;
         }
     }
     for (guint i = 0; i < pack->guest_rvas->len; i++) {

@@ -302,6 +302,18 @@ static void test_pe_config(const char *directory, const char *path)
     g_assert_nonnull(strstr(metadata, LAT_AOT_V2_PE_CONFIG_SYMBOL));
     g_assert_nonnull(strstr(metadata, ".preferred_base = UINT64_C(0x400000)"));
     g_assert_nonnull(strstr(metadata, "LAT_AOT_MODULE_RELOCATABLE_GUEST"));
+    g_assert_nonnull(strstr(metadata, "LAT_AOT_MODULE_SPLIT_PC_MAP"));
+    g_autofree char *maps_path = g_build_filename(directory, "pc-maps.bin", NULL);
+    g_autofree char *maps = NULL;
+    gsize maps_size;
+    g_assert_true(g_file_get_contents(maps_path, &maps, &maps_size, NULL));
+    g_assert_cmpuint(maps_size, ==, sizeof(LatAotPcMapHostV1) + sizeof(uint32_t));
+    const LatAotPcMapHostV1 *host = (const void *)maps;
+    const uint32_t *rva = (const void *)(host + 1);
+    g_assert_cmpuint(host[0].host_offset_begin, ==, 0);
+    g_assert_cmpuint(host[0].host_size, ==, 24);
+    g_assert_cmpint(host[0].stack_pointer_delta, ==, -8);
+    g_assert_cmpuint(*rva, ==, 0x1000);
 
     header->flags |= LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED;
     g_assert_cmpint(lat_native_image_validate(image, size, NULL, 0), ==, -1);

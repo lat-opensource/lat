@@ -19,8 +19,10 @@
 #include <string.h>
 #include <unistd.h>
 
-#ifdef LAT_AOT_PC_MAP_HAS_LSX
+#if defined(LAT_AOT_PC_MAP_HAS_LSX) || defined(LAT_AOT_PC_MAP_HAS_LASX)
 #include <sys/auxv.h>
+#endif
+#ifdef LAT_AOT_PC_MAP_HAS_LSX
 #include "pc-map-lsx.h"
 
 static bool compact_pc_map_can_use_lsx(uintptr_t address)
@@ -29,6 +31,16 @@ static bool compact_pc_map_can_use_lsx(uintptr_t address)
     const unsigned long ual = 1UL << 2, lsx = 1UL << 4;
     unsigned long hwcap = getauxval(AT_HWCAP);
     return (hwcap & lsx) && ((hwcap & ual) || address % 16 == 0);
+}
+#endif
+#ifdef LAT_AOT_PC_MAP_HAS_LASX
+#include "pc-map-lasx.h"
+
+static bool split_pc_map_can_use_lasx(void)
+{
+    /* Block starts are not necessarily vector aligned. */
+    const unsigned long required = (1UL << 2) | (1UL << 4) | (1UL << 5);
+    return (getauxval(AT_HWCAP) & required) == required;
 }
 #endif
 
@@ -192,15 +204,17 @@ static int descriptor_matches_note(const LatAotModuleV2 *descriptor,
     uintptr_t slot_end = (uintptr_t)descriptor->guest_slot_end;
     const int compact_pc_map = descriptor->module_flags &
         LAT_AOT_MODULE_COMPACT_PC_MAP;
+    const bool split_pc_map = descriptor->module_flags &
+        LAT_AOT_MODULE_SPLIT_PC_MAP;
     const int compact_tb_table = descriptor->module_flags &
         LAT_AOT_MODULE_COMPACT_TB_TABLE;
     const size_t tb_entry_size = compact_tb_table ?
         sizeof(LatAotTbCompactV1) : sizeof(LatAotTbV2);
-    const size_t pc_entry_size = compact_pc_map ?
-        sizeof(LatAotPcMapCompactV1) : sizeof(LatAotPcMapV2);
+    const size_t pc_entry_size = lat_aot_pc_map_entry_size(descriptor->module_flags);
     if (!text_begin || text_end <= text_begin || !tb_begin || tb_end < tb_begin ||
         (tb_end - tb_begin) % tb_entry_size || pc_end < pc_begin ||
-        (pc_end - pc_begin) % pc_entry_size || slot_end < slot_begin ||
+        !pc_entry_size || (pc_end - pc_begin) % pc_entry_size ||
+        (split_pc_map && pc_begin % 8) || slot_end < slot_begin ||
         (slot_end - slot_begin) % sizeof(LatAotGuestSlotV2)) {
         return fail(error, error_size, "AOT descriptor ranges are invalid");
     }
@@ -264,12 +278,43 @@ static int descriptor_matches_note(const LatAotModuleV2 *descriptor,
     bool use_lsx = compact_pc_map && pc_block_size >= 2 &&
         compact_pc_map_can_use_lsx(pc_begin);
 #endif
+#ifdef LAT_AOT_PC_MAP_HAS_LASX
+    bool use_lasx = split_pc_map && pc_block_size >= 4 &&
+        split_pc_map_can_use_lasx();
+#endif
     uint64_t previous_host_end = 0;
     for (size_t begin = 0, block = 0; begin < pc_count; ++block) {
         size_t end = begin + (pc_count - begin < pc_block_size ?
                              pc_count - begin : pc_block_size);
         LatAotRvaBoundsV2 pc_rvas = { .first = UINT64_MAX };
-        if (compact_pc_map) {
+        if (split_pc_map) {
+            const LatAotPcMapHostV1 *host = (const void *)pc_begin;
+            const uint32_t *rvas = (const void *)(host + pc_count);
+            size_t i = begin;
+#ifdef LAT_AOT_PC_MAP_HAS_LASX
+            size_t vector_count = (end - begin) & ~(size_t)3;
+            /* Rescan failed blocks so diagnostics identify the first bad entry. */
+            if (use_lasx && vector_count &&
+                lat_aot_split_pc_map_lasx(host + begin, rvas + begin,
+                                          vector_count, text_size,
+                                          &previous_host_end, &pc_rvas)) {
+                i += vector_count;
+            }
+#endif
+            for (; i < end; ++i) {
+                uint64_t host_end = (uint64_t)host[i].host_offset_begin +
+                                    host[i].host_size;
+                uint64_t rva = rvas[i];
+                if (!rva || !host[i].host_size || host_end > text_size ||
+                    previous_host_end > host[i].host_offset_begin) {
+                    return fail(error, error_size,
+                                "AOT split PC map entry %zu is invalid", i);
+                }
+                previous_host_end = host_end;
+                pc_rvas.first = rva < pc_rvas.first ? rva : pc_rvas.first;
+                pc_rvas.last = rva > pc_rvas.last ? rva : pc_rvas.last;
+            }
+        } else if (compact_pc_map) {
             const LatAotPcMapCompactV1 *maps = (const void *)pc_begin;
             size_t i = begin;
 #ifdef LAT_AOT_PC_MAP_HAS_LSX
@@ -384,6 +429,8 @@ LatAotModuleGuestCoverageV2 lat_aot_v2_module_check_guest_ranges(
     const LatAotGuestRangeV2 *ranges, size_t count, bool use_verified_bounds)
 {
     const LatAotModuleV2 *desc = module->descriptor;
+    const bool split_pc_map = desc->module_flags & LAT_AOT_MODULE_SPLIT_PC_MAP;
+    const size_t pc_stride = lat_aot_pc_map_entry_size(desc->module_flags);
     const struct {
         const void *table;
         const void *end;
@@ -395,14 +442,18 @@ LatAotModuleGuestCoverageV2 lat_aot_v2_module_check_guest_ranges(
          (desc->module_flags & LAT_AOT_MODULE_COMPACT_TB_TABLE) ?
              sizeof(LatAotTbCompactV1) : sizeof(LatAotTbV2),
          module->tb_rvas, LAT_AOT_TB_OUTSIDE_GUEST_RANGES},
-        {desc->pc_map_begin, desc->pc_map_end,
-         (desc->module_flags & LAT_AOT_MODULE_COMPACT_PC_MAP) ?
-             sizeof(LatAotPcMapCompactV1) : sizeof(LatAotPcMapV2),
+        {desc->pc_map_begin, desc->pc_map_end, pc_stride,
          module->pc_map_rvas, LAT_AOT_PC_MAP_OUTSIDE_GUEST_RANGES},
     };
+    if (!pc_stride) {
+        return LAT_AOT_PC_MAP_OUTSIDE_GUEST_RANGES;
+    }
     for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); ++t) {
         size_t entries = ((uintptr_t)tables[t].end -
                           (uintptr_t)tables[t].table) / tables[t].stride;
+        const uint32_t *split_rvas = t == 1 && split_pc_map && entries ?
+            (const void *)((const LatAotPcMapHostV1 *)tables[t].table + entries) :
+            NULL;
         size_t block_size = use_verified_bounds ? rva_block_size(entries) :
                                                 entries;
         for (size_t begin = 0, block = 0; begin < entries; ++block) {
@@ -413,7 +464,8 @@ LatAotModuleGuestCoverageV2 lat_aot_v2_module_check_guest_ranges(
                 !range_covers_bounds(ranges, count, bias,
                                      tables[t].bounds[block])) {
                 for (size_t i = begin; i < end; ++i) {
-                    uint64_t rva = table_rva(tables[t].table, tables[t].stride, i);
+                    uint64_t rva = split_rvas ? split_rvas[i] :
+                        table_rva(tables[t].table, tables[t].stride, i);
                     if (!range_covers_bounds(ranges, count, bias,
                                              (LatAotRvaBoundsV2){rva, rva})) {
                         return tables[t].failure;

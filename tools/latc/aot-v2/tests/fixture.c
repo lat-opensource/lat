@@ -28,6 +28,10 @@
 #define LAT_AOT_FIXTURE_COMPACT_PC_MAP 0
 #endif
 
+#ifndef LAT_AOT_FIXTURE_SPLIT_PC_MAP
+#define LAT_AOT_FIXTURE_SPLIT_PC_MAP 0
+#endif
+
 #ifndef LAT_AOT_FIXTURE_COMPACT_BAD_PC_MAP
 #define LAT_AOT_FIXTURE_COMPACT_BAD_PC_MAP 0
 #endif
@@ -40,7 +44,9 @@
 #define LAT_AOT_FIXTURE_COMPACT_BAD_TB 0
 #endif
 
-#if LAT_AOT_FIXTURE_COMPACT_PC_MAP
+#if LAT_AOT_FIXTURE_SPLIT_PC_MAP
+#define LAT_AOT_FIXTURE_COMPACT_MODULE_FLAG LAT_AOT_MODULE_SPLIT_PC_MAP
+#elif LAT_AOT_FIXTURE_COMPACT_PC_MAP
 #define LAT_AOT_FIXTURE_COMPACT_MODULE_FLAG LAT_AOT_MODULE_COMPACT_PC_MAP
 #else
 #define LAT_AOT_FIXTURE_COMPACT_MODULE_FLAG 0
@@ -86,7 +92,21 @@ static const LatAotElfNoteFixtureV2 fixture_note = {
     },
 };
 
-#if LAT_AOT_FIXTURE_COMPACT_PC_MAP
+#if LAT_AOT_FIXTURE_SPLIT_PC_MAP
+__attribute__((section(".rodata.lat.map"), aligned(8), used))
+static const struct {
+    LatAotPcMapHostV1 host[3];
+    uint32_t guest_rvas[3];
+} fixture_split_pc_maps = {
+    .host = {{1, 7, -8}, {LAT_AOT_FIXTURE_BAD_PC_MAP ? 7 : 8, 4, 0},
+             {16, 12, 24}},
+    .guest_rvas = {0x1000, 0x1000, 0x1000},
+};
+#define LAT_AOT_FIXTURE_PC_MAP_BEGIN \
+    ((const LatAotPcMapV2 *)&fixture_split_pc_maps)
+#define LAT_AOT_FIXTURE_PC_MAP_END \
+    ((const LatAotPcMapV2 *)(&fixture_split_pc_maps + 1))
+#elif LAT_AOT_FIXTURE_COMPACT_PC_MAP
 __attribute__((section(".rodata.lat.map"), used))
 static const LatAotPcMapCompactV1 fixture_pc_maps[] = {
     {

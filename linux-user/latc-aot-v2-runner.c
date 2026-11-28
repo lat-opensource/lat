@@ -7373,7 +7373,24 @@ bool latc_aot_v2_diagnose_host_pc(CPUState *cpu, uintptr_t host_pc,
     uint64_t map_host_end;
     uint32_t map_flags;
     int32_t map_stack_delta;
-    if (module->module_flags & LAT_AOT_MODULE_COMPACT_PC_MAP) {
+    if (module->module_flags & LAT_AOT_MODULE_SPLIT_PC_MAP) {
+        const LatAotPcMapHostV1 *host = (const void *)module->pc_map_begin;
+        size_t count = ((uintptr_t)module->pc_map_end -
+                        (uintptr_t)module->pc_map_begin) /
+                       lat_aot_pc_map_entry_size(module->module_flags);
+        size_t left = lat_aot_pc_map_split_upper_bound(host, count, host_offset);
+        if (!left) {
+            miss_reason = "pc-map-before-first";
+            goto miss;
+        }
+        const uint32_t *rvas = (const void *)(host + count);
+        const LatAotPcMapHostV1 *map = &host[left - 1];
+        map_guest_rva = rvas[left - 1];
+        map_host_end = (uint64_t)map->host_offset_begin + map->host_size;
+        map_stack_delta = map->stack_pointer_delta;
+        map_flags = LAT_AOT_PC_MAP_DYNAMIC_STATE |
+            (map_stack_delta ? LAT_AOT_PC_MAP_STACK_POINTER_DELTA : 0);
+    } else if (module->module_flags & LAT_AOT_MODULE_COMPACT_PC_MAP) {
         const LatAotPcMapCompactV1 *maps =
             (const LatAotPcMapCompactV1 *)module->pc_map_begin;
         size_t count = ((uintptr_t)module->pc_map_end -

@@ -760,10 +760,10 @@ addresses in LAT's fast indirect jump cache after the first lookup. It does not
 create compatibility `TranslationBlock` objects. M2 also discovers dynamic
 main, loader, and libc mappings by source SHA-256 and actual load bias.
 
-New modules use 16-byte compact PC-map records when every selected host range
-and stack delta fits the compact widths; otherwise the complete module falls
-back to the legacy 32-byte records. The runner and module validator accept both
-encodings based on `LAT_AOT_MODULE_COMPACT_PC_MAP`.
+Eligible PE modules store 8-byte host records followed by 32-bit guest RVAs,
+using `LAT_AOT_MODULE_SPLIT_PC_MAP` (12 bytes per entry). Other modules use
+16-byte compact records when all host ranges and stack deltas fit, and fall
+back to 32-byte records otherwise. The loader validates all three forms.
 
 The module TB index has the same per-module selection rule: 16-byte records are
 used when all host offsets, host sizes and flags fit, otherwise the complete
