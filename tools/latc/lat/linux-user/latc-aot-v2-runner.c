@@ -4967,9 +4967,11 @@ static int run_lifecycle_stress(LatAotV2RuntimeModule *module)
     return 0;
 }
 
-static int load_single_module(const char *cache, const uint8_t source_sha256[32],
-                            bool legacy_fast_cache, bool pe_image,
-                            char *error, size_t error_size)
+static int prepare_single_module(const char *cache,
+                                 const uint8_t source_sha256[32],
+                                 LatAotV2RuntimeModule **prepared,
+                                 bool *trusted_identity,
+                                 char *error, size_t error_size)
 {
     if (!single_config_ready) {
         snprintf(error, error_size, "effective single-generation configuration unavailable");
@@ -5062,36 +5064,61 @@ static int load_single_module(const char *cache, const uint8_t source_sha256[32]
             return -1;
         }
     }
+    if (identity_hit) {
+        module->pe_bounds_identity = module_before;
+    }
+    module->path = g_build_filename(cache, current.module, NULL);
+    *trusted_identity = identity_hit;
+    *prepared = module;
+    return 1;
+}
+
+static int publish_single_module(LatAotV2RuntimeModule *module,
+                                 bool trusted_identity,
+                                 bool legacy_fast_cache, bool pe_image,
+                                 char *error, size_t error_size)
+{
     if (pe_image) {
         module->pe_config = prepare_pe_config(module);
         if (!module->pe_config) {
             snprintf(error, error_size, "invalid AOT PE configuration metadata");
-            dlclose(module->loaded.dl_handle);
-            close(module->loaded.backing_fd);
-            g_free(module);
             errno = ENOEXEC;
-            return -1;
+            goto failed;
         }
     }
     if (register_host_module(module)) {
         snprintf(error, error_size, "cannot index read-only AOT module: %s", strerror(errno));
-        dlclose(module->loaded.dl_handle);
-        close(module->loaded.backing_fd);
-        g_free(module);
-        return -1;
+        goto failed;
     }
     module->legacy_fast_cache = legacy_fast_cache;
-    if (pe_image && identity_hit) {
-        module->pe_bounds_identity = module_before;
-        module->pe_bounds_identity_valid = true;
-    }
-    module->path = g_build_filename(cache, current.module, NULL);
+    module->pe_bounds_identity_valid = pe_image && trusted_identity;
     module->next = runtime_modules;
     runtime_modules = module;
-    if (identity_hit) {
+    if (trusted_identity) {
         atomic_fetch_add_explicit(&native_module_identity_hits, 1, memory_order_relaxed);
     }
     return 1;
+failed:
+    dlclose(module->loaded.dl_handle);
+    close(module->loaded.backing_fd);
+    g_free(module->path);
+    g_free(module);
+    return -1;
+}
+
+static int load_single_module(const char *cache, const uint8_t source_sha256[32],
+                              bool legacy_fast_cache, bool pe_image,
+                              char *error, size_t error_size)
+{
+    LatAotV2RuntimeModule *prepared;
+    bool trusted_identity;
+    int result = prepare_single_module(cache, source_sha256, &prepared,
+                                        &trusted_identity, error, error_size);
+    if (result <= 0) {
+        return result;
+    }
+    return publish_single_module(prepared, trusted_identity, legacy_fast_cache,
+                                 pe_image, error, error_size);
 }
 
 static int load_cached_modules(const uint8_t source_sha256[32],
@@ -5668,6 +5695,13 @@ static gint compare_guest_ranges(gconstpointer left, gconstpointer right)
     return 0;
 }
 
+static bool same_pe_mapping_image(const LatAotV2PeSourceMapping *left,
+                                  const LatAotV2PeSourceMapping *right)
+{
+    return left->info.guest_base == right->info.guest_base &&
+        !memcmp(left->info.source_sha256, right->info.source_sha256, 32);
+}
+
 static bool collect_live_pe_exec_ranges_locked(
     const LatAotV2PeSourceMapping *source, LatAotGuestRangeV2 *ranges,
     size_t capacity, size_t *range_count, const char **reason)
@@ -5680,9 +5714,7 @@ static bool collect_live_pe_exec_ranges_locked(
     *reason = "no-live-mapping";
     for (LatAotV2PeSourceMapping *candidate = pe_source_mappings; candidate;
          candidate = candidate->next) {
-        if (candidate->info.guest_base != source->info.guest_base ||
-            memcmp(candidate->info.source_sha256,
-                   source->info.source_sha256, 32)) {
+        if (!same_pe_mapping_image(candidate, source)) {
             continue;
         }
         if (!mapped_pe_bytes_match(candidate)) {
@@ -5833,6 +5865,65 @@ static bool pe_source_has_active_instance_locked(
     return false;
 }
 
+typedef struct LatAotV2PeModulePreparation {
+    const char *cache;
+    uint8_t source_digest[32];
+    LatAotV2RuntimeModule *module;
+    bool trusted_identity;
+    int result;
+    int error_number;
+    char error[256];
+} LatAotV2PeModulePreparation;
+
+static void *prepare_pe_module_worker(void *opaque)
+{
+    LatAotV2PeModulePreparation *job = opaque;
+    job->result = prepare_single_module(job->cache, job->source_digest,
+                                          &job->module, &job->trusted_identity,
+                                          job->error, sizeof(job->error));
+    job->error_number = errno;
+    return NULL;
+}
+
+static bool start_pe_module_preparation(const LatAotV2PeSourceMapping *source,
+                                        LatAotV2PeModulePreparation *job,
+                                        pthread_t *thread)
+{
+    const char *cache = lat_aot_cache_path();
+    if (!lat_aot_read_only() || aot_v2_collect_only || !single_config_ready ||
+        source->file_stat.st_size < 64 * 1024 * 1024 || !cache || !*cache ||
+        find_runtime_module(source->info.source_sha256) || ensure_registry()) {
+        return false;
+    }
+    job->cache = cache;
+    memcpy(job->source_digest, source->info.source_sha256, sizeof(job->source_digest));
+    sigset_t blocked, previous;
+    sigfillset(&blocked);
+    sigdelset(&blocked, SIGSEGV);
+    sigdelset(&blocked, SIGBUS);
+    sigdelset(&blocked, SIGFPE);
+    sigdelset(&blocked, SIGILL);
+    if (pthread_sigmask(SIG_SETMASK, &blocked, &previous)) {
+        return false;
+    }
+    int result = pthread_create(thread, NULL, prepare_pe_module_worker, job);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    return result == 0;
+}
+
+static bool pe_mapping_files_unchanged_locked(
+    const LatAotV2PeSourceMapping *source)
+{
+    for (const LatAotV2PeSourceMapping *candidate = pe_source_mappings;
+         candidate; candidate = candidate->next) {
+        if (same_pe_mapping_image(candidate, source) &&
+            !pe_file_unchanged(candidate)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
                                      uint32_t cflags)
 {
@@ -5850,8 +5941,35 @@ static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
         !pe_page_is_readonly_code(info->exec_ranges[0].begin)) {
         return reject_pe_registration(source, "cpu-or-exec-range");
     }
-    int loaded = load_cached_modules(info->source_sha256, false, true,
+    LatAotGuestRangeV2 ranges[LAT_AOT_V2_MAX_EXEC_RANGES];
+    size_t range_count = 0;
+    const char *range_reason = NULL;
+    LatAotV2PeModulePreparation preparation = {0};
+    pthread_t worker;
+    bool parallel = start_pe_module_preparation(source, &preparation, &worker);
+    bool ranges_valid = false;
+    int loaded;
+    if (parallel) {
+        /* The worker owns only the module fd. The caller retains both locks
+         * and verifies the actual guest mappings before publishing an instance.
+         */
+        ranges_valid = collect_live_pe_exec_ranges_locked(
+            source, ranges, G_N_ELEMENTS(ranges), &range_count, &range_reason);
+        if (pthread_join(worker, NULL)) {
+            abort();
+        }
+        loaded = preparation.result;
+        if (loaded > 0) {
+            loaded = publish_single_module(preparation.module,
+                preparation.trusted_identity, false, true, error, sizeof(error));
+        } else {
+            memcpy(error, preparation.error, sizeof(error));
+            errno = preparation.error_number;
+        }
+    } else {
+        loaded = load_cached_modules(info->source_sha256, false, true,
                                      error, sizeof(error));
+    }
     if (loaded <= 0) {
         if (getenv("LATX_AOT_V2_TRACE_PE_REGISTER")) {
             char digest[65];
@@ -5890,14 +6008,16 @@ static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
     /* Wine maps executable PE sections separately. Bind the complete live
      * instance only after every mapping contributing code has been validated.
      */
-    LatAotGuestRangeV2 ranges[LAT_AOT_V2_MAX_EXEC_RANGES];
-    size_t range_count = 0;
-    const char *range_reason = NULL;
-    if (!collect_live_pe_exec_ranges_locked(
-            source, ranges, G_N_ELEMENTS(ranges), &range_count,
-            &range_reason)) {
+    if (!parallel) {
+        ranges_valid = collect_live_pe_exec_ranges_locked(
+            source, ranges, G_N_ELEMENTS(ranges), &range_count, &range_reason);
+    }
+    if (!ranges_valid) {
         return reject_pe_registration(
             source, range_reason ? range_reason : "live-ranges");
+    }
+    if (parallel && !pe_mapping_files_unchanged_locked(source)) {
+        return reject_pe_registration(source, "mapped-file-changed-during-module-load");
     }
     struct stat module_status;
     bool use_verified_bounds = module->pe_bounds_identity_valid &&
