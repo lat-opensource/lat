@@ -176,8 +176,8 @@ typedef struct ModuleTbView {
     bool compact;
 } ModuleTbView;
 
-static void module_tb_at(const ModuleTbView *view, size_t index,
-                          LatAotTbV2 *tb)
+static inline void module_tb_at(const ModuleTbView *view, size_t index,
+                                LatAotTbV2 *tb)
 {
     if (view->compact) {
         LatAotTbCompactV1 compact;
@@ -282,6 +282,44 @@ static const Elf64_Shdr *metadata_section(const unsigned char *file, size_t size
     return found;
 }
 
+static inline bool requested_tb_matches(const LatAotTbV2 *tb,
+                                        const LatTbKey *key, uint64_t text_size)
+{
+    return tb->guest_rva == key->guest_rva && tb->host_size &&
+        tb->host_offset < text_size &&
+        tb->host_size <= text_size - tb->host_offset;
+}
+
+static int inspect_exact_request(const ModuleTbView *actual,
+                                 const unsigned char *records,
+                                 uint64_t text_size,
+                                 char *error, size_t error_size)
+{
+    uint64_t previous_rva = 0;
+    const uint32_t flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL;
+
+    for (size_t i = 0; i < actual->count; i++) {
+        LatAotTbV2 tb;
+        LatTbKey key;
+        module_tb_at(actual, i, &tb);
+        memcpy(&key, records + i * sizeof(key), sizeof(key));
+        if (tb.flags != flags || (i && tb.guest_rva <= previous_rva)) {
+            return fail(error, error_size,
+                        "AOT TB key %zu is invalid or unordered", i);
+        }
+        if (key.reserved || key.flags != flags) {
+            return fail(error, error_size,
+                        "single-generation request keys are invalid or unordered");
+        }
+        if (!requested_tb_matches(&tb, &key, text_size)) {
+            return fail(error, error_size,
+                        "single-generation requested TB is absent from module");
+        }
+        previous_rva = tb.guest_rva;
+    }
+    return 0;
+}
+
 static int inspect_single_fd(
     int fd, const LatAotExpectedV2 *expected, const uint8_t module_sha256[32],
     const uint8_t config_sha256[32], uint64_t sequence,
@@ -351,21 +389,29 @@ static int inspect_single_fd(
         goto out;
     }
     const unsigned char *records = file + request->sh_offset + sizeof(keys);
+    if (keys.record_count == actual.count) {
+        /* Equal counts force a one-to-one match of the two sorted tables. */
+        if (inspect_exact_request(&actual, records, info->text_size,
+                                  error, error_size)) {
+            goto out;
+        }
+        goto export_request;
+    }
     size_t matched = 0;
     const uint32_t flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL;
     LatTbKey key;
-    LatAotTbV2 previous_tb = {0};
+    uint64_t previous_rva = 0;
     if (keys.record_count) {
         memcpy(&key, records, sizeof(key));
     }
     for (size_t i = 0; i < actual.count; i++) {
         LatAotTbV2 tb;
         module_tb_at(&actual, i, &tb);
-        if (tb.flags != flags || (i && tb.guest_rva <= previous_tb.guest_rva)) {
+        if (tb.flags != flags || (i && tb.guest_rva <= previous_rva)) {
             fail(error, error_size, "AOT TB key %zu is invalid or unordered", i);
             goto out;
         }
-        previous_tb = tb;
+        previous_rva = tb.guest_rva;
         if (matched == keys.record_count || tb.guest_rva < key.guest_rva) {
             continue;
         }
@@ -373,9 +419,7 @@ static int inspect_single_fd(
             fail(error, error_size, "single-generation request keys are invalid or unordered");
             goto out;
         }
-        if (tb.guest_rva != key.guest_rva || !tb.host_size ||
-            tb.host_offset >= info->text_size ||
-            tb.host_size > info->text_size - tb.host_offset) {
+        if (!requested_tb_matches(&tb, &key, info->text_size)) {
             fail(error, error_size, "single-generation requested TB is absent from module");
             goto out;
         }
@@ -391,6 +435,7 @@ static int inspect_single_fd(
         fail(error, error_size, "single-generation requested TB is absent from module");
         goto out;
     }
+export_request:
     if (published) {
         published->keys = keys.record_count ? g_try_new(LatTbKey, keys.record_count) : NULL;
         if (keys.record_count && !published->keys) {

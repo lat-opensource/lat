@@ -56,7 +56,11 @@ typedef struct LatAotV2RuntimeModule {
     bool legacy_fast_cache;
     const LatAotPeConfigV2 *pe_config;
     LatTranslationConfig pe_live_config;
+    bool pe_config_header_valid;
     bool pe_live_config_valid;
+    bool pe_startup_config_matched;
+    bool pe_bounds_identity_valid;
+    struct stat pe_bounds_identity;
     struct LatAotV2RuntimeModule *next;
 } LatAotV2RuntimeModule;
 
@@ -69,17 +73,23 @@ static const LatAotPeConfigV2 *prepare_pe_config(
 {
     const LatAotPeConfigV2 *config =
         lat_aot_v2_module_pe_config(&module->loaded);
-    if (config && config->encoded_size <= sizeof(config->encoded) &&
-        latx_translation_config_decode_live(config->encoded,
-                                            config->encoded_size,
-                                            &module->pe_live_config)) {
-        module->pe_live_config_valid = true;
+    /* The loader locates this symbol in a read-only segment of the module. */
+    if (config && !memcmp(config->magic, LAT_AOT_V2_PE_CONFIG_MAGIC,
+                          sizeof(config->magic)) &&
+        config->version == LAT_AOT_V2_PE_CONFIG_VERSION &&
+        config->encoded_size && config->encoded_size <= sizeof(config->encoded)) {
+        module->pe_config_header_valid = true;
+        module->pe_live_config_valid = latx_translation_config_decode_live(
+            config->encoded, config->encoded_size, &module->pe_live_config);
+        module->pe_startup_config_matched = module->pe_live_config_valid &&
+            latx_translation_config_matches_startup(&module->pe_live_config);
     }
     return config;
 }
 
 void latc_aot_v2_set_single_config(const uint8_t digest[32], GBytes *encoded)
 {
+    latx_translation_config_seal_startup();
     memcpy(single_config_digest, digest, sizeof(single_config_digest));
     single_cold_config = encoded ? g_bytes_ref(encoded) : NULL;
     single_config_ready = true;
@@ -121,13 +131,19 @@ typedef enum LatAotV2ModuleState {
     LAT_AOT_V2_MODULE_INACTIVE,
 } LatAotV2ModuleState;
 
+typedef enum LatAotV2DispatchKind {
+    LAT_AOT_V2_DISPATCH_ELF,
+    LAT_AOT_V2_DISPATCH_PE,
+    LAT_AOT_V2_DISPATCH_KINDS,
+} LatAotV2DispatchKind;
+
 typedef struct LatAotV2ModuleStats {
     uint8_t source_sha256[32];
     _Atomic uint64_t guest_begin;
     _Atomic uint64_t guest_end;
     _Atomic uint64_t source_base;
     _Atomic LatAotV2ModuleState state;
-    _Atomic uint64_t aot_lookups;
+    _Atomic uint64_t aot_lookups[LAT_AOT_V2_DISPATCH_KINDS];
     _Atomic uint64_t last_aot_rva;
     _Atomic uint64_t jit_fallbacks;
     _Atomic uint64_t registration_ns;
@@ -290,7 +306,8 @@ static __thread uint64_t aot_v2_current_generation;
 static __thread bool aot_v2_execution_active;
 static __thread LatAotModuleInstanceV2 *aot_v2_execution_instance;
 static __thread LatAotV2TargetCacheEntry *aot_v2_target_cache;
-static _Atomic uint64_t direct_targets;
+static _Atomic uint64_t unattributed_aot_lookups[LAT_AOT_V2_DISPATCH_KINDS];
+static uint64_t inherited_pe_aot_lookups;
 static _Atomic uint64_t traced_lookup_rejects;
 static _Atomic uint64_t traced_pe_hits;
 static uint64_t lookup_trace_limit(void);
@@ -301,7 +318,6 @@ static void trace_lookup_reject(const char *stage, target_ulong guest_pc,
 static _Atomic uint64_t file_dispatch_misses;
 static _Atomic uint64_t nonfile_dispatch_misses;
 static _Atomic uint64_t pe_dispatch_misses;
-static _Atomic uint64_t pe_aot_lookups;
 static _Atomic uint64_t pe_patch_dispatches;
 static _Atomic uint64_t pe_source_hashes;
 static _Atomic uint64_t pe_source_hash_bytes;
@@ -909,6 +925,8 @@ static const char *cached_pe_manifest;
 static bool cached_trace_jit_generated;
 static bool cached_disable_jrra_stack;
 static bool cached_trace_lookup;
+static bool cached_trace_pe_entry;
+static bool cached_filter_exec_source;
 static bool trusted_cache_identities;
 
 static bool coverage_open(void)
@@ -1102,6 +1120,12 @@ void latc_aot_v2_consume_environment(void)
     cached_disabled_exec_source = getenv("LATX_AOT_V2_DISABLE_EXEC_SOURCE");
     cached_exec_source_only = getenv("LATX_AOT_V2_EXEC_SOURCE_ONLY");
     cached_disable_exec = getenv("LATX_AOT_V2_DISABLE_EXEC") != NULL;
+    cached_filter_exec_source =
+        (cached_disabled_exec_source && *cached_disabled_exec_source) ||
+        (cached_exec_source_only && *cached_exec_source_only);
+    cached_trace_pe_entry = cached_trace_lookup ||
+        (cached_trace_lookup_source && *cached_trace_lookup_source) ||
+        (cached_trace_tb_pc && *cached_trace_tb_pc) || cached_trace_key;
     cached_pe_manifest = getenv("LATX_AOT_V2_PE_MANIFEST");
     const char *trace_jit = getenv("LATX_AOT_V2_TRACE_JIT_GENERATED");
     cached_trace_jit_generated = trace_jit && !strcmp(trace_jit, "1");
@@ -1416,7 +1440,11 @@ void latc_aot_v2_fork_end(CPUState *cpu, bool child)
     atomic_store_explicit(&native_module_identity_hits, 0, memory_order_relaxed);
     atomic_store_explicit(&pe_source_header_rejects, 0, memory_order_relaxed);
     /* Mappings are inherited, but the child's coverage starts at fork. */
-    atomic_store(&direct_targets, 0);
+    atomic_store(&unattributed_aot_lookups[LAT_AOT_V2_DISPATCH_ELF], 0);
+    /* The legacy PE aggregate, unlike total hits, includes inherited hits. */
+    inherited_pe_aot_lookups += atomic_exchange_explicit(
+        &unattributed_aot_lookups[LAT_AOT_V2_DISPATCH_PE], 0,
+        memory_order_relaxed);
     atomic_store(&file_dispatch_misses, 0);
     atomic_store(&nonfile_dispatch_misses, 0);
     atomic_store(&unattributed_file_dispatch_misses, 0);
@@ -1429,7 +1457,10 @@ void latc_aot_v2_fork_end(CPUState *cpu, bool child)
     atomic_store(&traced_dispatch_misses, 0);
     for (LatAotV2ModuleStats *stats = atomic_load(&module_stats); stats;
          stats = stats->next) {
-        atomic_store(&stats->aot_lookups, 0);
+        atomic_store(&stats->aot_lookups[LAT_AOT_V2_DISPATCH_ELF], 0);
+        inherited_pe_aot_lookups += atomic_exchange_explicit(
+            &stats->aot_lookups[LAT_AOT_V2_DISPATCH_PE], 0,
+            memory_order_relaxed);
         atomic_store(&stats->jit_fallbacks, 0);
     }
     for (unsigned i = 0; i < G_N_ELEMENTS(invalidation_reasons); i++) {
@@ -1653,6 +1684,27 @@ static char *expand_stats_pid_path(const char *pattern)
     return g_string_free(path, false);
 }
 
+typedef struct LatAotV2LookupTotals {
+    uint64_t direct;
+    uint64_t pe;
+} LatAotV2LookupTotals;
+
+static LatAotV2LookupTotals aot_lookup_totals(void)
+{
+    uint64_t elf = atomic_load_explicit(
+        &unattributed_aot_lookups[LAT_AOT_V2_DISPATCH_ELF], memory_order_relaxed);
+    uint64_t pe = atomic_load_explicit(
+        &unattributed_aot_lookups[LAT_AOT_V2_DISPATCH_PE], memory_order_relaxed);
+    for (LatAotV2ModuleStats *stats = atomic_load_explicit(
+             &module_stats, memory_order_acquire); stats; stats = stats->next) {
+        elf += atomic_load_explicit(&stats->aot_lookups[LAT_AOT_V2_DISPATCH_ELF],
+                                    memory_order_relaxed);
+        pe += atomic_load_explicit(&stats->aot_lookups[LAT_AOT_V2_DISPATCH_PE],
+                                   memory_order_relaxed);
+    }
+    return (LatAotV2LookupTotals){ elf + pe, inherited_pe_aot_lookups + pe };
+}
+
 static void write_stats_snapshot(void)
 {
     const char *pattern = getenv("LATX_AOT_V2_STATS_OUT");
@@ -1663,6 +1715,7 @@ static void write_stats_snapshot(void)
         g_free(path);
         return;
     }
+    LatAotV2LookupTotals lookups = aot_lookup_totals();
     fprintf(stats,
             "{\"pid\":%ld,\"direct_targets\":%llu,"
             "\"file_dispatch_misses\":%llu,"
@@ -1677,7 +1730,7 @@ static void write_stats_snapshot(void)
             "\"module_stats\":%zu,\"pe_dispatch_misses\":%llu,"
             "\"pe_aot_lookups\":%llu,\"pe_patch_dispatches\":%llu}\n",
             (long)getpid(),
-            (unsigned long long)atomic_load(&direct_targets),
+            (unsigned long long)lookups.direct,
             (unsigned long long)atomic_load(&file_dispatch_misses),
             (unsigned long long)atomic_load(&nonfile_dispatch_misses),
             (unsigned long long)atomic_load(&compiler_submissions),
@@ -1692,7 +1745,7 @@ static void write_stats_snapshot(void)
             (unsigned long long)atomic_load(&revalidation_failures),
             atomic_load_explicit(&module_stats_count, memory_order_acquire),
             (unsigned long long)atomic_load(&pe_dispatch_misses),
-            (unsigned long long)atomic_load(&pe_aot_lookups),
+            (unsigned long long)lookups.pe,
             (unsigned long long)atomic_load(&pe_patch_dispatches));
     fclose(stats);
     g_free(path);
@@ -1710,6 +1763,7 @@ void latc_aot_v2_report_coverage(bool before_exec)
     }
     uint64_t sequence = atomic_fetch_add(&coverage_snapshot_sequence, 1) + 1;
     uint64_t pe_misses = atomic_load(&pe_dispatch_misses);
+    LatAotV2LookupTotals lookups = aot_lookup_totals();
     /* Exec success never returns; a later snapshot supersedes a failed exec. */
     fprintf(stderr, "latx: AOT v2 coverage pid=%ld image=%" PRIu64
             " sequence=%" PRIu64 " event=%s hits=%" PRIu64
@@ -1719,11 +1773,11 @@ void latc_aot_v2_report_coverage(bool before_exec)
             " invalidation_protection=%" PRIu64 " invalidation_code_write=%" PRIu64
             " revalidation_changed_code=%" PRIu64 "\n",
             (long)getpid(), image, sequence, before_exec ? "exec-attempt" : "exit",
-            atomic_load(&direct_targets),
+            lookups.direct,
             atomic_load(&file_dispatch_misses) + pe_misses,
             atomic_load(&unattributed_file_dispatch_misses),
             atomic_load(&anonymous_dispatch_misses), atomic_load(&unknown_dispatch_misses),
-            atomic_load(&pe_aot_lookups), pe_misses,
+            lookups.pe, pe_misses,
             atomic_load(&invalidation_reasons[LATC_AOT_V2_INVALIDATE_PROTECTION]),
             atomic_load(&invalidation_reasons[LATC_AOT_V2_INVALIDATE_CODE_WRITE]),
             atomic_load(&revalidation_changed_code));
@@ -1772,6 +1826,7 @@ void latc_aot_v2_report_stats(void)
         pthread_mutex_unlock(&elf_tracker_lock);
         lat_aot_v2_registry_counts(&registry, &registry_counts);
     }
+    LatAotV2LookupTotals lookups = aot_lookup_totals();
     fprintf(stderr,
             "latx: AOT v2 runtime stats direct_targets=%llu "
             "compat_tb_allocations=0 file_dispatch_misses=%llu "
@@ -1794,7 +1849,7 @@ void latc_aot_v2_report_stats(void)
             "host_index_retired=%zu module_stats=%zu host_features=0x%llx "
             "pe_dispatch_misses=%llu pe_aot_lookups=%llu "
             "pe_patch_dispatches=%llu\n",
-            (unsigned long long)atomic_load(&direct_targets),
+            (unsigned long long)lookups.direct,
             (unsigned long long)atomic_load(&file_dispatch_misses),
             (unsigned long long)atomic_load(&nonfile_dispatch_misses),
             (unsigned long long)atomic_load(&compiler_submissions),
@@ -1837,7 +1892,7 @@ void latc_aot_v2_report_stats(void)
                                  memory_order_acquire),
             (unsigned long long)available_aot_features(),
             (unsigned long long)atomic_load(&pe_dispatch_misses),
-            (unsigned long long)atomic_load(&pe_aot_lookups),
+            (unsigned long long)lookups.pe,
             (unsigned long long)atomic_load(&pe_patch_dispatches));
     if (atomic_load_explicit(&signal_last_generation,
                              memory_order_acquire)) {
@@ -1872,7 +1927,10 @@ void latc_aot_v2_report_stats(void)
                 (unsigned long long)atomic_load(&stats->guest_begin),
                 (unsigned long long)atomic_load(&stats->guest_end),
                 module_state_name(atomic_load(&stats->state)),
-                (unsigned long long)atomic_load(&stats->aot_lookups),
+                (unsigned long long)(atomic_load_explicit(
+                    &stats->aot_lookups[LAT_AOT_V2_DISPATCH_ELF], memory_order_relaxed) +
+                    atomic_load_explicit(
+                    &stats->aot_lookups[LAT_AOT_V2_DISPATCH_PE], memory_order_relaxed)),
                 (unsigned long long)atomic_load(&stats->last_aot_rva),
                 (unsigned long long)atomic_load(&stats->jit_fallbacks),
                 (unsigned long long)atomic_load(&stats->registration_ns));
@@ -4998,6 +5056,10 @@ static int load_single_module(const char *cache, const uint8_t source_sha256[32]
         return -1;
     }
     module->legacy_fast_cache = legacy_fast_cache;
+    if (pe_image && identity_hit) {
+        module->pe_bounds_identity = module_before;
+        module->pe_bounds_identity_valid = true;
+    }
     module->path = g_build_filename(cache, current.module, NULL);
     module->next = runtime_modules;
     runtime_modules = module;
@@ -5300,22 +5362,6 @@ static bool pe_file_unchanged(const LatAotV2PeSourceMapping *source)
 
     return !fstat(source->fd, &current) &&
            lat_guest_pe_same_file_v2(&source->file_stat, &current);
-}
-
-static bool pe_ranges_contain_rva(const LatAotGuestRangeV2 *ranges,
-                                  size_t range_count, uint64_t guest_base,
-                                  uint64_t rva)
-{
-    if (rva > UINT64_MAX - guest_base) {
-        return false;
-    }
-    uint64_t pc = guest_base + rva;
-    for (size_t i = 0; i < range_count; i++) {
-        if (pc >= ranges[i].begin && pc < ranges[i].end) {
-            return true;
-        }
-    }
-    return false;
 }
 
 static bool pe_page_is_readonly_code(uint64_t page)
@@ -5692,18 +5738,10 @@ static int retry_register_pe_source_for_pc(uint64_t guest_pc, uint32_t cflags)
     return result;
 }
 
-static bool pe_module_config_matches(const LatAotV2RuntimeModule *module,
-                                     CPUState *cpu, uint32_t cflags,
-                                     uint64_t preferred_base)
+static inline bool pe_module_live_config_matches(
+    const LatAotV2RuntimeModule *module, CPUState *cpu, uint32_t cflags)
 {
-    const LatAotPeConfigV2 *expected = module->pe_config;
-    if (!cpu || !(cflags & CF_PARALLEL) || !expected ||
-        memcmp(expected->magic, LAT_AOT_V2_PE_CONFIG_MAGIC,
-               sizeof(expected->magic)) ||
-        expected->version != LAT_AOT_V2_PE_CONFIG_VERSION ||
-        !expected->encoded_size ||
-        expected->encoded_size > sizeof(expected->encoded) ||
-        expected->preferred_base != preferred_base) {
+    if (!cpu || !(cflags & CF_PARALLEL) || !module->pe_config_header_valid) {
         return false;
     }
     if (cached_disable_jrra_stack) {
@@ -5711,7 +5749,17 @@ static bool pe_module_config_matches(const LatAotV2RuntimeModule *module,
     }
     return module->pe_live_config_valid &&
         latx_translation_config_matches_live(cpu->env_ptr, cflags,
-                                             &module->pe_live_config);
+                                             &module->pe_live_config,
+                                             module->pe_startup_config_matched);
+}
+
+static bool pe_module_config_matches(const LatAotV2RuntimeModule *module,
+                                     CPUState *cpu, uint32_t cflags,
+                                     uint64_t preferred_base)
+{
+    return module->pe_config &&
+        module->pe_config->preferred_base == preferred_base &&
+        pe_module_live_config_matches(module, cpu, cflags);
 }
 
 static int reject_pe_registration(const LatAotV2PeSourceMapping *source,
@@ -5826,33 +5874,18 @@ static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
         return reject_pe_registration(
             source, range_reason ? range_reason : "live-ranges");
     }
-    const LatAotModuleV2 *descriptor = module->loaded.descriptor;
-    bool compact_tb = descriptor->module_flags & LAT_AOT_MODULE_COMPACT_TB_TABLE;
-    const LatAotTbCompactV1 *compact_tbs = (const void *)descriptor->tb_begin;
-    size_t tb_count = ((uintptr_t)descriptor->tb_end -
-                       (uintptr_t)descriptor->tb_begin) /
-        (compact_tb ? sizeof(*compact_tbs) : sizeof(*descriptor->tb_begin));
-    for (size_t i = 0; i < tb_count; i++) {
-        uint64_t rva = compact_tb ? compact_tbs[i].guest_rva :
-                                   descriptor->tb_begin[i].guest_rva;
-        if (!pe_ranges_contain_rva(ranges, range_count, info->guest_base,
-                                   rva)) {
-            return reject_pe_registration(source, "tb-outside-source");
-        }
+    struct stat module_status;
+    bool use_verified_bounds = module->pe_bounds_identity_valid &&
+        !fstat(module->loaded.backing_fd, &module_status) &&
+        lat_guest_pe_same_file_v2(&module->pe_bounds_identity, &module_status);
+    LatAotModuleGuestCoverageV2 coverage = lat_aot_v2_module_check_guest_ranges(
+        &module->loaded, info->guest_base, ranges, range_count,
+        use_verified_bounds);
+    if (coverage == LAT_AOT_TB_OUTSIDE_GUEST_RANGES) {
+        return reject_pe_registration(source, "tb-outside-source");
     }
-    bool compact_pc = descriptor->module_flags & LAT_AOT_MODULE_COMPACT_PC_MAP;
-    const LatAotPcMapCompactV1 *compact_maps =
-        (const void *)descriptor->pc_map_begin;
-    size_t pc_count = ((uintptr_t)descriptor->pc_map_end -
-                       (uintptr_t)descriptor->pc_map_begin) /
-        (compact_pc ? sizeof(*compact_maps) : sizeof(*descriptor->pc_map_begin));
-    for (size_t i = 0; i < pc_count; i++) {
-        uint64_t rva = compact_pc ? compact_maps[i].guest_rva :
-                                   descriptor->pc_map_begin[i].guest_rva;
-        if (!pe_ranges_contain_rva(ranges, range_count, info->guest_base,
-                                   rva)) {
-            return reject_pe_registration(source, "pc-map-outside-source");
-        }
+    if (coverage == LAT_AOT_PC_MAP_OUTSIDE_GUEST_RANGES) {
+        return reject_pe_registration(source, "pc-map-outside-source");
     }
     LatAotV2RuntimeInstance *instance = NULL;
     int result = register_module_instance(
@@ -6973,6 +7006,61 @@ bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
     return true;
 }
 
+static __attribute__((noinline)) bool exec_source_excluded(
+    const LatAotV2RuntimeModule *module)
+{
+    char source[65];
+    digest_hex(module->loaded.note.source_sha256, source);
+    return (cached_disabled_exec_source && *cached_disabled_exec_source &&
+            !strcmp(source, cached_disabled_exec_source)) ||
+           (cached_exec_source_only && *cached_exec_source_only &&
+            strcmp(source, cached_exec_source_only));
+}
+
+static __attribute__((noinline)) void trace_pe_entry(
+    CPUArchState *env, const LatcAotV2Target *target,
+    const LatAotV2RuntimeModule *module, uint64_t bias)
+{
+    const char *trace_source = cached_trace_lookup_source;
+    if (trace_source && *trace_source) {
+        char source[65];
+        digest_hex(module->loaded.note.source_sha256, source);
+        static _Atomic uint64_t traced_source_hits;
+        if (!strcmp(trace_source, source) &&
+            atomic_fetch_add(&traced_source_hits, 1) < 100000) {
+            fprintf(stderr,
+                    "latx: AOT v2 PE source hit pid=%d pc=0x%llx "
+                    "rva=0x%llx cflags=0x%x\n", getpid(),
+                    (unsigned long long)target->guest_pc,
+                    (unsigned long long)(target->guest_pc - bias),
+                    target->cflags);
+        }
+    }
+    if (trace_jit_key(target->guest_pc)) {
+        fprintf(stderr,
+                "latx: AOT v2 PE execution entered pid=%d pc=0x%llx "
+                "rsp=0x%llx host=%p\n", getpid(),
+                (unsigned long long)target->guest_pc,
+                (unsigned long long)env->regs[R_ESP], target->host_address);
+        trace_guest_registers("entry", env, target->guest_pc);
+    }
+    if (cached_trace_lookup) {
+        uint64_t limit = lookup_trace_limit();
+        if (!limit || atomic_fetch_add(&traced_pe_hits, 1) < limit) {
+            char source[65];
+            digest_hex(module->loaded.note.source_sha256, source);
+            fprintf(stderr,
+                    "latx: AOT v2 PE lookup trace stage=hit pid=%d "
+                    "pc=0x%llx base=0x%llx source=%s rva=0x%llx "
+                    "cflags=0x%x registry_state=found\n", getpid(),
+                    (unsigned long long)target->guest_pc,
+                    (unsigned long long)bias, source,
+                    (unsigned long long)(target->guest_pc - bias),
+                    target->cflags);
+        }
+    }
+}
+
 bool latc_aot_v2_activate_target(CPUState *cpu,
                                  const LatcAotV2Target *target)
 {
@@ -6999,31 +7087,17 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
     LatAotV2RuntimeInstance *runtime = (void *)instance;
     LatAotV2RuntimeModule *module = runtime->runtime_module;
     bool is_pe = module && module->pe_config;
-    uint64_t pe_preferred_base = is_pe ?
-        module->pe_config->preferred_base : 0;
     if (is_pe && (!(env->hflags & HF_CS64_MASK) ||
-                  !pe_module_config_matches(module, cpu, target->cflags,
-                                            pe_preferred_base))) {
+                  !pe_module_live_config_matches(module, cpu, target->cflags))) {
         if (acquired) {
             atomic_fetch_sub_explicit(&instance->readers, 1,
                                       memory_order_seq_cst);
         }
         return false;
     }
-    const char *disabled_source = cached_disabled_exec_source;
-    bool disable_exec = cached_disable_exec;
-    if (!disable_exec && disabled_source && *disabled_source && module) {
-        char source[65];
-        digest_hex(module->loaded.note.source_sha256, source);
-        disable_exec = !strcmp(source, disabled_source);
-    }
-    if (!disable_exec && cached_exec_source_only && *cached_exec_source_only &&
-        module) {
-        char source[65];
-        digest_hex(module->loaded.note.source_sha256, source);
-        disable_exec = strcmp(source, cached_exec_source_only);
-    }
-    if (disable_exec) {
+    if (cached_disable_exec ||
+        (unlikely(cached_filter_exec_source) && module &&
+         exec_source_excluded(module))) {
         if (acquired) {
             atomic_fetch_sub_explicit(&instance->readers, 1,
                                       memory_order_seq_cst);
@@ -7036,9 +7110,13 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
 #endif
     if (slot_context != instance) {
         uint64_t count = target->guest_slot_count;
-        memcpy((uint64_t *)env->tb_jmp_cache_ptr - count,
-               target->guest_slots_end - count,
-               count * sizeof(uint64_t));
+        uint64_t *slots = env->tb_jmp_cache_ptr;
+        if (count == 1) {
+            slots[-1] = target->guest_slots_end[-1];
+        } else if (count) {
+            memcpy(slots - count, target->guest_slots_end - count,
+                   count * sizeof(uint64_t));
+        }
     }
     aot_v2_current_instance = instance;
     aot_v2_current_generation = target->generation;
@@ -7048,54 +7126,15 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
         if (runtime->stats && target->guest_pc >= instance->guest_load_bias) {
             atomic_store_explicit(&runtime->stats->last_aot_rva,
                                   target->guest_pc - instance->guest_load_bias,
-                                  memory_order_release);
+                                  memory_order_relaxed);
         }
-        const char *trace_source = cached_trace_lookup_source;
-        if (trace_source && *trace_source && module) {
-            char source[65];
-            digest_hex(module->loaded.note.source_sha256, source);
-            static _Atomic uint64_t traced_source_hits;
-            if (!strcmp(trace_source, source) &&
-                atomic_fetch_add(&traced_source_hits, 1) < 100000) {
-                fprintf(stderr,
-                        "latx: AOT v2 PE source hit pid=%d pc=0x%llx "
-                        "rva=0x%llx cflags=0x%x\n", getpid(),
-                        (unsigned long long)target->guest_pc,
-                        (unsigned long long)(target->guest_pc -
-                                             instance->guest_load_bias),
-                        target->cflags);
-            }
-        }
-        atomic_fetch_add(&pe_aot_lookups, 1);
-        if (trace_jit_key(target->guest_pc)) {
-            fprintf(stderr,
-                    "latx: AOT v2 PE execution entered pid=%d pc=0x%llx "
-                    "rsp=0x%llx host=%p\n", getpid(),
-                    (unsigned long long)target->guest_pc,
-                    (unsigned long long)env->regs[R_ESP],
-                    target->host_address);
-            trace_guest_registers("entry", env, target->guest_pc);
-        }
-        if (cached_trace_lookup) {
-            uint64_t limit = lookup_trace_limit();
-            if (!limit || atomic_fetch_add(&traced_pe_hits, 1) < limit) {
-                char source[65];
-                digest_hex(module->loaded.note.source_sha256, source);
-                fprintf(stderr,
-                        "latx: AOT v2 PE lookup trace stage=hit pid=%d "
-                        "pc=0x%llx base=0x%llx source=%s rva=0x%llx "
-                        "cflags=0x%x registry_state=found\n", getpid(),
-                        (unsigned long long)target->guest_pc,
-                        (unsigned long long)instance->guest_load_bias, source,
-                        (unsigned long long)(target->guest_pc -
-                                             instance->guest_load_bias),
-                        target->cflags);
-            }
+        if (unlikely(cached_trace_pe_entry)) {
+            trace_pe_entry(env, target, module, instance->guest_load_bias);
         }
     }
 #ifdef CONFIG_LATX_FAST_JMPCACHE
     latx_aot_v2_fast_jmp_cache_set_context(cpu, instance);
-    if (lat_aot_cache_path() && !is_pe) {
+    if (!is_pe && lat_aot_cache_path()) {
         uint32_t hash = tb_jmp_cache_hash_func(target->guest_pc);
         latx_aot_v2_fast_jmp_cache_add(
             cpu, hash, target->guest_pc, target->host_address,
@@ -7105,11 +7144,14 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
     }
 #endif
     /* Count successful C dispatches on both the registry and cached paths. */
-    if (runtime->stats) {
-        atomic_fetch_add(&runtime->stats->aot_lookups, 1);
+    LatAotV2DispatchKind kind = is_pe ? LAT_AOT_V2_DISPATCH_PE :
+                                      LAT_AOT_V2_DISPATCH_ELF;
+    _Atomic uint64_t *lookups = runtime->stats ? runtime->stats->aot_lookups :
+                                              unattributed_aot_lookups;
+    atomic_fetch_add_explicit(&lookups[kind], 1, memory_order_relaxed);
+    if (unlikely(coverage_window_image)) {
+        coverage_c_hit(env);
     }
-    atomic_fetch_add(&direct_targets, 1);
-    coverage_c_hit(env);
     return true;
 }
 
@@ -7143,7 +7185,8 @@ void latc_aot_v2_release_target(CPUState *cpu, LatcAotV2Target *target)
     if (aot_v2_execution_active &&
         aot_v2_execution_instance == instance) {
         LatAotV2RuntimeInstance *runtime = (void *)instance;
-        if (runtime->runtime_module && runtime->runtime_module->pe_config &&
+        if (unlikely(cached_trace_pe_entry) && runtime->runtime_module &&
+            runtime->runtime_module->pe_config &&
             trace_jit_key(target->guest_pc)) {
             CPUX86State *env = (CPUX86State *)cpu->env_ptr;
             fprintf(stderr, "latx: AOT v2 PE execution returned pid=%d "

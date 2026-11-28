@@ -846,6 +846,12 @@ test-aot-v2-tsan: $(BUILD)/tests/test-aot-v2-registry-tsan
 	TSAN_OPTIONS=halt_on_error=1 $<
 
 ifeq ($(HOST_ARCH),loongarch64)
+ifeq ($(shell $(CC) -mlsx -x c -fsyntax-only /dev/null >/dev/null 2>&1 && printf yes),yes)
+AOT_V2_PC_MAP_SIMD_OBJ := $(BUILD)/aot-v2/runtime/pc-map-lsx.o
+AOT_V2_PC_MAP_SIMD_CPPFLAGS := -DLAT_AOT_PC_MAP_HAS_LSX=1
+$(BUILD)/aot-v2/runtime/module-loader.o: CPPFLAGS += $(AOT_V2_PC_MAP_SIMD_CPPFLAGS)
+$(AOT_V2_PC_MAP_SIMD_OBJ): CFLAGS += -mlsx -fno-lto
+endif
 $(BUILD)/aot-v2/liblat-aot-runtime.so.2: aot-v2/runtime/runtime-abi.c \
 		aot-v2/runtime/runtime-entry.S \
 		aot-v2/runtime/runtime.map
@@ -995,13 +1001,15 @@ $(BUILD)/aot-v2/fixture-compact-bad-tb.so: aot-v2/tests/fixture.c \
 
 $(BUILD)/tests/test-aot-v2-loader: aot-v2/tests/test-loader.c \
 		$(BUILD)/aot-v2/runtime/module-loader.o \
+		$(AOT_V2_PC_MAP_SIMD_OBJ) \
 		$(BUILD)/aot-v2/runtime/elf-validate.o \
 		$(BUILD)/aot-v2/runtime/registry.o \
 		$(BUILD)/aot-v2/liblat-aot-runtime.so.2
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ \
+	$(CC) $(CPPFLAGS) $(AOT_V2_PC_MAP_SIMD_CPPFLAGS) $(CFLAGS) -o $@ \
 	  aot-v2/tests/test-loader.c \
 	  $(BUILD)/aot-v2/runtime/module-loader.o \
+	  $(AOT_V2_PC_MAP_SIMD_OBJ) \
 	  $(BUILD)/aot-v2/runtime/elf-validate.o \
 	  $(BUILD)/aot-v2/runtime/registry.o \
 	  -L$(BUILD)/aot-v2 -Wl,--no-as-needed \
@@ -1010,6 +1018,7 @@ $(BUILD)/tests/test-aot-v2-loader: aot-v2/tests/test-loader.c \
 $(BUILD)/tests/test-aot-v2-translated-module: \
 		aot-v2/tests/test-translated-module.c \
 		$(BUILD)/aot-v2/runtime/module-loader.o \
+		$(AOT_V2_PC_MAP_SIMD_OBJ) \
 		$(BUILD)/aot-v2/runtime/elf-validate.o \
 		$(BUILD)/aot-v2/runtime/registry.o \
 		$(BUILD)/aot-v2/compiler/module-pack.o \
@@ -1022,6 +1031,7 @@ $(BUILD)/tests/test-aot-v2-translated-module: \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ \
 	  aot-v2/tests/test-translated-module.c \
 	  $(BUILD)/aot-v2/runtime/module-loader.o \
+	  $(AOT_V2_PC_MAP_SIMD_OBJ) \
 	  $(BUILD)/aot-v2/runtime/elf-validate.o \
 	  $(BUILD)/aot-v2/runtime/registry.o \
 	  $(BUILD)/aot-v2/compiler/module-pack.o \

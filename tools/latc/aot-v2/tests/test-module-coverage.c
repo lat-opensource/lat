@@ -86,7 +86,8 @@ static void write_large_module(const char *path, size_t count)
 }
 
 static char *single_module_data(const char *path, gsize *size,
-                                const LatAotTbV2 *tbs, size_t count)
+                                const LatAotTbV2 *tbs, size_t count,
+                                size_t request_count)
 {
     write_module(path, tbs, count, 0);
     char *data = NULL;
@@ -101,7 +102,7 @@ static char *single_module_data(const char *path, gsize *size,
     sections[header->e_shnum++] = (Elf64_Shdr){
         .sh_name = names->sh_size, .sh_type = SHT_PROGBITS,
         .sh_offset = 0xd00,
-        .sh_size = sizeof(LatTbKeyFileHeader) + sizeof(LatTbKey),
+        .sh_size = sizeof(LatTbKeyFileHeader) + request_count * sizeof(LatTbKey),
     };
     names->sh_size += sizeof(name);
     const char config[] = LAT_SINGLE_CONFIG_SECTION;
@@ -114,7 +115,7 @@ static char *single_module_data(const char *path, gsize *size,
     return data;
 }
 
-static void test_single_module(const char *directory)
+static void test_single_module(const char *directory, bool exact)
 {
     g_autofree char *path = g_build_filename(directory, "single.so", NULL);
     LatAotTbV2 tbs[] = {
@@ -123,26 +124,36 @@ static void test_single_module(const char *directory)
         {.guest_rva = 0x300, .host_size = 4, .flags = 3},
     };
     gsize size = 0;
-    g_autofree char *data = single_module_data(path, &size, tbs, G_N_ELEMENTS(tbs));
+    const size_t first = exact ? 0 : 1;
+    const size_t count = exact ? G_N_ELEMENTS(tbs) : 1;
+    g_autofree char *data = single_module_data(path, &size, tbs,
+                                               G_N_ELEMENTS(tbs), count);
     LatAotExpectedV2 expected;
     lat_aot_test_expected(&expected);
     LatTbKeyFileHeader *request = (void *)(data + 0xd00);
     *request = (LatTbKeyFileHeader){.magic = LAT_TB_KEY_SET_MAGIC,
         .version = LAT_TB_KEY_SET_VERSION, .header_size = sizeof(*request),
-        .record_count = 1, .sequence = 23};
+        .record_count = count, .sequence = 23};
     memcpy(request->source_sha256, expected.source_sha256, 32);
     LatTbKey *key = (void *)(request + 1);
-    *key = (LatTbKey){.guest_rva = 0x200, .flags = 3};
+    for (size_t i = 0; i < count; i++) {
+        key[i] = (LatTbKey){.guest_rva = tbs[first + i].guest_rva, .flags = 3};
+    }
     uint8_t config[32];
     memset(config, 0x53, sizeof(config));
     memcpy(data + 0xe00, config, sizeof(config));
     LatAotTbV2 *module_tbs = (void *)(data + 0xc00);
-    for (unsigned i = 0; i < 7; i++) {
+    for (unsigned i = 0; i < 11; i++) {
+        const size_t requested_middle = 1 - first;
         request->sequence = i == 2 ? 24 : 23;
-        key->guest_rva = i == 3 ? 0x210 : 0x200;
-        key->reserved = i == 4;
+        key[requested_middle].guest_rva = i == 3 ? 0x210 : 0x200;
+        key[requested_middle].reserved = i == 4;
         config[0] = i == 5 ? 0x52 : 0x53;
         module_tbs[2].guest_rva = i == 6 ? 0x200 : 0x300;
+        module_tbs[1].host_size = i == 7 ? 0 : 4;
+        module_tbs[1].host_offset = i == 8 ? UINT32_MAX : 0;
+        key[requested_middle].flags = i == 9 ? 0 : 3;
+        module_tbs[1].flags = i == 10 ? 0 : 3;
         uint8_t digest[32], verified[32];
         gsize length = sizeof(digest);
         g_autoptr(LatFileDigest) sum = lat_file_digest_new();
@@ -165,10 +176,10 @@ static void test_single_module(const char *directory)
         g_assert_cmpint(result, ==, i == 0 ? 0 : -1);
         if (i == 0) {
             g_assert_cmpuint(info.tb_count, ==, 3);
-            g_assert_cmpuint(keys.count, ==, 1);
+            g_assert_cmpuint(keys.count, ==, count);
             g_assert_cmpuint(keys.sequence, ==, 23);
             g_assert_true(lat_tb_key_set_contains(&keys, 0x200, 3));
-            g_assert_false(lat_tb_key_set_contains(&keys, 0x100, 3));
+            g_assert_true(lat_tb_key_set_contains(&keys, 0x100, 3) == exact);
         } else {
             g_assert_null(keys.keys);
         }
@@ -421,7 +432,8 @@ int main(int argc, char **argv)
     char error[256] = {0};
     char *directory = g_dir_make_tmp("latc-coverage-XXXXXX", NULL);
     g_assert_nonnull(directory);
-    test_single_module(directory);
+    test_single_module(directory, false);
+    test_single_module(directory, true);
     char *old = g_build_filename(directory, "old.so", NULL);
     char *next = g_build_filename(directory, "next.so", NULL);
     LatAotTbV2 tbs[] = {{.guest_rva = 0x100, .flags = 3},

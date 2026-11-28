@@ -178,7 +178,8 @@ static void test_two_file_recovery(void)
     gsize size;
     LatAotTbV2 actual[] = {tb, {.guest_rva = 0x410, .host_offset = 4,
                                 .host_size = 4, .flags = 3}};
-    g_autofree char *data = single_module_data(module, &size, actual, G_N_ELEMENTS(actual));
+    g_autofree char *data = single_module_data(module, &size, actual,
+                                               G_N_ELEMENTS(actual), 1);
     LatAotNoteV2 *note = (void *)(data + LAT_AOT_TEST_NOTE_OFFSET + 16);
     memcpy(note->source_sha256, digest, 32);
     expected_codegen_id(note->codegen_id);

@@ -16,6 +16,7 @@
 #include "qapi/qmp/qjson.h"
 #include "qapi/qmp/qlist.h"
 #include <sys/auxv.h>
+#include "larchintrin.h"
 #include "translate.h"
 #include "lsenv.h"
 
@@ -26,6 +27,7 @@ static uint8_t native_replay_digest[32];
 static GBytes *native_replay_bytes;
 static bool single_export_verified;
 static uint8_t single_export_digest[32];
+static bool startup_config_sealed;
 
 void latx_single_generation_set_export_digest(const uint8_t digest[32])
 {
@@ -97,15 +99,17 @@ static const LatTranslationConfig *translation_config_template(void)
     return &capture_template;
 }
 
-static inline __attribute__((always_inline)) bool translation_config_values(
-    CPUX86State *env, uint32_t cflags, int64_t *out, const int64_t *expected)
-{
-    /* Export parsed integers, never raw environment text or its provenance. */
+/* Export parsed integers, never raw environment text or its provenance. */
 #define VALUE(id, value) do {                                           \
     int64_t actual = (int64_t)(value);                                  \
     if (out) out[LAT_CONFIG_##id] = actual;                              \
     else if (expected[LAT_CONFIG_##id] != actual) return false;         \
 } while (0)
+
+/* These values have no writers after linux-user seals its startup options. */
+static inline __attribute__((always_inline)) bool startup_config_values(
+    int64_t *out, const int64_t *expected)
+{
     VALUE(ANONYM, option_anonym);
     VALUE(AVX512_SUPPORTED, LATC_TRANSLATOR_AVX512_SUPPORTED);
 #ifdef CONFIG_LATX_AVX_OPT
@@ -126,9 +130,7 @@ static inline __attribute__((always_inline)) bool translation_config_values(
     VALUE(FLAG_REDUCTION, 0);
 #endif
     VALUE(FPUTAG, option_fputag);
-    VALUE(HOST_ATOMIC, !!have_am());
     VALUE(HOST_HWCAP, qemu_getauxval(AT_HWCAP));
-    VALUE(HOST_SCQ, !!have_scq());
     VALUE(IMM_COMPLEX, option_imm_complex);
     VALUE(IMM_PRECACHE, option_imm_precache);
     VALUE(IMM_REG, option_imm_reg);
@@ -139,20 +141,16 @@ static inline __attribute__((always_inline)) bool translation_config_values(
     VALUE(INSTPTN, 0);
 #endif
     VALUE(JR_RA, option_jr_ra);
-    VALUE(JR_RA_STACK, option_jr_ra_stack);
     VALUE(LATIVE, option_lative);
     VALUE(LEGACY_AOT, option_aot);
     VALUE(MEM_TEST, option_mem_test);
     VALUE(MINKE_16K_PAGE_CHECK, option_minke_16k_page_check);
     VALUE(MONITOR_SHARED_MEM, option_monitor_shared_mem);
-    VALUE(PARALLEL, !!(cflags & CF_PARALLEL));
     VALUE(ROUNDING_OPT, option_set_rounding_opt);
     VALUE(SAVE_XMM, option_save_xmm);
-    VALUE(SMC_OPT, option_smc_opt);
     VALUE(SMC_RELOAD, option_smc_reload);
     VALUE(SOFTFPU, option_softfpu);
     VALUE(SOFTFPU_FAST, option_softfpu_fast);
-    VALUE(SPLIT_TB, option_split_tb);
 #ifdef CONFIG_LATX_TU
     VALUE(TU_BUILD, 1);
 #else
@@ -160,20 +158,42 @@ static inline __attribute__((always_inline)) bool translation_config_values(
 #endif
     VALUE(TUNNEL_LIB, option_tunnel_lib);
     VALUE(VPAES, option_vpaes);
+    return true;
+}
+#undef VALUE
+
+#define VALUE(id, value) do {                                           \
+    int64_t actual = (int64_t)(value);                                  \
+    if (out) out[LAT_CONFIG_##id] = actual;                              \
+    else mismatch |= (uint64_t)expected[LAT_CONFIG_##id] ^ actual;       \
+} while (0)
+static inline __attribute__((always_inline)) bool dispatch_config_values(
+    CPUX86State *env, uint32_t cflags, int64_t *out, const int64_t *expected)
+{
+    uint64_t mismatch = 0;
+    const unsigned int am = (1u << 28) | (1u << 27) | (1u << 22);
+    unsigned int cpucfg2 = __cpucfg(2);
+    VALUE(HOST_ATOMIC, (cpucfg2 & am) == am);
+    VALUE(HOST_SCQ, !!(cpucfg2 & (1u << 30)));
+    VALUE(JR_RA_STACK, option_jr_ra_stack);
+    VALUE(PARALLEL, !!(cflags & CF_PARALLEL));
+    VALUE(SMC_OPT, option_smc_opt);
+    VALUE(SPLIT_TB, option_split_tb);
     VALUE(X86_CPUID_LEVEL, env->cpuid_level);
     VALUE(X86_CPUID_LEVEL_FUNC7, env->cpuid_level_func7);
     VALUE(X86_CPUID_VERSION, env->cpuid_version);
     VALUE(X86_CPUID_XLEVEL, env->cpuid_xlevel);
     VALUE(X86_CPUID_XLEVEL2, env->cpuid_xlevel2);
-#undef VALUE
-    return true;
+    return mismatch == 0;
 }
+#undef VALUE
 
 void latx_translation_config_capture(CPUX86State *env, uint32_t cflags,
                                     LatTranslationConfig *output)
 {
     *output = *translation_config_template();
-    translation_config_values(env, cflags, output->values, NULL);
+    startup_config_values(output->values, NULL);
+    dispatch_config_values(env, cflags, output->values, NULL);
     memcpy(output->features, env->features, sizeof(env->features));
 }
 
@@ -189,10 +209,22 @@ bool latx_translation_config_decode_live(const void *encoded, size_t size,
         decoded->native_replay_domain == base->native_replay_domain;
 }
 
-bool latx_translation_config_matches_live(CPUX86State *env, uint32_t cflags,
-                                          const LatTranslationConfig *decoded)
+void latx_translation_config_seal_startup(void)
 {
-    return translation_config_values(env, cflags, NULL, decoded->values) &&
+    startup_config_sealed = true;
+}
+
+bool latx_translation_config_matches_startup(const LatTranslationConfig *decoded)
+{
+    return startup_config_sealed && startup_config_values(NULL, decoded->values);
+}
+
+bool latx_translation_config_matches_live(CPUX86State *env, uint32_t cflags,
+                                          const LatTranslationConfig *decoded,
+                                          bool startup_matched)
+{
+    return (startup_matched || startup_config_values(NULL, decoded->values)) &&
+        dispatch_config_values(env, cflags, NULL, decoded->values) &&
         !memcmp(env->features, decoded->features, sizeof(env->features));
 }
 
@@ -294,6 +326,10 @@ GString *latx_translation_config_json(const LatTranslationConfig *snapshot)
 int latx_translation_config_apply(const LatTranslationConfig *config,
                                  char *error, size_t error_size)
 {
+    if (startup_config_sealed) {
+        snprintf(error, error_size, "translation configuration is sealed");
+        return -1;
+    }
     /* Validate all assignable values before changing any option. */
 #define CHECK(id, variable) \
     if (config->values[LAT_CONFIG_##id] < INT_MIN || \

@@ -1,17 +1,122 @@
 #include "module-loader.h"
 
+#include <assert.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+#ifdef LAT_AOT_PC_MAP_HAS_LSX
+#include <sys/auxv.h>
+#include "pc-map-lsx.h"
+
+static void test_compact_pc_map_lsx(void)
+{
+    if (!(getauxval(AT_HWCAP) & (1UL << 4))) {
+        return;
+    }
+    _Alignas(16) const LatAotPcMapCompactV1 valid[] = {
+        {UINT64_C(0x8000000000000000), 10, 5, -8},
+        {7, 15, 3, 0},
+        {UINT64_MAX, 20, 10, 24},
+        {12, UINT32_MAX, 20, 0},
+    };
+    const uint64_t limit = (uint64_t)UINT32_MAX + 20;
+    uint64_t prior = 10;
+    LatAotRvaBoundsV2 rvas = {UINT64_MAX, 0};
+    assert(lat_aot_compact_pc_map_lsx(valid, 2, limit, &prior, &rvas));
+    assert(rvas.first == 7 && rvas.last == valid[0].guest_rva && prior == 18);
+    assert(lat_aot_compact_pc_map_lsx(valid + 2, 2, limit, &prior, &rvas));
+    assert(rvas.first == 7 && rvas.last == UINT64_MAX && prior == limit);
+    assert(!lat_aot_compact_pc_map_lsx(valid + 2, 2, limit, &prior, &rvas));
+    assert(prior == limit && rvas.first == 7 && rvas.last == UINT64_MAX);
+
+    for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); ++i) {
+        for (int rule = 0; rule < 4; ++rule) {
+            _Alignas(16) LatAotPcMapCompactV1 bad[4];
+            memcpy(bad, valid, sizeof(bad));
+            uint64_t text_size = limit;
+            switch (rule) {
+            case 0: bad[i].guest_rva = 0; break;
+            case 1: bad[i].host_size = 0; break;
+            case 2: bad[i].host_offset_begin = 9; break;
+            case 3: text_size = (uint64_t)bad[i].host_offset_begin +
+                                bad[i].host_size - 1; break;
+            }
+            prior = 10;
+            rvas = (LatAotRvaBoundsV2){UINT64_MAX, 0};
+            assert(!lat_aot_compact_pc_map_lsx(bad, 4, text_size, &prior,
+                                               &rvas));
+            assert(prior == 10 && rvas.first == UINT64_MAX && rvas.last == 0);
+        }
+    }
+}
+#endif
 
 static void fill(unsigned char value, unsigned char output[32])
 {
     memset(output, value, 32);
 }
 
+static void test_guest_range_coverage(const LatAotLoadedModuleV2 *loaded)
+{
+    const uint64_t bias = 0x400000;
+    LatAotGuestRangeV2 ranges[] = {
+        {bias + 0x1000, bias + 0x1800},
+        {bias + 0x3000, bias + 0x3800},
+    };
+    assert(loaded->tb_rvas[0].first == 0x1000 &&
+           loaded->tb_rvas[0].last == 0x1000);
+    assert(loaded->pc_map_rvas[0].first == 0x1000 &&
+           loaded->pc_map_rvas[0].last == 0x1000);
+    assert(lat_aot_v2_module_check_guest_ranges(loaded, bias, ranges, 1, true)
+           == LAT_AOT_GUEST_RANGES_COVERED);
+    assert(lat_aot_v2_module_check_guest_ranges(loaded, bias, ranges, 1, false)
+           == LAT_AOT_GUEST_RANGES_COVERED);
+    assert(lat_aot_v2_module_check_guest_ranges(loaded, UINT64_MAX - 0xfff,
+                                                ranges, 1, true)
+           == LAT_AOT_TB_OUTSIDE_GUEST_RANGES);
+
+    const LatAotTbV2 tbs[] = {{.guest_rva = 0x1000}, {.guest_rva = 0x3000}};
+    const LatAotPcMapV2 maps[] = {{.guest_rva = 0x3000}, {.guest_rva = 0x1000}};
+    const LatAotModuleV2 desc = {
+        .tb_begin = tbs, .tb_end = tbs + 2,
+        .pc_map_begin = maps, .pc_map_end = maps + 2,
+    };
+    const LatAotLoadedModuleV2 split = {
+        .descriptor = &desc, .tb_rvas = {{0x1000, 0x1000}, {0x3000, 0x3000}},
+        .pc_map_rvas = {{0x3000, 0x3000}, {0x1000, 0x1000}},
+    };
+    assert(lat_aot_v2_module_check_guest_ranges(&split, bias, ranges, 2, true)
+           == LAT_AOT_GUEST_RANGES_COVERED);
+    /* Both extremes are covered, but the interior PC map entry is not. */
+    LatAotPcMapV2 gap_maps[2 * LAT_AOT_RVA_BOUND_BLOCKS + 1] = {
+        {.guest_rva = 0x3000}, {.guest_rva = 0x2000}, {.guest_rva = 0x1000},
+    };
+    size_t n = sizeof(gap_maps) / sizeof(gap_maps[0]);
+    for (size_t i = 3; i < n; ++i) {
+        gap_maps[i].guest_rva = 0x1000;
+    }
+    LatAotModuleV2 gap_desc = desc;
+    gap_desc.pc_map_begin = gap_maps;
+    gap_desc.pc_map_end = gap_maps + n;
+    LatAotLoadedModuleV2 gap = split;
+    gap.descriptor = &gap_desc;
+    gap.pc_map_rvas[0] = (LatAotRvaBoundsV2){0x1000, 0x3000};
+    for (size_t i = 1; i < LAT_AOT_RVA_BOUND_BLOCKS; ++i) {
+        gap.pc_map_rvas[i] = (LatAotRvaBoundsV2){0x1000, 0x1000};
+    }
+    assert(lat_aot_v2_module_check_guest_ranges(&gap, bias, ranges, 2, true)
+           == LAT_AOT_PC_MAP_OUTSIDE_GUEST_RANGES);
+    assert(lat_aot_v2_module_check_guest_ranges(&gap, bias, ranges, 2, false)
+           == LAT_AOT_PC_MAP_OUTSIDE_GUEST_RANGES);
+}
+
 int main(int argc, char **argv)
 {
+#ifdef LAT_AOT_PC_MAP_HAS_LSX
+    test_compact_pc_map_lsx();
+#endif
     int expect_reject = argc == 3 && !strcmp(argv[1], "--expect-reject");
     int expect_pc_reject =
         argc == 3 && !strcmp(argv[1], "--expect-pc-map-reject");
@@ -72,6 +177,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "validated module backing fd was not retained\n");
         return 1;
     }
+    test_guest_range_coverage(&module);
 
     LatAotRegistryV2 registry;
     if (lat_aot_v2_registry_init(&registry)) {

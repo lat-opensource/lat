@@ -569,6 +569,18 @@ if 'CONFIG_LATX' in config_host
     'tools/latc/aot-v2/runtime',
   )
   lat_aot_runtime_map = files('tools/latc/aot-v2/runtime/runtime.map')
+  lat_aot_runtime_args = []
+  lat_aot_runtime_lsx = []
+  if host_machine.system() == 'linux' and host_machine.cpu_family() == 'loongarch64' and cc.has_argument('-mlsx')
+    lat_aot_runtime_args += ['-DLAT_AOT_PC_MAP_HAS_LSX=1']
+    lat_aot_runtime_lsx += [static_library('lat-aot-pc-map-lsx',
+      'tools/latc/aot-v2/runtime/pc-map-lsx.c',
+      include_directories: lat_aot_runtime_inc,
+      c_args: ['-mlsx'],
+      override_options: ['b_lto=false'],
+      pic: true,
+    )]
+  endif
   lat_aot_runtime = shared_library(
     'lat-aot-runtime',
     files(
@@ -580,6 +592,8 @@ if 'CONFIG_LATX' in config_host
     ),
     include_directories: lat_aot_runtime_inc,
     dependencies: [libdl, dependency('threads')],
+    c_args: lat_aot_runtime_args,
+    link_with: lat_aot_runtime_lsx,
     link_args: [
       '-Wl,-z,defs',
       '-Wl,-z,now',
@@ -605,6 +619,8 @@ if 'CONFIG_LATX' in config_host
       ),
       include_directories: lat_aot_runtime_inc,
       dependencies: [libdl, dependency('threads')],
+      c_args: lat_aot_runtime_args,
+      link_with: lat_aot_runtime_lsx,
     )
     lat_aot_runtime_dep = declare_dependency(link_with: lat_aot_runtime_static)
   endif

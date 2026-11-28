@@ -49,9 +49,12 @@ void latx_translation_config_capture(CPUX86State *env, uint32_t cflags,
                                     LatTranslationConfig *output);
 bool latx_translation_config_decode_live(const void *encoded, size_t size,
                                          LatTranslationConfig *decoded);
-/* The decoded configuration must have passed decode_live. */
+void latx_translation_config_seal_startup(void);
+bool latx_translation_config_matches_startup(const LatTranslationConfig *decoded);
+/* startup_matched requires a successful startup check on this decoded config. */
 bool latx_translation_config_matches_live(CPUX86State *env, uint32_t cflags,
-                                          const LatTranslationConfig *decoded);
+                                          const LatTranslationConfig *decoded,
+                                          bool startup_matched);
 /* Capture the audited x86-64 file AOT domain, excluding export bookkeeping. */
 bool latx_single_generation_config(CPUX86State *env, uint32_t cflags,
                                    bool exporting, LatTranslationConfig *output);

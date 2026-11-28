@@ -8,11 +8,21 @@
 #include <stddef.h>
 #include <stdint.h>
 
+typedef struct LatAotRvaBoundsV2 {
+    uint64_t first;
+    uint64_t last;
+} LatAotRvaBoundsV2;
+
+#define LAT_AOT_RVA_BOUND_BLOCKS 64
+
 typedef struct LatAotLoadedModuleV2 {
     void *dl_handle;
     int backing_fd;
     const LatAotModuleV2 *descriptor;
     LatAotNoteV2 note;
+    /* One range proof per block of the validated immutable tables. */
+    LatAotRvaBoundsV2 tb_rvas[LAT_AOT_RVA_BOUND_BLOCKS];
+    LatAotRvaBoundsV2 pc_map_rvas[LAT_AOT_RVA_BOUND_BLOCKS];
 } LatAotLoadedModuleV2;
 
 #define LAT_AOT_V2_MAX_EXEC_RANGES 16

@@ -395,8 +395,10 @@ cpu_aot_v2_exec(CPUState *cpu, const LatcAotV2Target *target, int *tb_exit)
     latc_aot_v2_release_target(cpu, (LatcAotV2Target *)target);
 
     int tbexit = ret & TB_EXIT_MASK;
-    uintptr_t return_host_pc = (ret & ~TB_EXIT_MASK) - 4;
-    TranslationBlock *rettb = tcg_tb_lookup(return_host_pc);
+    uintptr_t return_host_pc = ret & ~TB_EXIT_MASK;
+    /* A native-only exit has no JIT return address. */
+    TranslationBlock *rettb = return_host_pc ?
+        tcg_tb_lookup(return_host_pc - 4) : NULL;
     ret = tbexit;
     if (rettb) {
         uint64_t lazypc;
@@ -843,24 +845,22 @@ retry_guest_lookup:
         LatcAotV2Target *cached = cpu_aot_v2_target_cache ?
             &cpu_aot_v2_target_cache[hash] : NULL;
         if (cached && cached->guest_pc == pc &&
-            cached->cflags == cflags && cached->generation_address &&
-            cached->generation == atomic_load_explicit(
-                cached->generation_address, memory_order_acquire)) {
-            *aot_target = *cached;
+            cached->cflags == cflags && cached->generation_address) {
             if (cached->host_address) {
                 /*
-                 * Generated fast jumps update env->aot_v2_current_context
-                 * without returning here.  Revalidate the real context
-                 * instead of keeping a second C-side context value that can
-                 * go stale.
+                 * Activation acquires the instance reader and checks the
+                 * generation and the real generated-code context.
                  */
                 aot_v2 = latc_aot_v2_activate_target(cpu, cached);
                 if (aot_v2) {
+                    *aot_target = *cached;
                     aot_target->reader_held = true;
+                    lookup_target = false;
                 }
-                lookup_target = !aot_v2;
-            } else {
+            } else if (cached->generation == atomic_load_explicit(
+                           cached->generation_address, memory_order_acquire)) {
                 /* A registry generation change invalidates this miss. */
+                *aot_target = *cached;
                 if (cached->context) {
                     lookup_target = latc_aot_v2_note_cached_miss(cached);
                 } else {

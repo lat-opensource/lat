@@ -114,9 +114,9 @@ grep -Eq 'invalidated_instances=1 invalidated_exec_ranges=1 .*invalidation_prote
 run_mode unaffected
 test "$(grep -c 'discovered ELF.*module=registered' \
   "$work/unaffected.err")" -ge 2
-test "$(grep -c "module stats source=$plugin_sha .*module=registered" \
+test "$(grep -Ec "module stats pid=[0-9]+ source=$plugin_sha .*module=registered" \
   "$work/unaffected.err")" -eq 1
-test "$(grep -c "module stats source=$plugin_sha " \
+test "$(grep -Ec "module stats pid=[0-9]+ source=$plugin_sha " \
   "$work/unaffected.err")" -eq 1
 grep -Eq 'instance_live=1 instance_retired=0 instance_free=1 ' \
   "$work/unaffected.err"
