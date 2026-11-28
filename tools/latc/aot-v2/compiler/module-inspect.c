@@ -324,9 +324,12 @@ static int inspect_single_fd(
     int fd, const LatAotExpectedV2 *expected, const uint8_t module_sha256[32],
     const uint8_t config_sha256[32], uint64_t sequence,
     LatAotModuleInfoV2 *info, LatTbKeySet *published, uint8_t *actual_sha256,
-    const uint8_t *verified_sha256,
+    const uint8_t *verified_sha256, LatAotVerifiedTbRangeV2 *verified_tb,
     char *error, size_t error_size)
 {
+    if (verified_tb) {
+        *verified_tb = (LatAotVerifiedTbRangeV2){0};
+    }
     if (!expected || (!module_sha256 && !actual_sha256) || !config_sha256 ||
         !sequence || !info) {
         return fail(error, error_size, "invalid single-generation module arguments");
@@ -340,6 +343,7 @@ static int inspect_single_fd(
         return -1;
     }
     int result = -1;
+    bool preverified = verified_sha256 != NULL;
     const unsigned char *file = (const void *)g_mapped_file_get_contents(actual.mapping);
     size_t size = g_mapped_file_get_length(actual.mapping);
     if (memcmp(info->note.source_sha256, expected->source_sha256, 32) ||
@@ -450,6 +454,15 @@ export_request:
         }
     }
     if (actual_sha256) memcpy(actual_sha256, verified_sha256, sizeof(digest));
+    if (verified_tb && preverified && keys.record_count == actual.count) {
+        *verified_tb = (LatAotVerifiedTbRangeV2) {
+            .file_offset = actual.records - file,
+            .size = actual.count * (actual.compact ?
+                sizeof(LatAotTbCompactV1) : sizeof(LatAotTbV2)),
+            .text_size = info->text_size,
+            .module_flags = info->note.module_flags,
+        };
+    }
     result = 0;
 out:
     g_mapped_file_unref(actual.mapping);
@@ -462,18 +475,18 @@ int lat_aot_v2_module_inspect_single_fd(
     LatAotModuleInfoV2 *info, LatTbKeySet *published, char *error, size_t error_size)
 {
     return inspect_single_fd(fd, expected, module_sha256, config_sha256, sequence,
-                             info, published, NULL, NULL, error, error_size);
+                             info, published, NULL, NULL, NULL, error, error_size);
 }
 
 int lat_aot_v2_module_inspect_single_preverified_fd(
     int fd, const LatAotExpectedV2 *expected, const uint8_t module_sha256[32],
     const uint8_t verified_sha256[32], const uint8_t config_sha256[32],
     uint64_t sequence, LatAotModuleInfoV2 *info, LatTbKeySet *published,
-    char *error, size_t error_size)
+    LatAotVerifiedTbRangeV2 *verified_tb, char *error, size_t error_size)
 {
     return inspect_single_fd(fd, expected, module_sha256, config_sha256, sequence,
                              info, published, NULL, verified_sha256,
-                             error, error_size);
+                             verified_tb, error, error_size);
 }
 
 int lat_aot_v2_module_inspect_single_candidate_fd(
@@ -483,7 +496,7 @@ int lat_aot_v2_module_inspect_single_candidate_fd(
 {
     return inspect_single_fd(fd, expected, NULL, config_sha256, sequence,
                              info, published, module_sha256, NULL,
-                             error, error_size);
+                             NULL, error, error_size);
 }
 
 int lat_aot_v2_module_read_tbset_file(

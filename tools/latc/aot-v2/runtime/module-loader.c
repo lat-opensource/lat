@@ -61,8 +61,97 @@ static uint64_t table_rva(const void *table, size_t stride, size_t i)
     return rva;
 }
 
+static bool verified_tb_matches_mapping(const LatAotVerifiedTbRangeV2 *verified,
+                                        const Elf64_Phdr *phdrs, size_t phnum,
+                                        uintptr_t base, uintptr_t begin,
+                                        uintptr_t end, uint64_t text_size,
+                                        uint64_t module_flags)
+{
+    if (!verified || !verified->size || begin < base || end <= begin ||
+        end - begin != verified->size || text_size != verified->text_size ||
+        module_flags != verified->module_flags) {
+        return false;
+    }
+    long pagesize = sysconf(_SC_PAGESIZE);
+    if (pagesize <= 0 || (pagesize & (pagesize - 1))) {
+        return false;
+    }
+    uint64_t mask = pagesize - 1;
+    if (base & mask) {
+        return false;
+    }
+    uint64_t vaddr = begin - base;
+    uint64_t first_page = vaddr & ~mask;
+    uint64_t page_last_byte = (end - base - 1) | mask;
+    bool header_at_base = false;
+    bool matched = false;
+    for (size_t i = 0; i < phnum; ++i) {
+        const Elf64_Phdr *load = &phdrs[i];
+        if (load->p_type != PT_LOAD || !load->p_memsz) {
+            continue;
+        }
+        if (!load->p_vaddr && !load->p_offset &&
+            load->p_filesz >= sizeof(Elf64_Ehdr)) {
+            header_at_base = true;
+        }
+        if (load->p_memsz > UINT64_MAX - load->p_vaddr) {
+            return false;
+        }
+        if (load->p_vaddr > page_last_byte ||
+            load->p_vaddr + load->p_memsz <= first_page) {
+            continue;
+        }
+        /* The validated ELF cannot relocate these bytes: no other segment
+         * overlaps the pages, and this segment is file-backed and read-only.
+         */
+        if (matched || (load->p_flags & (PF_R | PF_W)) != PF_R ||
+            ((load->p_vaddr ^ load->p_offset) & mask) || vaddr < load->p_vaddr) {
+            return false;
+        }
+        uint64_t delta = vaddr - load->p_vaddr;
+        if (delta > load->p_filesz || verified->size > load->p_filesz - delta ||
+            verified->file_offset < load->p_offset ||
+            verified->file_offset - load->p_offset != delta) {
+            return false;
+        }
+        matched = true;
+    }
+    return matched && header_at_base;
+}
+
+static int validate_tb_table(uintptr_t tb_begin, size_t tb_count,
+                             size_t tb_entry_size, bool compact,
+                             uint64_t text_size, char *error, size_t error_size)
+{
+    uint64_t previous_rva = 0;
+    for (size_t i = 0; i < tb_count; ++i) {
+        LatAotTbV2 tb;
+        if (compact) {
+            const LatAotTbCompactV1 *record = (const void *)tb_begin;
+            tb = (LatAotTbV2) {
+                .guest_rva = record[i].guest_rva,
+                .host_offset = record[i].host_offset,
+                .host_size = record[i].host_size,
+                .flags = record[i].flags,
+            };
+        } else {
+            memcpy(&tb, (const void *)(tb_begin + i * tb_entry_size), sizeof(tb));
+        }
+        if (!tb.host_size || tb.host_offset >= text_size ||
+            tb.host_size > text_size - tb.host_offset ||
+            tb.flags != (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL) ||
+            (i && tb.guest_rva <= previous_rva)) {
+            return fail(error, error_size,
+                        "AOT TB entry %zu is invalid or unordered", i);
+        }
+        previous_rva = tb.guest_rva;
+    }
+    return 0;
+}
+
 static int descriptor_matches_note(const LatAotModuleV2 *descriptor,
                                    const LatAotNoteV2 *note,
+                                   const LatAotVerifiedTbRangeV2 *verified_tb,
                                    LatAotLoadedModuleV2 *module,
                                    char *error, size_t error_size)
 {
@@ -151,34 +240,12 @@ static int descriptor_matches_note(const LatAotModuleV2 *descriptor,
     }
     uint64_t text_size = text_end - text_begin;
     size_t tb_count = (tb_end - tb_begin) / tb_entry_size;
-    uint64_t previous_guest_rva = 0;
-    uint32_t previous_tb_flags = 0;
-    for (size_t i = 0; i < tb_count; i++) {
-        LatAotTbV2 tb;
-        if (compact_tb_table) {
-            const LatAotTbCompactV1 *compact =
-                (const LatAotTbCompactV1 *)tb_begin;
-            tb = (LatAotTbV2) {
-                .guest_rva = compact[i].guest_rva,
-                .host_offset = compact[i].host_offset,
-                .host_size = compact[i].host_size,
-                .flags = compact[i].flags,
-            };
-        } else {
-            memcpy(&tb, (const void *)(tb_begin + i * tb_entry_size),
-                   sizeof(tb));
-        }
-        if (!tb.host_size || tb.host_offset >= text_size ||
-            tb.host_size > text_size - tb.host_offset ||
-            tb.flags != (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL) ||
-            (i && (tb.guest_rva < previous_guest_rva ||
-                   (tb.guest_rva == previous_guest_rva &&
-                    tb.flags <= previous_tb_flags)))) {
-            return fail(error, error_size,
-                        "AOT TB entry %zu is invalid or unordered", i);
-        }
-        previous_guest_rva = tb.guest_rva;
-        previous_tb_flags = tb.flags;
+    if (!verified_tb_matches_mapping(verified_tb, phdrs, header->e_phnum,
+                                     (uintptr_t)base, tb_begin, tb_end,
+                                     text_size, descriptor->module_flags) &&
+        validate_tb_table(tb_begin, tb_count, tb_entry_size, compact_tb_table,
+                          text_size, error, error_size)) {
+        return -1;
     }
     /* The validated TB table is sorted by guest RVA. */
     size_t tb_block_size = rva_block_size(tb_count);
@@ -359,9 +426,10 @@ LatAotModuleGuestCoverageV2 lat_aot_v2_module_check_guest_ranges(
     return LAT_AOT_GUEST_RANGES_COVERED;
 }
 
-int lat_aot_v2_module_open_fd(int fd, const LatAotExpectedV2 *expected,
-                             LatAotLoadedModuleV2 *module,
-                             char *error, size_t error_size)
+int lat_aot_v2_module_open_verified_tb_fd(
+    int fd, const LatAotExpectedV2 *expected,
+    const LatAotVerifiedTbRangeV2 *verified_tb, LatAotLoadedModuleV2 *module,
+    char *error, size_t error_size)
 {
     if (fd < 0 || !expected || !module) {
         if (fd >= 0) close(fd);
@@ -395,8 +463,8 @@ int lat_aot_v2_module_open_fd(int fd, const LatAotExpectedV2 *expected,
     const LatAotModuleV2 *descriptor =
         dlsym(handle, LAT_AOT_V2_DESCRIPTOR_SYMBOL);
     dl_error = dlerror();
-    if (dl_error || descriptor_matches_note(descriptor, &note, module,
-                                            error, error_size)) {
+    if (dl_error || descriptor_matches_note(descriptor, &note, verified_tb,
+                                            module, error, error_size)) {
         if (dl_error) {
             fail(error, error_size, "cannot resolve AOT descriptor: %s",
                  dl_error);
@@ -410,6 +478,14 @@ int lat_aot_v2_module_open_fd(int fd, const LatAotExpectedV2 *expected,
     module->descriptor = descriptor;
     module->note = note;
     return 0;
+}
+
+int lat_aot_v2_module_open_fd(int fd, const LatAotExpectedV2 *expected,
+                             LatAotLoadedModuleV2 *module,
+                             char *error, size_t error_size)
+{
+    return lat_aot_v2_module_open_verified_tb_fd(fd, expected, NULL, module,
+                                                error, error_size);
 }
 
 const LatAotPeConfigV2 *lat_aot_v2_module_pe_config(

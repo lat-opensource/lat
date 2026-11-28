@@ -24,12 +24,14 @@ int lat_aot_v2_module_inspect_single_fd(
     const uint8_t config_sha256[32], uint64_t sequence,
     LatAotModuleInfoV2 *info, LatTbKeySet *published,
     char *error, size_t error_size);
-/* Experimental caller attests the supplied digest belongs to this pinned fd. */
+/* The caller attests the supplied digest belongs to this pinned fd. Only
+ * a successful exact request check on this path returns a verified TB range.
+ */
 int lat_aot_v2_module_inspect_single_preverified_fd(
     int fd, const LatAotExpectedV2 *expected, const uint8_t module_sha256[32],
     const uint8_t verified_sha256[32], const uint8_t config_sha256[32],
     uint64_t sequence, LatAotModuleInfoV2 *info, LatTbKeySet *published,
-    char *error, size_t error_size);
+    LatAotVerifiedTbRangeV2 *verified_tb, char *error, size_t error_size);
 /* The writer obtains the digest from the same pinned, validated module. */
 int lat_aot_v2_module_inspect_single_candidate_fd(
     int fd, const LatAotExpectedV2 *expected, const uint8_t config_sha256[32],

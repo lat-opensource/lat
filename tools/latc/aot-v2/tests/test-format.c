@@ -214,13 +214,21 @@ int main(void)
 {
     _Alignas(Elf64_Ehdr) unsigned char file[FILE_SIZE];
     build_elf(file);
-    char path[] = "/tmp/lat-aot-v2-format.XXXXXX";
+    const char *tmp = getenv("TMPDIR");
+    char *path;
+    if (asprintf(&path, "%s/lat-aot-v2-format.XXXXXX",
+                 tmp && *tmp ? tmp : "/tmp") < 0) {
+        perror("allocate temporary path");
+        return 1;
+    }
     int fd = mkstemp(path);
     if (fd < 0) {
         perror("mkstemp");
+        free(path);
         return 1;
     }
     unlink(path);
+    free(path);
     LatAotExpectedV2 expected = {
         .available_features = LAT_AOT_V2_REQUIRED_BASE_FEATURES,
     };
@@ -233,6 +241,19 @@ int main(void)
                                        sizeof(memory_error))) {
         fprintf(stderr, "valid memory ELF: %s\n", memory_error);
         return 1;
+    }
+    {
+        Elf64_Dyn *dynamic = (void *)(file + DYNAMIC_OFFSET);
+        /* Test the ELF ABI bit values with either source of <elf.h>. */
+        dynamic[3] = (Elf64_Dyn){.d_tag = DT_FLAGS, .d_un.d_val = 0x04};
+        if (expect_memory_result(file, &expected, 0, "text relocation flag")) {
+            return 1;
+        }
+        dynamic[3].d_un.d_val = 0x08;
+        if (expect_memory_result(file, &expected, 1, "ordinary dynamic flag")) {
+            return 1;
+        }
+        dynamic[3] = (Elf64_Dyn){.d_tag = DT_NULL};
     }
     {
         Elf64_Ehdr *test_header = (void *)file;

@@ -23,6 +23,9 @@
 #ifndef STV_HIDDEN
 #define STV_HIDDEN 2
 #endif
+#ifndef DF_TEXTREL
+#define DF_TEXTREL 0x00000004
+#endif
 #ifndef R_LARCH_RELATIVE
 #define R_LARCH_RELATIVE 3
 #endif
@@ -299,6 +302,12 @@ static int validate_dynamic(const unsigned char *file, size_t file_size,
         case DT_TEXTREL:
             return reject(error, error_size,
                           "constructors, destructors, or text relocations are not allowed");
+        case DT_FLAGS:
+            if (entry->d_un.d_val & DF_TEXTREL) {
+                return reject(error, error_size,
+                              "AOT text relocations are not allowed");
+            }
+            break;
 #ifdef DT_RPATH
         case DT_RPATH:
 #endif

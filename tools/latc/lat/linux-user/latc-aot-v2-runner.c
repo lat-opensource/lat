@@ -5004,6 +5004,7 @@ static int load_single_module(const char *cache, const uint8_t source_sha256[32]
     memcpy(expected.source_sha256, source_sha256, sizeof(expected.source_sha256));
     digest_bytes(LATC_BUILD_ID, strlen(LATC_BUILD_ID), expected.codegen_id);
     LatAotModuleInfoV2 metadata;
+    LatAotVerifiedTbRangeV2 tb_range = {0};
     struct stat module_before;
     uint8_t cached_digest[32];
     bool identity_hit = trusted_cache_identities &&
@@ -5013,7 +5014,7 @@ static int load_single_module(const char *cache, const uint8_t source_sha256[32]
     if (identity_hit) {
         result = lat_aot_v2_module_inspect_single_preverified_fd(fd, &expected,
             current.module_sha256, cached_digest, current.config_sha256,
-            current.sequence, &metadata, NULL, error, error_size);
+            current.sequence, &metadata, NULL, &tb_range, error, error_size);
     } else {
         result = lat_aot_v2_module_inspect_single_fd(fd, &expected,
             current.module_sha256, current.config_sha256, current.sequence,
@@ -5034,9 +5035,24 @@ static int load_single_module(const char *cache, const uint8_t source_sha256[32]
         }
     }
     LatAotV2RuntimeModule *module = g_new0(LatAotV2RuntimeModule, 1);
-    if (lat_aot_v2_module_open_fd(fd, &expected, &module->loaded, error, error_size)) {
+    const LatAotVerifiedTbRangeV2 *verified_tb =
+        identity_hit && tb_range.size ? &tb_range : NULL;
+    if (lat_aot_v2_module_open_verified_tb_fd(fd, &expected, verified_tb,
+            &module->loaded, error, error_size)) {
         g_free(module);
         return -1;
+    }
+    if (verified_tb) {
+        struct stat loaded_stat;
+        if (fstat(fd, &loaded_stat) ||
+            !lat_guest_pe_same_file_v2(&module_before, &loaded_stat)) {
+            dlclose(module->loaded.dl_handle);
+            close(fd);
+            g_free(module);
+            snprintf(error, error_size, "preverified native module changed during load");
+            errno = ESTALE;
+            return -1;
+        }
     }
     if (pe_image) {
         module->pe_config = prepare_pe_config(module);

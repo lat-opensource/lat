@@ -186,9 +186,16 @@ static void test_single_module(const char *directory, bool exact)
         lat_tb_key_set_destroy(&keys);
         g_assert_cmpint(lat_aot_v2_module_inspect_single_fd(
             fd, &expected, digest, config, 23, &info, NULL, error, sizeof(error)), ==, result);
+        LatAotVerifiedTbRangeV2 tb_range = {.size = UINT64_MAX};
         g_assert_cmpint(lat_aot_v2_module_inspect_single_preverified_fd(
-            fd, &expected, digest, verified, config, 23, &info, NULL, error,
-            sizeof(error)), ==, result);
+            fd, &expected, digest, verified, config, 23, &info, NULL,
+            &tb_range, error, sizeof(error)), ==, result);
+        g_assert_cmpuint(tb_range.size, ==, i == 0 && exact ? sizeof(tbs) : 0);
+        if (tb_range.size) {
+            g_assert_cmpuint(tb_range.file_offset, ==, 0xc00);
+            g_assert_cmpuint(tb_range.text_size, ==, info.text_size);
+            g_assert_cmpuint(tb_range.module_flags, ==, info.note.module_flags);
+        }
         close(fd);
     }
 }

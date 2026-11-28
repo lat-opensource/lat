@@ -90,6 +90,14 @@ typedef struct LatAotTbCompactV1 {
     uint16_t flags;
 } LatAotTbCompactV1;
 
+/* An exact request scan also checks every TB against this text size. */
+typedef struct LatAotVerifiedTbRangeV2 {
+    uint64_t file_offset;
+    uint64_t size;
+    uint64_t text_size;
+    uint64_t module_flags;
+} LatAotVerifiedTbRangeV2;
+
 typedef struct LatAotPcMapV2 {
     uint64_t guest_rva;
     uint64_t host_offset_begin;

@@ -24,6 +24,13 @@ int lat_aot_v2_module_open(const char *path,
 int lat_aot_v2_module_open_fd(int fd, const LatAotExpectedV2 *expected,
                              LatAotLoadedModuleV2 *module,
                              char *error, size_t error_size);
+/* As above, with an exact TB validation on this same pinned, immutable fd.
+ * A descriptor not backed by this exact byte range is scanned normally.
+ */
+int lat_aot_v2_module_open_verified_tb_fd(
+    int fd, const LatAotExpectedV2 *expected,
+    const LatAotVerifiedTbRangeV2 *verified_tb, LatAotLoadedModuleV2 *module,
+    char *error, size_t error_size);
 
 const LatAotPeConfigV2 *lat_aot_v2_module_pe_config(
     const LatAotLoadedModuleV2 *module);
