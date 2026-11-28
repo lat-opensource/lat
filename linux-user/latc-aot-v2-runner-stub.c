@@ -208,10 +208,16 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
     return false;
 }
 
-void latc_aot_v2_release_target(CPUState *cpu, LatcAotV2Target *target)
+void latc_aot_v2_release_target(CPUState *cpu, LatcAotV2Target *target,
+                                bool normal_native_return)
 {
     (void)cpu;
     (void)target;
+    (void)normal_native_return;
+}
+
+void latc_aot_v2_drop_idle_reader(void)
+{
 }
 
 void latc_aot_v2_release_current_execution(CPUState *cpu)

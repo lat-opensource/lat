@@ -118,7 +118,9 @@ void latc_aot_v2_trace_generated_file_tb(target_ulong guest_pc,
 void latc_aot_v2_trace_jit_generated(target_ulong guest_pc, uint32_t cflags);
 bool latc_aot_v2_activate_target(CPUState *cpu,
                                  const LatcAotV2Target *target);
-void latc_aot_v2_release_target(CPUState *cpu, LatcAotV2Target *target);
+void latc_aot_v2_release_target(CPUState *cpu, LatcAotV2Target *target,
+                                bool normal_native_return);
+void latc_aot_v2_drop_idle_reader(void);
 void latc_aot_v2_release_current_execution(CPUState *cpu);
 bool latc_aot_v2_contains_host_pc(uintptr_t host_pc);
 bool latc_aot_v2_diagnose_host_pc(CPUState *cpu, uintptr_t host_pc,

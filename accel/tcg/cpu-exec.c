@@ -402,10 +402,11 @@ cpu_aot_v2_exec(CPUState *cpu, const LatcAotV2Target *target, int *tb_exit)
     env->fpu_clobber = false;
     ret = tcg_qemu_tb_exec(env, target->host_address);
     latc_aot_v2_drain_signal_recovery(cpu);
-    latc_aot_v2_release_target(cpu, (LatcAotV2Target *)target);
 
     int tbexit = ret & TB_EXIT_MASK;
     uintptr_t return_host_pc = ret & ~TB_EXIT_MASK;
+    latc_aot_v2_release_target(cpu, (LatcAotV2Target *)target,
+                               !return_host_pc && tbexit <= TB_EXIT_IDX1);
     /* A native-only exit has no JIT return address. */
     TranslationBlock *rettb = return_host_pc ?
         tcg_tb_lookup(return_host_pc - 4) : NULL;
@@ -888,6 +889,7 @@ retry_guest_lookup:
             } else if (cached->generation == atomic_load_explicit(
                            cached->generation_address, memory_order_acquire)) {
                 /* A registry generation change invalidates this miss. */
+                latc_aot_v2_drop_idle_reader();
                 *aot_target = *cached;
                 if (cached->context) {
                     lookup_target = latc_aot_v2_note_cached_miss(cached);
