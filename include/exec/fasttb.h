@@ -39,4 +39,9 @@ void latx_aot_v2_fast_jmp_cache_add(CPUState *cs, int h,
                                     uint64_t guest_slot_count);
 void latx_aot_v2_fast_jmp_cache_set_context(CPUState *cs,
                                             const void *context);
+void latx_aot_v2_fast_jmp_cache_install_slots(CPUState *cs, const void *owner,
+                                             uint64_t generation,
+                                             const uint64_t *slots_end,
+                                             uint64_t count);
+void latx_aot_v2_fast_jmp_cache_forget_slots(CPUState *cs);
 #endif

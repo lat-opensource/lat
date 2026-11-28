@@ -551,7 +551,20 @@ typedef struct LatxFastJmpCache {
     LatxAotV2FastTB aot_v2_entries[TB_JMP_CACHE_SIZE];
     uint64_t aot_v2_guest_slots[LAT_AOT_V2_CONTEXT_GUEST_SLOT_LIMIT];
     FastTB entries[TB_JMP_CACHE_SIZE];
+    const void *aot_v2_guest_slots_owner;
+    uint64_t aot_v2_guest_slots_generation;
 } LatxFastJmpCache;
+
+_Static_assert(offsetof(LatxFastJmpCache, entries) ==
+               offsetof(LatxFastJmpCache, aot_v2_guest_slots) +
+               sizeof_field(LatxFastJmpCache, aot_v2_guest_slots),
+               "AOT guest slots must immediately precede the ordinary cache");
+
+static LatxFastJmpCache *latx_fast_jmp_cache_from_entries(void *ptr)
+{
+    FastTB (*entries)[TB_JMP_CACHE_SIZE] = ptr;
+    return container_of(entries, LatxFastJmpCache, entries);
+}
 
 static void latx_fast_jmp_cache_free(LatxFastJmpCache *cache)
 {
@@ -560,15 +573,11 @@ static void latx_fast_jmp_cache_free(LatxFastJmpCache *cache)
 
 void latx_fast_jmp_cache_free_rcu(void *ptr)
 {
-    FastTB (*entries)[TB_JMP_CACHE_SIZE];
-    LatxFastJmpCache *cache;
-
     if (ptr == NULL) {
         return;
     }
 
-    entries = ptr;
-    cache = container_of(entries, LatxFastJmpCache, entries);
+    LatxFastJmpCache *cache = latx_fast_jmp_cache_from_entries(ptr);
     call_rcu(cache, latx_fast_jmp_cache_free, rcu);
 }
 
@@ -638,6 +647,43 @@ void latx_aot_v2_fast_jmp_cache_set_context(CPUState *cs,
 {
     CPUX86State *env = cs->env_ptr;
     qatomic_set(&env->aot_v2_current_context, context);
+}
+
+void latx_aot_v2_fast_jmp_cache_install_slots(CPUState *cs, const void *owner,
+                                             uint64_t generation,
+                                             const uint64_t *slots_end,
+                                             uint64_t count)
+{
+    if (!count) {
+        return;
+    }
+    CPUX86State *env = cs->env_ptr;
+    LatxFastJmpCache *cache = latx_fast_jmp_cache_from_entries(
+        env->tb_jmp_cache_ptr);
+    /* The caller holds the instance reader. The slots and this record belong
+     * to this CPU; releasing the reader only clears the execution context.
+     */
+    if (cache->aot_v2_guest_slots_owner == owner &&
+        cache->aot_v2_guest_slots_generation == generation) {
+        return;
+    }
+    uint64_t *slots = env->tb_jmp_cache_ptr;
+    if (count == 1) {
+        slots[-1] = slots_end[-1];
+    } else {
+        memcpy(slots - count, slots_end - count, count * sizeof(*slots));
+    }
+    cache->aot_v2_guest_slots_owner = owner;
+    cache->aot_v2_guest_slots_generation = generation;
+}
+
+void latx_aot_v2_fast_jmp_cache_forget_slots(CPUState *cs)
+{
+    CPUX86State *env = cs->env_ptr;
+    if (env->tb_jmp_cache_ptr) {
+        latx_fast_jmp_cache_from_entries(env->tb_jmp_cache_ptr)
+            ->aot_v2_guest_slots_owner = NULL;
+    }
 }
 
 bool latx_fast_jmp_cache_init(void *env)

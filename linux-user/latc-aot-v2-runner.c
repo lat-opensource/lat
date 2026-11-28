@@ -1471,6 +1471,7 @@ void latc_aot_v2_fork_end(CPUState *cpu, bool child)
 #ifdef CONFIG_LATX_FAST_JMPCACHE
     if (cpu) {
         latx_aot_v2_fast_jmp_cache_set_context(cpu, NULL);
+        latx_aot_v2_fast_jmp_cache_forget_slots(cpu);
         ((CPUArchState *)cpu->env_ptr)->aot_v2_coverage_probe = NULL;
         latx_fast_jmp_cache_clear_all(cpu);
     }
@@ -6442,6 +6443,21 @@ resume:
     return true;
 }
 
+static int prepare_explicit_module_slots(const LatAotModuleV2 *descriptor,
+                                          uint64_t guest_base,
+                                          CPUArchState *env)
+{
+    if (descriptor->module_flags & (LAT_AOT_MODULE_TWO_LEVEL_GUEST_SLOTS |
+                                    LAT_AOT_MODULE_THREE_LEVEL_GUEST_SLOTS)) {
+        return 0;
+    }
+#ifdef CONFIG_LATX_FAST_JMPCACHE
+    latx_aot_v2_fast_jmp_cache_forget_slots(env_cpu(env));
+#endif
+    return lat_aot_v2_context_apply_guest_slots(descriptor, guest_base,
+                                                env->tb_jmp_cache_ptr);
+}
+
 int latc_aot_v2_prepare(CPUArchState *env)
 {
     if (cold_path_marks) {
@@ -6539,12 +6555,8 @@ int latc_aot_v2_prepare(CPUArchState *env)
                                  exec_ranges, exec_range_count,
                                  NULL) ||
         run_lifecycle_stress(module) ||
-        (!(module->loaded.descriptor->module_flags &
-           (LAT_AOT_MODULE_TWO_LEVEL_GUEST_SLOTS |
-            LAT_AOT_MODULE_THREE_LEVEL_GUEST_SLOTS)) &&
-         lat_aot_v2_context_apply_guest_slots(
-             module->loaded.descriptor, guest_base,
-             env->tb_jmp_cache_ptr))) {
+        prepare_explicit_module_slots(module->loaded.descriptor, guest_base,
+                                      env)) {
         fprintf(stderr, "latx: cannot register AOT v2 module: %s\n",
                 strerror(errno));
         return strict ? -1 : 0;
@@ -7104,11 +7116,12 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
         }
         return false;
     }
-    const void *slot_context = aot_v2_current_instance;
 #ifdef CONFIG_LATX_FAST_JMPCACHE
-    slot_context = env->aot_v2_current_context;
-#endif
-    if (slot_context != instance) {
+    latx_aot_v2_fast_jmp_cache_install_slots(cpu, instance, target->generation,
+                                            target->guest_slots_end,
+                                            target->guest_slot_count);
+#else
+    if (aot_v2_current_instance != instance) {
         uint64_t count = target->guest_slot_count;
         uint64_t *slots = env->tb_jmp_cache_ptr;
         if (count == 1) {
@@ -7118,6 +7131,7 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
                    count * sizeof(uint64_t));
         }
     }
+#endif
     aot_v2_current_instance = instance;
     aot_v2_current_generation = target->generation;
     aot_v2_execution_instance = instance;
