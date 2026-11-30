@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -643,6 +644,214 @@ static int emit_static_tbset(const char *input, const char *output,
     return 0;
 }
 
+typedef struct EmitCfg {
+    const char *guest, *tbset, *plan, *config;
+    CfgProgram program;
+    uint8_t digest[32];
+    uint8_t config_digest[32];
+    const uint8_t *sealed_digest;
+    char error[256];
+    gint64 apply_us;
+    GThread *thread;
+    int guest_fd;
+    bool sealed_pe;
+    bool prepared;
+} EmitCfg;
+
+static gpointer prepare_emit_cfg(gpointer opaque)
+{
+    EmitCfg *cfg = opaque;
+    CfgAnalyzeOptions options = {.resolve_jump_tables = true};
+    uint8_t applied_digest[32], tbset_digest[32];
+    gint64 cfg_start = latc_cfg_timing_start();
+    const char *selection = getenv("LATC_TBSET_SELECTION");
+    bool exact = !cfg->plan && cfg->tbset && selection &&
+        (!strcmp(selection, "exact") || !strcmp(selection, "exact-static"));
+    int fd = exact && !cfg->sealed_pe ? open(cfg->guest, O_RDONLY | O_CLOEXEC) : -1;
+    bool pe = fd >= 0 && lat_pe_image_has_magic_fd_v2(fd);
+    if (fd >= 0) close(fd);
+    int result;
+    if (cfg->plan) {
+        result = latc_tbplan_load_base_cfg(cfg->guest, cfg->plan, cfg->config,
+            &cfg->program, cfg->digest, tbset_digest, cfg->error, sizeof(cfg->error));
+    } else if (cfg->sealed_pe) {
+        char source_fd[64];
+        snprintf(source_fd, sizeof(source_fd), "/proc/self/fd/%d", cfg->guest_fd);
+        result = cfg_load_exec_ranges(source_fd, &cfg->program, cfg->error, sizeof(cfg->error));
+        memcpy(cfg->digest, cfg->sealed_digest, sizeof(cfg->digest));
+    } else if (pe) {
+        result = cfg_load_exec_ranges(cfg->guest, &cfg->program, cfg->error, sizeof(cfg->error));
+    } else {
+        result = cfg_analyze_elf(cfg->guest, &options, &cfg->program,
+                                 cfg->error, sizeof(cfg->error));
+    }
+    gint64 cfg_us = latc_cfg_timing_elapsed(cfg_start);
+    if (result || (!cfg->tbset && file_digest(cfg->guest, cfg->digest,
+                                             cfg->error, sizeof(cfg->error)))) {
+        return NULL;
+    }
+    gint64 apply_start = cfg_start ? g_get_monotonic_time() : 0;
+    /* A sealed static PE plan uses exact keys checked on final publication. */
+    if (cfg->tbset && !cfg->sealed_pe) {
+        result = cfg->plan ? latc_tbset_apply_verified(
+            cfg->tbset, cfg->guest, &cfg->program, applied_digest, tbset_digest,
+            cfg->error, sizeof(cfg->error)) : latc_tbset_apply(
+            cfg->tbset, cfg->guest, &cfg->program, true, NULL, NULL, NULL,
+            applied_digest, cfg->error, sizeof(cfg->error));
+        if (result) {
+            return NULL;
+        }
+        if (cfg->plan && memcmp(cfg->digest, applied_digest, sizeof(cfg->digest))) {
+            g_strlcpy(cfg->error, "base CFG source changed during TB set apply",
+                      sizeof(cfg->error));
+            return NULL;
+        }
+        memcpy(cfg->digest, applied_digest, sizeof(cfg->digest));
+        if (g_strcmp0(g_getenv("LATC_SINGLE_GEN_STATIC_REQUESTS"), "1") == 0) {
+            /* Do not treat offline requests as a profile for code layout. */
+            for (size_t i = 0; i < cfg->program.tb_count; i++) {
+                cfg->program.tbs[i].observed = false;
+            }
+        }
+    }
+    cfg->apply_us = latc_cfg_timing_elapsed(apply_start);
+    if (cfg_start) {
+        char source[65];
+        digest_hex(cfg->digest, source);
+        latc_cfg_timing_report(source, "emit_aot_v2",
+            cfg->plan ? "artifact" : pe || cfg->sealed_pe ? "ranges" : "full", cfg_us);
+        if (cfg->plan) {
+            fprintf(stderr, "latc: compile timing source=%s"
+                    " emit_cfg_artifact_read_validate_ms=%"
+                    G_GINT64_FORMAT "\n", source, cfg_us / 1000);
+        }
+    }
+    cfg->prepared = true;
+    return NULL;
+}
+
+static int wait_pack_cfg(void *opaque, char *error, size_t error_size)
+{
+    EmitCfg *cfg = opaque;
+    gint64 wait_start = latc_cfg_timing_start();
+    g_thread_join(cfg->thread);
+    cfg->thread = NULL;
+    if (wait_start) {
+        fprintf(stderr, "latc: parallel pack cfg_wait_ms=%" G_GINT64_FORMAT "\n",
+                latc_cfg_timing_elapsed(wait_start) / 1000);
+    }
+    if (!cfg->prepared) {
+        g_strlcpy(error, cfg->error, error_size);
+        return -1;
+    }
+    if (memcmp(cfg->digest, cfg->sealed_digest, sizeof(cfg->digest))) {
+        g_strlcpy(error, "CFG guest differs from sealed guest", error_size);
+        return -1;
+    }
+    uint8_t final_config[32];
+    if (latc_plan_cfg_config_digest(cfg->config, final_config, error, error_size)) {
+        return -1;
+    }
+    if (memcmp(final_config, cfg->config_digest, sizeof(final_config))) {
+        g_strlcpy(error, "translation configuration changed during pack preparation",
+                  error_size);
+        return -1;
+    }
+    return 0;
+}
+
+static bool pack_cfg_has_headroom(void)
+{
+    /* The normal pack already uses several GiB for a large ELF. Do not
+     * overlap its allocations with CFG scratch on a constrained host. */
+    const uint64_t min_kib = UINT64_C(8) << 20;
+    struct rlimit limit;
+    if (g_get_num_processors() < 2 || getrlimit(RLIMIT_AS, &limit) ||
+        (limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < min_kib * 1024)) {
+        return false;
+    }
+
+    FILE *meminfo = fopen("/proc/meminfo", "re");
+    if (!meminfo) {
+        return false;
+    }
+    bool enough = false;
+    char line[256];
+    while (fgets(line, sizeof(line), meminfo)) {
+        uint64_t available;
+        if (sscanf(line, "MemAvailable: %" SCNu64 " kB", &available) == 1) {
+            enough = available >= min_kib;
+            break;
+        }
+    }
+    fclose(meminfo);
+    return enough;
+}
+
+static int emit_module_command(const char *native, const char *output,
+                               EmitCfg *cfg, int guest_fd, size_t shard_count,
+                               char *error, size_t error_size)
+{
+    int result = -1;
+    gint64 pack_start = 0;
+    if (shard_count >= 16 && cfg->tbset && cfg->plan && cfg->config &&
+        g_strcmp0(g_getenv("LATC_SINGLE_GEN_STATIC_REQUESTS"), "1") == 0) {
+        if (!pack_cfg_has_headroom()) {
+            if (latc_cfg_timing_start()) {
+                fprintf(stderr, "latc: serial pack cfg_reason=resource_headroom\n");
+            }
+        } else if (!latc_plan_cfg_config_digest(cfg->config, cfg->config_digest,
+                                               error, error_size)) {
+            cfg->thread = g_thread_try_new("latc-pack-cfg", prepare_emit_cfg, cfg, NULL);
+        }
+    }
+    if (cfg->thread) {
+        pack_start = latc_cfg_timing_start();
+        result = lat_aot_v2_emit_module_sources_from_shards(
+            native, shard_count, guest_fd, output, &cfg->program,
+            cfg->sealed_digest, cfg->config_digest, LATC_BUILD_ID,
+            wait_pack_cfg, cfg, error, error_size);
+        if (cfg->thread) {
+            /* Native validation failed before reaching the output barrier. */
+            g_thread_join(cfg->thread);
+            cfg->thread = NULL;
+        }
+    } else {
+        prepare_emit_cfg(cfg);
+        if (!cfg->prepared) {
+            g_strlcpy(error, cfg->error, error_size);
+            goto out;
+        }
+        pack_start = latc_cfg_timing_start();
+        if (!shard_count) {
+            result = lat_aot_v2_emit_module_sources_with_cfg(
+                native, output, &cfg->program, cfg->digest, error, error_size);
+        } else if (memcmp(cfg->digest, cfg->sealed_digest, sizeof(cfg->digest))) {
+            g_strlcpy(error, "CFG guest differs from sealed guest", error_size);
+        } else if (!latc_plan_cfg_config_digest(cfg->config, cfg->config_digest,
+                                               error, error_size)) {
+            result = lat_aot_v2_emit_module_sources_from_shards(
+                native, shard_count, guest_fd, output, &cfg->program, cfg->digest,
+                cfg->config_digest, LATC_BUILD_ID, NULL, NULL, error, error_size);
+        }
+    }
+    if (pack_start && cfg->prepared) {
+        char source[65];
+        digest_hex(cfg->digest, source);
+        fprintf(stderr, "latc: compile timing source=%s"
+                " emit_tbset_apply_ms=%" G_GINT64_FORMAT
+                " emit_module_pack_ms=%" G_GINT64_FORMAT "\n",
+                source, cfg->apply_us / 1000,
+                latc_cfg_timing_elapsed(pack_start) / 1000);
+    }
+out:
+    if (guest_fd >= 0) {
+        close(guest_fd);
+    }
+    cfg_program_destroy(&cfg->program);
+    return result;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "build-id") == 0) {
@@ -1107,105 +1316,11 @@ int main(int argc, char **argv)
             result = lat_aot_v2_emit_module_sources(
                 argv[2], argv[3], error, sizeof(error));
         } else {
-            CfgProgram program = {0};
-            CfgAnalyzeOptions options = {.resolve_jump_tables = true};
-            uint8_t digest[32], applied_digest[32], tbset_digest[32];
-            const char *selection = getenv("LATC_TBSET_SELECTION");
-            bool exact = !plan && tbset && selection &&
-                (!strcmp(selection, "exact") || !strcmp(selection, "exact-static"));
-            int fd = exact ? open(guest, O_RDONLY | O_CLOEXEC) : -1;
-            bool pe = fd >= 0 && lat_pe_image_has_magic_fd_v2(fd);
-            if (fd >= 0) close(fd);
-            gint64 cfg_start = latc_cfg_timing_start();
-            int analyze_result;
-            if (plan) {
-                analyze_result = latc_tbplan_load_base_cfg(
-                    guest, plan, config, &program, digest, tbset_digest,
-                    error, sizeof(error));
-            } else if (sealed_pe) {
-                char source_fd[64];
-                snprintf(source_fd, sizeof(source_fd), "/proc/self/fd/%d", guest_fd);
-                analyze_result = cfg_load_exec_ranges(source_fd, &program,
-                                                       error, sizeof(error));
-                memcpy(digest, sealed_digest, sizeof(digest));
-            } else if (pe) {
-                analyze_result = cfg_load_exec_ranges(guest, &program,
-                                                       error, sizeof(error));
-            } else {
-                analyze_result = cfg_analyze_elf(guest, &options, &program,
-                                                 error, sizeof(error));
-            }
-            gint64 cfg_us = latc_cfg_timing_elapsed(cfg_start);
-            if (analyze_result ||
-                (!tbset && file_digest(guest, digest, error, sizeof(error)))) {
-                fprintf(stderr, "latc: %s\n", error);
-                cfg_program_destroy(&program);
-                return 1;
-            }
-            gint64 apply_start = cfg_start ? g_get_monotonic_time() : 0;
-            /* Static PE has no profile or function CFG. The complete plan
-             * and original requests are checked against the linked module. */
-            if (tbset && !sealed_pe) {
-                int apply_result = plan ?
-                    latc_tbset_apply_verified(tbset, guest, &program, applied_digest,
-                                              tbset_digest, error, sizeof(error)) :
-                    latc_tbset_apply(tbset, guest, &program, true, NULL, NULL,
-                                     NULL, applied_digest, error, sizeof(error));
-                if (apply_result) {
-                    fprintf(stderr, "latc: %s\n", error);
-                    cfg_program_destroy(&program);
-                    return 1;
-                }
-                if (plan && memcmp(digest, applied_digest, sizeof(digest))) {
-                    fprintf(stderr, "latc: base CFG source changed during TB set apply\n");
-                    cfg_program_destroy(&program);
-                    return 1;
-                }
-                memcpy(digest, applied_digest, sizeof(digest));
-                if (g_strcmp0(g_getenv("LATC_SINGLE_GEN_STATIC_REQUESTS"), "1") == 0) {
-                    /* Keep the required-key selection and CFG unchanged, but
-                     * do not pass offline requests to the profile layout. */
-                    for (size_t i = 0; i < program.tb_count; i++) {
-                        program.tbs[i].observed = false;
-                    }
-                }
-            }
-            gint64 apply_us = latc_cfg_timing_elapsed(apply_start);
-            char source[65];
-            if (cfg_start) {
-                digest_hex(digest, source);
-                latc_cfg_timing_report(source, "emit_aot_v2",
-                                       plan ? "artifact" : pe || sealed_pe ? "ranges" : "full",
-                                       cfg_us);
-                if (plan) fprintf(stderr, "latc: compile timing source=%s"
-                                  " emit_cfg_artifact_read_validate_ms=%"
-                                  G_GINT64_FORMAT "\n", source, cfg_us / 1000);
-            }
-            gint64 pack_start = cfg_start ? g_get_monotonic_time() : 0;
-            if (sharded_emit) {
-                uint8_t config_digest[32];
-                result = -1;
-                if (memcmp(digest, sealed_digest, sizeof(digest))) {
-                    snprintf(error, sizeof(error), "CFG guest differs from sealed guest");
-                } else if (!latc_plan_cfg_config_digest(config, config_digest,
-                                                        error, sizeof(error))) {
-                    result = lat_aot_v2_emit_module_sources_from_shards(
-                        argv[2], shard_count, guest_fd, argv[3], &program, digest,
-                        config_digest, LATC_BUILD_ID, error, sizeof(error));
-                }
-                close(guest_fd);
-            } else {
-                result = lat_aot_v2_emit_module_sources_with_cfg(
-                    argv[2], argv[3], &program, digest, error, sizeof(error));
-            }
-            if (cfg_start) {
-                fprintf(stderr, "latc: compile timing source=%s"
-                        " emit_tbset_apply_ms=%" G_GINT64_FORMAT
-                        " emit_module_pack_ms=%" G_GINT64_FORMAT "\n",
-                        source, apply_us / 1000,
-                        latc_cfg_timing_elapsed(pack_start) / 1000);
-            }
-            cfg_program_destroy(&program);
+            EmitCfg cfg = { .guest = guest, .tbset = tbset, .plan = plan,
+                            .config = config, .sealed_digest = sealed_digest,
+                            .sealed_pe = sealed_pe, .guest_fd = guest_fd };
+            result = emit_module_command(argv[2], argv[3], &cfg, guest_fd,
+                                         shard_count, error, sizeof(error));
         }
         if (result) {
             fprintf(stderr, "latc: %s\n", error);

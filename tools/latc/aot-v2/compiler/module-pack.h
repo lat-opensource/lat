@@ -8,6 +8,8 @@
 
 /* Avoid carry-tree levels with two-digit names in the legacy shell fold. */
 
+typedef int (*LatModulePackCfgReady)(void *opaque, char *error, size_t error_size);
+
 int lat_aot_v2_emit_module_sources(const char *native_image,
                                    const char *output_directory,
                                    char *error, size_t error_size);
@@ -21,6 +23,7 @@ int lat_aot_v2_emit_module_sources_from_shards(
     const char *output_directory, const CfgProgram *program,
     const uint8_t guest_sha256[32], const uint8_t config_sha256[32],
     const char *build_id,
+    LatModulePackCfgReady cfg_ready, void *cfg_opaque,
     char *error, size_t error_size);
 
 #endif

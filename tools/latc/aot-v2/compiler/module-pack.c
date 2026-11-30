@@ -2972,9 +2972,10 @@ static int emit_module_pack(const LatNativeImageHeaderV2 *original,
                                const char *output_directory,
                                const CfgProgram *program,
                                const uint8_t guest_sha256[32],
+                               LatModulePackCfgReady cfg_ready, void *cfg_opaque,
                                char *error, size_t error_size)
 {
-    if (g_mkdir_with_parents(output_directory, 0700)) {
+    if (!cfg_ready && g_mkdir_with_parents(output_directory, 0700)) {
         return fail(error, error_size, "cannot create output directory %s",
                     output_directory);
     }
@@ -3052,7 +3053,8 @@ static int emit_module_pack(const LatNativeImageHeaderV2 *original,
     allocate_fallback_stubs(&pack);
     int all_ranges_valid = all_tb_ranges_valid(&pack);
     pack.preserve_native_layout = header->tu_count != 0;
-    if (all_ranges_valid) {
+    /* Deferred CFG is only used for static requests, which have no profile. */
+    if (all_ranges_valid && !cfg_ready) {
         reorder_profiled_code(&pack, program);
     }
     compute_pc_map_completeness(&pack);
@@ -3082,6 +3084,11 @@ static int emit_module_pack(const LatNativeImageHeaderV2 *original,
         result = -1;
     } else if (prepare_local_dispatch(&pack)) {
         result = fail(error, error_size, "cannot prepare local indirect dispatch");
+    } else if (cfg_ready && cfg_ready(cfg_opaque, error, error_size)) {
+        result = -1;
+    } else if (cfg_ready && g_mkdir_with_parents(output_directory, 0700)) {
+        result = fail(error, error_size, "cannot create output directory %s",
+                      output_directory);
     } else {
         configure_return_guards(&pack, program);
         thread_conditional_exits(&pack);
@@ -3146,7 +3153,7 @@ static int emit_module_sources(const char *native_image,
         (const uint8_t *)image + image_size - header->translation_config_size : NULL;
     return emit_module_pack(header, populate_image, image, pe_config,
                             output_directory, program, guest_sha256,
-                            error, error_size);
+                            NULL, NULL, error, error_size);
 }
 
 int lat_aot_v2_emit_module_sources(const char *native_image,
@@ -3305,7 +3312,8 @@ int lat_aot_v2_emit_module_sources_from_shards(
     const char *directory, size_t count, int guest_fd,
     const char *output_directory, const CfgProgram *program,
     const uint8_t guest_sha256[32], const uint8_t config_sha256[32],
-    const char *build_id, char *error, size_t error_size)
+    const char *build_id, LatModulePackCfgReady cfg_ready, void *cfg_opaque,
+    char *error, size_t error_size)
 {
     if (!directory || !count ||
         !output_directory || !program || !guest_sha256 || !config_sha256 ||
@@ -3407,7 +3415,7 @@ int lat_aot_v2_emit_module_sources_from_shards(
     result = emit_module_pack(&summary, populate_shards, &input,
                               summary.flags & LAT_NATIVE_IMAGE_PE_CONFIG ? pe_config : NULL,
                               output_directory, program, guest_sha256,
-                              error, error_size);
+                              cfg_ready, cfg_opaque, error, error_size);
     goto out;
 overflow:
     fail(error, error_size, "native shard code layout overflows");
