@@ -223,7 +223,10 @@ void update_fcsr_rm(IR2_OPND control_word, IR2_OPND fcsr)
     ra_free_temp(temp_cw);
 }
 
-void gen_softfpu_x87_fcsr_exit(void)
+/* Apply MXCSR.RC for explicit guest state changes (LDMXCSR/XRSTOR).
+ * Ordinary x87/SSE instruction transitions do not switch the host FCSR.
+ */
+void update_fcsr_rm_from_mxcsr(void)
 {
     IR2_OPND mxcsr_opnd = ra_alloc_itemp();
     IR2_OPND cw_opnd = ra_alloc_itemp();
@@ -429,7 +432,7 @@ bool translate_ldmxcsr(IR1_INST *pir1)
     tr_gen_call_to_helper1((ADDR)update_mxcsr_status, 0,
                            LOAD_HELPER_UPDATE_MXCSR_STATUS);
     if (option_softfpu) {
-        gen_softfpu_x87_fcsr_exit();
+        update_fcsr_rm_from_mxcsr();
     }
 
     return true;
