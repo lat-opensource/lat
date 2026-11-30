@@ -248,6 +248,68 @@ static bool pe32_tb_rebase_safe(const GArray *fixups, const LatPeImageV2 *pe,
     return true;
 }
 
+typedef struct NativeTargetIndex {
+    const GArray *tbs;
+    guint *entries;
+    size_t mask;
+} NativeTargetIndex;
+
+static size_t native_target_bucket(uint64_t pc, size_t mask)
+{
+    pc ^= pc >> 33;
+    pc *= UINT64_C(0xff51afd7ed558ccd);
+    return (pc ^ (pc >> 33)) & mask;
+}
+
+static void native_target_index_init(NativeTargetIndex *index, const GArray *tbs)
+{
+    size_t size = 1;
+    while (size < (size_t)tbs->len * 2) {
+        size *= 2;
+    }
+    index->entries = g_try_new0(guint, size);
+    if (!index->entries) {
+        return;
+    }
+    index->tbs = tbs;
+    index->mask = size - 1;
+    const LatNativeTbV1 *rows = (const void *)tbs->data;
+    for (guint i = 0; i < tbs->len; ++i) {
+        if (i && rows[i - 1].guest_pc == rows[i].guest_pc) {
+            continue;
+        }
+        size_t slot = native_target_bucket(rows[i].guest_pc, index->mask);
+        while (index->entries[slot]) {
+            slot = (slot + 1) & index->mask;
+        }
+        index->entries[slot] = i + 1;
+    }
+}
+
+static bool native_index_target_exists(const NativeTargetIndex *index,
+                                       uint64_t pc, uint32_t flags)
+{
+    const LatNativeTbV1 *rows = (const void *)index->tbs->data;
+    guint count = index->tbs->len;
+    size_t slot = native_target_bucket(pc, index->mask);
+    while (index->entries[slot]) {
+        guint i = index->entries[slot] - 1;
+        if (rows[i].guest_pc == pc) {
+            if (i + 1 == count || rows[i + 1].guest_pc != pc) {
+                return true;
+            }
+            do {
+                if (rows[i].flags == flags) {
+                    return true;
+                }
+            } while (++i < count && rows[i].guest_pc == pc);
+            return false;
+        }
+        slot = (slot + 1) & index->mask;
+    }
+    return false;
+}
+
 static bool guest_executable_address(const GByteArray *guest, uint64_t pc,
                                      uint64_t load_bias)
 {
@@ -1067,10 +1129,11 @@ static uint32_t native_tb_offset_in_tu(const aot_tb *tb)
 static int collect_native_tu_ranges(const aot_tb *tbs, size_t tb_count,
                                     uint64_t code_size,
                                     uint64_t aot_code_offset,
+                                    NativeTuRange *pool,
                                     GPtrArray **storage_out,
                                     GArray **tb_range_indexes_out)
 {
-    GPtrArray *storage = g_ptr_array_new_with_free_func(g_free);
+    GPtrArray *storage = g_ptr_array_new_with_free_func(pool ? NULL : g_free);
     GArray *tb_range_indexes = g_array_sized_new(
         FALSE, FALSE, sizeof(uint32_t), tb_count);
     GHashTable *fallback_ranges = NULL;
@@ -1100,7 +1163,7 @@ static int collect_native_tu_ranges(const aot_tb *tbs, size_t tb_count,
         if (tb_begin > code_size || end < tb_begin || end > code_size) {
             goto fail;
         }
-        NativeTuRange *range = g_new(NativeTuRange, 1);
+        NativeTuRange *range = pool ? &pool[storage->len] : g_new(NativeTuRange, 1);
         *range = (NativeTuRange) {
             .begin = tb_begin,
             .end = end,
@@ -1295,6 +1358,45 @@ static int extract_native_pc_maps(GArray *output, const uint8_t *code,
     return 0;
 }
 
+typedef struct NativePcMapTask {
+    GArray *maps;
+    const uint8_t *code;
+    uint64_t code_size;
+    const aot_header *header;
+    const aot_segment *segments;
+    const aot_tb *tbs;
+    size_t tb_count;
+    uint64_t code_offset;
+    uint64_t load_bias;
+    const GPtrArray *ranges;
+    const GArray *indexes;
+    int result;
+} NativePcMapTask;
+
+static gpointer run_native_pc_map_task(gpointer opaque)
+{
+    NativePcMapTask *task = opaque;
+    task->result = extract_native_pc_maps(task->maps, task->code,
+        task->code_size, task->header, task->segments, task->tbs,
+        task->tb_count, task->code_offset, task->load_bias, task->ranges,
+        task->indexes);
+    return NULL;
+}
+
+static bool native_within_shard_enabled(bool private_guest, size_t tb_count)
+{
+    /* Bound the extra per-shard TU range pool and the target index. */
+    if (!private_guest || tb_count < 65536 || tb_count > 262144 ||
+        g_strcmp0(getenv("LATC_SINGLE_GEN_STATIC_REQUESTS"), "1")) {
+        return false;
+    }
+    const char *threads = getenv("LATC_AOT_THREADS");
+    char *end;
+    long count = threads ? strtol(threads, &end, 10) : 0;
+    /* The full-machine budget can already overlap export with another shard. */
+    return threads && !*end && count > 0 && count < sysconf(_SC_NPROCESSORS_ONLN);
+}
+
 #ifdef CONFIG_LATX_TU
 static void strip_process_local_search_data(uint8_t *code,
                                             const GPtrArray *storage)
@@ -1381,6 +1483,11 @@ int latc_native_export(const char *path, const char *guest_path,
     GArray *native_pc_maps = NULL;
     GArray *native_tus = NULL;
     g_autoptr(GArray) tb_range_indexes = NULL;
+    g_autofree NativeTuRange *range_pool = NULL;
+    g_autoptr(GPtrArray) storage = NULL;
+    NativePcMapTask map_task;
+    GThread *map_thread = NULL;
+    NativeTargetIndex targets = {0};
     uint8_t *native_code = NULL;
     GByteArray *constant_data = g_byte_array_new();
     GHashTable *constant_offsets = g_hash_table_new(g_direct_hash, g_direct_equal);
@@ -1419,6 +1526,7 @@ int latc_native_export(const char *path, const char *guest_path,
     relocation_offsets.bits = g_malloc0((code_size >> 3) + 1);
     native_tus = g_array_new(FALSE, FALSE, sizeof(LatNativeTuV1));
     size_t tb_count = (tb_table_end - (uintptr_t)tbs) / sizeof(*tbs);
+    bool within_shard = native_within_shard_enabled(private_guest, tb_count);
     uint64_t pc_map_capacity = 0;
     for (size_t i = 0; i < tb_count; i++) pc_map_capacity += tbs[i].icount;
     native_pc_maps = g_array_sized_new(FALSE, FALSE, sizeof(LatNativePcMapV2),
@@ -1455,21 +1563,44 @@ int latc_native_export(const char *path, const char *guest_path,
         fprintf(stderr, "latc: native input target=0x%llx matches=%zu\n",
                 (unsigned long long)trace_pc, matches);
     }
-    {
-        g_autoptr(GPtrArray) storage = NULL;
-        if (collect_native_tu_ranges(tbs, tb_count, code_size, aot_code_offset,
-                                     &storage, &tb_range_indexes) ||
-            extract_native_pc_maps(native_pc_maps, native_code, code_size,
-                header, segments, tbs, tb_count, aot_code_offset,
-                guest_load_bias, storage, tb_range_indexes) ||
-            extract_native_tus(native_tus, storage)) {
+    if (within_shard) {
+        range_pool = g_try_new(NativeTuRange, tb_count);
+    }
+    if (collect_native_tu_ranges(tbs, tb_count, code_size, aot_code_offset,
+                                range_pool, &storage, &tb_range_indexes)) {
+        fprintf(stderr, "latc: cannot export stable native PC map\n");
+        goto out;
+    }
+    map_task = (NativePcMapTask) {
+        .maps = native_pc_maps, .code = within_shard ? code : native_code,
+        .code_size = code_size,
+        .header = header, .segments = segments, .tbs = tbs,
+        .tb_count = tb_count, .code_offset = aot_code_offset,
+        .load_bias = guest_load_bias, .ranges = storage,
+        .indexes = tb_range_indexes,
+    };
+    if (within_shard) {
+        map_thread = g_thread_try_new("latc-native-map", run_native_pc_map_task,
+                                     &map_task, NULL);
+    }
+    if (!map_thread) {
+        run_native_pc_map_task(&map_task);
+        if (map_task.result) {
             fprintf(stderr, "latc: cannot export stable native PC map\n");
             goto out;
         }
+    }
+    if (extract_native_tus(native_tus, storage)) {
+        fprintf(stderr, "latc: cannot export stable native PC map\n");
+        goto out;
+    }
 #ifdef CONFIG_LATX_TU
-        /* PC map extraction must read the search data before we clear it. */
-        strip_process_local_search_data(native_code, storage);
+    /* The decoder reads the original buffer, not this writable copy. */
+    strip_process_local_search_data(native_code, storage);
 #endif
+    if (!map_thread) {
+        g_clear_pointer(&storage, g_ptr_array_unref);
+        g_clear_pointer(&range_pool, g_free);
     }
     const aot_rel *source_relocations =
         (const void *)((const uint8_t *)header + header->rel_table_offset);
@@ -1626,7 +1757,14 @@ int latc_native_export(const char *path, const char *guest_path,
                                segment, guest, guest_load_bias);
     }
 
-    sort_native_tbs(native_tbs);
+    bool tb_sorted = within_shard;
+    for (guint i = 1; tb_sorted && i < native_tbs->len; ++i) {
+        const LatNativeTbV1 *rows = (const void *)native_tbs->data;
+        tb_sorted = compare_native_tb(&rows[i - 1], &rows[i]) <= 0;
+    }
+    if (!tb_sorted) {
+        sort_native_tbs(native_tbs);
+    }
     for (guint i = 1; i < native_tbs->len; i++) {
         const LatNativeTbV1 *previous = &g_array_index(
             native_tbs, LatNativeTbV1, i - 1);
@@ -1641,12 +1779,19 @@ int latc_native_export(const char *path, const char *guest_path,
     }
     GArray *native_tb_code = g_array_sized_new(
         FALSE, FALSE, sizeof(const LatNativeTbV1 *), native_tbs->len);
+    bool code_sorted = within_shard;
     for (guint i = 0; i < native_tbs->len; i++) {
         const LatNativeTbV1 *tb = &g_array_index(
             native_tbs, LatNativeTbV1, i);
+        if (code_sorted && i) {
+            const LatNativeTbV1 *prev = tb - 1;
+            code_sorted = prev->code_offset <= tb->code_offset;
+        }
         g_array_append_val(native_tb_code, tb);
     }
-    g_array_sort(native_tb_code, compare_native_tb_code);
+    if (!code_sorted) {
+        g_array_sort(native_tb_code, compare_native_tb_code);
+    }
     for (guint i = 0; i < native_relocations->len; i++) {
         LatNativeRelocationV1 *relocation = &g_array_index(
             native_relocations, LatNativeRelocationV1, i);
@@ -1693,6 +1838,26 @@ int latc_native_export(const char *path, const char *guest_path,
         relocation->addend = 0;
     }
 
+    if (within_shard) {
+        native_target_index_init(&targets, native_tbs);
+        if (g_strcmp0(getenv("LATC_COMPILE_TIMING"), "1") == 0) {
+            fprintf(stderr, "latc: native within-shard tbs=%zu map_thread=%d "
+                    "tb_sorted=%d code_sorted=%d pool=%d index=%d\n",
+                    tb_count, !!map_thread, tb_sorted, code_sorted, !!range_pool,
+                    !!targets.entries);
+        }
+    }
+    if (map_thread) {
+        g_thread_join(map_thread);
+        map_thread = NULL;
+        if (map_task.result) {
+            fprintf(stderr, "latc: cannot export stable native PC map\n");
+            goto out;
+        }
+        g_clear_pointer(&storage, g_ptr_array_unref);
+        g_clear_pointer(&range_pool, g_free);
+    }
+
     GArray *missing_targets = g_array_new(FALSE, FALSE, sizeof(uint64_t));
     GHashTable *missing_seen = g_hash_table_new(g_direct_hash, g_direct_equal);
     for (guint i = 0; i < native_relocations->len; i++) {
@@ -1700,9 +1865,10 @@ int latc_native_export(const char *path, const char *guest_path,
             native_relocations, LatNativeRelocationV1, i);
         if ((relocation->kind == LAT_NATIVE_RELOC_TB_TARGET ||
              relocation->kind == LAT_NATIVE_RELOC_JRRA_TARGET) &&
-            !native_tb_target_exists(native_tbs,
-                                     (uint64_t)relocation->addend,
-                                     relocation->target)) {
+            !(targets.entries ? native_index_target_exists(&targets,
+                    (uint64_t)relocation->addend, relocation->target) :
+                native_tb_target_exists(native_tbs, (uint64_t)relocation->addend,
+                                        relocation->target))) {
             gpointer key = (gpointer)(uintptr_t)relocation->addend;
             if (!g_hash_table_contains(missing_seen, key)) {
                 uint64_t pc = relocation->addend;
@@ -1900,6 +2066,10 @@ write_error_unclosed:
     unlink(path);
     fprintf(stderr, "latc: cannot write native image %s\n", path);
 out:
+    if (map_thread) {
+        g_thread_join(map_thread);
+    }
+    g_free(targets.entries);
     g_byte_array_unref(constant_data);
     g_hash_table_destroy(constant_offsets);
     g_free(relocation_offsets.bits);

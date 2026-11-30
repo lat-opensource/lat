@@ -19,6 +19,7 @@ def main():
     strip_end = source.index("\n#endif", strip_begin)
     order_begin = source.index("static gint compare_native_pc_map(")
     order_end = source.index("\nstatic bool native_tb_target_exists(", order_begin)
+    target_end = source.index("\nstatic bool guest_executable_address(", order_end)
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -38,13 +39,14 @@ typedef struct {
     uint32_t segment_tbs_num;
 } aot_segment;
 typedef struct { uint64_t code_offset, code_size, search_offset; } LatNativeTuV1;
+typedef struct { uint64_t guest_pc; uint32_t flags; } LatNativeTbV1;
 typedef struct {
     uint64_t guest_pc, host_offset_begin, host_offset_end;
     uint32_t state_record_offset, flags;
 } LatNativePcMapV2;
 '''
     checks = r'''
-int main(void)
+static void check_segments(void)
 {
     aot_header header = {.segments_num = 2};
     aot_segment segments[2] = {0};
@@ -66,6 +68,10 @@ int main(void)
                                    &segment_index) == &segments[0]);
     assert(!find_tb_segment_forward(&header, segments, &segment_tbs[0] + 4,
                                     &segment_index));
+}
+
+static void check_tu_ranges(bool pooled)
+{
     uint8_t code[32];
     aot_tb tbs[] = {
         { .is_first_tb = 1, .bool_flags = IS_TU_TB,
@@ -77,8 +83,10 @@ int main(void)
     GPtrArray *storage = NULL;
     GArray *tb_ranges = NULL;
     GArray *tus = g_array_new(FALSE, FALSE, sizeof(LatNativeTuV1));
+    NativeTuRange pool[G_N_ELEMENTS(tbs)];
+    NativeTuRange *ranges = pooled ? pool : NULL;
     assert(!collect_native_tu_ranges(tbs, 2, sizeof(code), 64,
-                                     &storage, &tb_ranges));
+                                     ranges, &storage, &tb_ranges));
     assert(!extract_native_tus(tus, storage));
     assert(tus->len == 2);
     assert(native_tu_index_for_offset(tus, UINT64_MAX) == -1);
@@ -99,7 +107,7 @@ int main(void)
     sorted_tbs[0].is_first_tb = 1;
     sorted_tbs[1].is_first_tb = 1;
     assert(!collect_native_tu_ranges(sorted_tbs, 2, sizeof(code), 64,
-                                     &storage, &tb_ranges));
+                                     ranges, &storage, &tb_ranges));
     assert(tb_ranges->len == 2);
     assert(g_array_index(tb_ranges, uint32_t, 0) == 0);
     assert(g_array_index(tb_ranges, uint32_t, 1) == 1);
@@ -107,9 +115,42 @@ int main(void)
     g_clear_pointer(&tb_ranges, g_array_unref);
     tbs[0].tu_search_addr_offset = 17;
     assert(collect_native_tu_ranges(tbs, 2, sizeof(code), 64,
-                                    &storage, &tb_ranges));
+                                    ranges, &storage, &tb_ranges));
     assert(!storage && !tb_ranges);
     g_array_free(tus, TRUE);
+}
+
+static void check_target_index(void)
+{
+    GArray *tbs = g_array_new(FALSE, FALSE, sizeof(LatNativeTbV1));
+    const LatNativeTbV1 rows[] = {
+        {0, 2}, {16, 1}, {16, 3}, {128, 0}, {4096, 3}, {UINT64_MAX, 2},
+    };
+    const uint64_t pcs[] = {0, 4, 16, 17, 128, 4096, 4100, UINT64_MAX};
+    for (unsigned nonempty = 0; nonempty < 2; ++nonempty) {
+        if (nonempty) {
+            g_array_append_vals(tbs, rows, G_N_ELEMENTS(rows));
+        }
+        NativeTargetIndex index = {0};
+        native_target_index_init(&index, tbs);
+        assert(index.entries);
+        for (unsigned i = 0; i < G_N_ELEMENTS(pcs); ++i) {
+            for (uint32_t flags = 0; flags < 5; ++flags) {
+                assert(native_index_target_exists(&index, pcs[i], flags) ==
+                       native_tb_target_exists(tbs, pcs[i], flags));
+            }
+        }
+        g_free(index.entries);
+    }
+    g_array_free(tbs, TRUE);
+}
+
+int main(void)
+{
+    check_segments();
+    check_tu_ranges(false);
+    check_tu_ranges(true);
+    check_target_index();
     GArray *maps = g_array_new(FALSE, FALSE, sizeof(LatNativePcMapV2));
     const LatNativePcMapV2 ordered[] = {
         {.guest_pc = 3, .host_offset_begin = 8, .host_offset_end = 16},
@@ -145,7 +186,7 @@ int main(void)
         (path / "test.c").write_text(
             harness + source[segment_begin:segment_end] +
             source[begin:end] + source[strip_begin:strip_end] +
-            source[order_begin:order_end] + checks)
+            source[order_begin:target_end] + checks)
         subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
             "-std=gnu99", "-Wall", "-Wextra", "-Werror", str(path / "test.c"),
             "-o", str(path / "test"), *flags,
