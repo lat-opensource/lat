@@ -326,9 +326,9 @@ static void trace_generated_file_tb_with_stats(LatAotV2ModuleStats *stats,
 static __thread LatAotModuleInstanceV2 *aot_v2_current_instance;
 static __thread uint64_t aot_v2_current_generation;
 static __thread bool aot_v2_execution_active;
-/* A retained PE reader is idle unless generated code is executing. */
+/* A retained reader is idle unless generated code is executing. */
 static __thread LatAotModuleInstanceV2 *aot_v2_reader_instance;
-static bool reuse_pe_dispatch_reader;
+static bool reuse_read_only_dispatch_reader;
 
 static inline LatAotModuleInstanceV2 *aot_v2_execution_instance(void)
 {
@@ -1127,7 +1127,7 @@ void latc_aot_v2_consume_environment(void)
     const char *trusted_identities = getenv("LATX_AOT_V2_TRUSTED_CACHE_IDENTITIES");
     trusted_cache_identities = lat_aot_read_only() &&
         (!trusted_identities || !strcmp(trusted_identities, "1"));
-    reuse_pe_dispatch_reader = lat_aot_read_only();
+    reuse_read_only_dispatch_reader = lat_aot_read_only();
     cached_disable_jrra_stack = getenv("LATX_AOT_V2_DISABLE_JRRA_STACK") != NULL;
     if (cached_disable_jrra_stack) {
         option_jr_ra_stack = 0;
@@ -7564,7 +7564,7 @@ void latc_aot_v2_release_target(CPUState *cpu, LatcAotV2Target *target,
                     target->host_address);
             trace_guest_registers("return", env, target->guest_pc);
         }
-        keep_reader = normal_native_return && reuse_pe_dispatch_reader && is_pe;
+        keep_reader = normal_native_return && reuse_read_only_dispatch_reader;
         if (!keep_reader) {
             aot_v2_reader_instance = NULL;
             atomic_fetch_sub_explicit(&instance->readers, 1,
