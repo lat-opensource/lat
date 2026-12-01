@@ -2959,8 +2959,19 @@ int kzt_collect_guest_tls_object(
         *has_tls = object_count == 1;
         return 0;
     }
-    return result == KZT_PUBLIC_LOADER_BUSY
-               ? KZT_GUEST_TLS_REFRESH_BUSY : -1;
+    /*
+     * A filtered snapshot that is taken while the Guest loader is between
+     * r_debug transitions can miss the object entirely (NOT_FOUND) instead
+     * of reporting BUSY.  For pre-RELRO TLS preparation that is a transient
+     * view, not a hard error: the regular post-loader refresh will settle
+     * the inventory.  Report it like BUSY so the caller defers rather than
+     * refusing to run constructors.
+     */
+    if (result == KZT_PUBLIC_LOADER_BUSY ||
+        result == KZT_PUBLIC_LOADER_NOT_FOUND) {
+        return KZT_GUEST_TLS_REFRESH_BUSY;
+    }
+    return -1;
 }
 
 int kzt_materialize_guest_tls_image(
@@ -3796,13 +3807,27 @@ void kzt_try_bind_before_guest_relro(uintptr_t start, size_t length, int prot)
         result == KZT_PUBLIC_LOADER_OK && lsenv && lsenv->cpu_state) {
         CPUX86State *env = (CPUX86State *)lsenv->cpu_state;
 
-        if (env->kzt_guest_tls_allocation &&
-            kzt_guest_tls_preinitialize_static(
-                env, object.link_map_addr) != 0) {
-            fprintf(stderr,
-                    "KZT cannot initialize static Guest TLS before "
-                    "RELRO protection; refusing to run constructors\n");
-            _exit(EXIT_FAILURE);
+        if (env->kzt_guest_tls_allocation) {
+            int tls_result = kzt_guest_tls_preinitialize_static(
+                env, object.link_map_addr);
+
+            if (tls_result == KZT_GUEST_TLS_REFRESH_BUSY) {
+                /*
+                 * The loader is still changing its object list, so this
+                 * early view of the static TLS layout is transient.  The
+                 * regular post-loader refresh will complete it before
+                 * Guest code runs.
+                 */
+                printf_log(LOG_DEBUG,
+                           "KZT defers static Guest TLS preparation for "
+                           "link_map=%p until the loader settles\n",
+                           (void *)object.link_map_addr);
+            } else if (tls_result != 0) {
+                fprintf(stderr,
+                        "KZT cannot initialize static Guest TLS before "
+                        "RELRO protection; refusing to run constructors\n");
+                _exit(EXIT_FAILURE);
+            }
         }
     }
     in_preprotect = 0;
