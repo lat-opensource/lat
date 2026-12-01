@@ -1622,6 +1622,43 @@ static int kzt_guest_tls_propagate_inventory(
     return result != 0 ? result : deferred;
 }
 
+/*
+ * Guest glibc registers its per-thread rseq area with the kernel from
+ * start_thread().  In KZT mode Guest threads run on Host pthreads, for which
+ * Host glibc has already claimed the thread's single rseq slot, and the Host
+ * kernel rejects the x86 RSEQ_SIG, so this registration can never be
+ * forwarded and the Guest rseq syscall returns ENOSYS.  Guest glibc then
+ * disables rseq process wide and expects every thread's rseq area to report
+ * RSEQ_CPU_ID_REGISTRATION_FAILED (-2).  Threads created through the Guest
+ * loader inherit that value, but KZT-allocated static TLS is zero filled, so
+ * without this pthread_create() reads cpu_id == 0 (>= 0), lets the new thread
+ * try to register again, and turns the unsupported syscall into a fatal
+ * "rseq registration failed" abort.
+ */
+static void kzt_guest_tls_mark_rseq_unregistered(uintptr_t static_start,
+                                                 uintptr_t thread_pointer,
+                                                 size_t static_size)
+{
+    static uintptr_t rseq_offset_addr;
+
+    if (!thread_pointer) {
+        return;
+    }
+    if (!rseq_offset_addr) {
+        rseq_offset_addr = kzt_resolve_guest_symbol("__rseq_offset");
+        if (!rseq_offset_addr) {
+            rseq_offset_addr = kzt_resolve_guest_object_symbol(
+                "ld-linux-x86-64.so.2", "__rseq_offset");
+        }
+    }
+    if (!rseq_offset_addr) {
+        return;
+    }
+    (void)kzt_guest_tls_rseq_mark_unregistered(
+        static_start, thread_pointer, static_size,
+        *(const intptr_t *)rseq_offset_addr);
+}
+
 static int kzt_guest_tls_clone_static(CPUX86State *parent,
                                       CPUX86State *child)
 {
@@ -1792,6 +1829,8 @@ static int kzt_guest_tls_clone_static(CPUX86State *parent,
         }
     }
     state->inventory_generation = qatomic_read(&kzt_guest_tls_inventory_generation);
+    kzt_guest_tls_mark_rseq_unregistered(aligned_static, child_tp,
+                                         static_size);
     state->refreshing = 0;
     return 0;
 
