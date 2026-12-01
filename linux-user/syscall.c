@@ -22274,6 +22274,18 @@ defined(__loongarch__)
         return -TARGET_ENOSYS;
 #endif
 #endif
+#if defined(TARGET_NR_rseq)
+    case TARGET_NR_rseq:
+        /*
+         * Do not forward this to the Host.  A Guest thread runs on a Host
+         * pthread whose single rseq slot is already claimed by Host glibc,
+         * and the Host kernel rejects the Guest (x86) RSEQ_SIG, so a real
+         * registration always fails.  Report the syscall as unsupported
+         * instead; Guest glibc then disables rseq process wide.  KZT marks
+         * the per-thread rseq state accordingly when it builds Guest TLS.
+         */
+        return -TARGET_ENOSYS;
+#endif
     default:
         qemu_log_mask(LOG_UNIMP, "Unsupported syscall: %d\n", num);
         return -TARGET_ENOSYS;
