@@ -24,14 +24,14 @@ def main():
 
     def run(args, extra=None):
         args = list(map(str, args))
-        result = subprocess.run(args, env=env | (extra or {}), capture_output=True,
+        result = subprocess.run(args, env={**env, **(extra or {})}, capture_output=True,
                                 text=True, timeout=180)
         i = len(records)
         (work / f'{i}.stdout').write_text(result.stdout)
         (work / f'{i}.stderr').write_text(result.stderr)
         records.append(dict(command=args, environment=extra or {}, rc=result.returncode))
         (work / 'commands.json').write_text(json.dumps(records, indent=2) + '\n')
-        assert result.returncode == 0, records[-1] | dict(stderr=result.stderr)
+        assert result.returncode == 0, {**records[-1], 'stderr': result.stderr}
         return result
 
     assembly = re.compile(r'provenance-stage=tb-assembly pc=(0x[0-9a-f]+) '

@@ -1127,11 +1127,23 @@ static int translate_aot_segments(seg_info **segments, int segment_count,
                                   CPUState *cpu, tb_tmp_message *messages,
                                   AotStaticExportMode static_export_mode)
 {
+    AotTranslationTrace trace = {.tu_pc = UINT64_MAX};
+    /* The compiler sets these diagnostics before starting translation. */
+    if (getenv("LATC_EMIT_AOT")) {
+        const char *pc = getenv("LATC_TRACE_TRANSLATE_PC");
+        const char *tu = getenv("LATC_TRACE_TU_PC");
+        trace.provenance = !g_strcmp0(getenv("LATC_TRACE_PROVENANCE"), "1");
+        trace.translate_pc_enabled = pc && *pc;
+        if (trace.translate_pc_enabled) trace.translate_pc = strtoull(pc, NULL, 0);
+        if (tu && *tu) trace.tu_pc = strtoull(tu, NULL, 0);
+        aot_translation_trace = &trace;
+    }
     aot_parallel_translate = true;
     aot_static_export_mode = static_export_mode;
     int count = translate_lib(segments, 0, segment_count, cpu, messages);
     aot_static_export_mode = AOT_STATIC_EXPORT_DISABLED;
     aot_parallel_translate = false;
+    aot_translation_trace = NULL;
     return count;
 }
 

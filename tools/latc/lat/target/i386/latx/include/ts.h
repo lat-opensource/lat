@@ -46,6 +46,14 @@ extern __thread TranslationBlock **ts_vector;
 extern __thread int in_pre_translate;
 extern __thread bool aot_parallel_translate;
 
+typedef struct AotTranslationTrace {
+    bool provenance;
+    bool translate_pc_enabled;
+    uint64_t translate_pc;
+    uint64_t tu_pc;
+} AotTranslationTrace;
+extern __thread const AotTranslationTrace *aot_translation_trace;
+
 typedef enum AotStaticExportMode {
     AOT_STATIC_EXPORT_DISABLED,
     AOT_STATIC_EXPORT_STRICT,

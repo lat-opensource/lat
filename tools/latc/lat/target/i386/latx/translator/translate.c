@@ -156,8 +156,14 @@ void tr_init(void *tb)
     t->ir2_inst_num_current = 0;
     t->real_ir2_inst_num = 0;
 
-    const char *provenance = getenv("LATC_TRACE_PROVENANCE");
-    if (provenance && !strcmp(provenance, "1")) {
+    bool provenance;
+    if (aot_translation_trace) {
+        provenance = aot_translation_trace->provenance;
+    } else {
+        const char *setting = getenv("LATC_TRACE_PROVENANCE");
+        provenance = setting && !strcmp(setting, "1");
+    }
+    if (provenance) {
         if (!t->numeric_provenance) {
             t->numeric_provenance = g_hash_table_new_full(g_direct_hash,
                                                         g_direct_equal,
@@ -2814,9 +2820,15 @@ int tr_translate_tb(struct TranslationBlock *tb)
 #endif
 
     int code_nr = 0, __attribute__((unused)) asm_code_nr = 0;
-    const char *trace_pc_text = getenv("LATC_TRACE_TRANSLATE_PC");
-    bool trace_translate = trace_pc_text && *trace_pc_text &&
-        tb->pc == strtoull(trace_pc_text, NULL, 0);
+    bool trace_translate;
+    if (aot_translation_trace) {
+        trace_translate = aot_translation_trace->translate_pc_enabled &&
+            tb->pc == aot_translation_trace->translate_pc;
+    } else {
+        const char *trace_pc_text = getenv("LATC_TRACE_TRANSLATE_PC");
+        trace_translate = trace_pc_text && *trace_pc_text &&
+            tb->pc == strtoull(trace_pc_text, NULL, 0);
+    }
     if (trace_translate) {
         fprintf(stderr,
                 "latx: translate trace pc=0x%llx cflags=0x%x "

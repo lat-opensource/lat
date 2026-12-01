@@ -35,6 +35,7 @@ __thread TranslationBlock **ts_vector;
 __thread seg_info *curr_seg;
 __thread int in_pre_translate;
 __thread bool aot_parallel_translate;
+__thread const AotTranslationTrace *aot_translation_trace;
 __thread AotStaticExportMode aot_static_export_mode;
 
 static inline void aot_translation_lock(void)
@@ -825,9 +826,13 @@ static void ts_tb_explore(CPUState *cpu, target_ulong cs_base,
 
 static void save_tu_to_ts(void) {
     TranslationBlock** tb_list = tu_data->tb_list;
-    const char *trace_text = getenv("LATC_TRACE_TU_PC");
-    uint64_t trace_pc = trace_text && *trace_text ?
-                        strtoull(trace_text, NULL, 0) : UINT64_MAX;
+    uint64_t trace_pc;
+    if (aot_translation_trace) {
+        trace_pc = aot_translation_trace->tu_pc;
+    } else {
+        const char *trace_text = getenv("LATC_TRACE_TU_PC");
+        trace_pc = trace_text && *trace_text ? strtoull(trace_text, NULL, 0) : UINT64_MAX;
+    }
     for (int i = 0; i < tu_data->tb_num; i++){
         bool bounded = tb_list[i]->bool_flags & IS_AOT_BOUNDED;
         bool dropped = bounded && !tb_list[i]->tc.size;
