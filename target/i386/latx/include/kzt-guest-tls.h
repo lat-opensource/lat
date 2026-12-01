@@ -3,6 +3,7 @@
 #ifndef LATX_KZT_GUEST_TLS_H
 #define LATX_KZT_GUEST_TLS_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -18,6 +19,41 @@ static inline bool latx_kzt_guest_tls_enabled(void)
 typedef struct CPUX86State CPUX86State;
 
 #define KZT_GUEST_TLS_REFRESH_BUSY 1
+
+/* struct rseq starts with cpu_id_start followed by cpu_id. */
+#define KZT_GUEST_RSEQ_CPU_ID_OFFSET (2 * sizeof(uint32_t))
+#define KZT_GUEST_RSEQ_CPU_ID_REGISTRATION_FAILED UINT32_C(0xfffffffe)
+
+/*
+ * Mark the current thread's Guest rseq area as unregistered.  KZT cannot
+ * forward the Guest rseq syscall (the Host pthread's single rseq slot already
+ * belongs to Host glibc, and the Host kernel rejects the x86 RSEQ_SIG), so
+ * Guest glibc runs with rseq disabled.  New threads must inherit that state:
+ * otherwise pthread_create() sees cpu_id == 0, retries registration and turns
+ * the unsupported syscall into a fatal "rseq registration failed" abort.
+ *
+ * Returns 0 when cpu_id was written, -1 when the supplied layout cannot hold
+ * a valid rseq area.
+ */
+static inline int kzt_guest_tls_rseq_mark_unregistered(
+    uintptr_t static_start, uintptr_t thread_pointer, size_t static_size,
+    intptr_t rseq_offset)
+{
+    uintptr_t rseq_area;
+
+    if (!thread_pointer || rseq_offset > -((intptr_t)sizeof(uint32_t)) ||
+        (size_t)-rseq_offset > static_size) {
+        return -1;
+    }
+    rseq_area = thread_pointer + rseq_offset;
+    if (rseq_area < static_start ||
+        rseq_area + KZT_GUEST_RSEQ_CPU_ID_OFFSET > thread_pointer) {
+        return -1;
+    }
+    *(uint32_t *)(rseq_area + sizeof(uint32_t)) =
+        KZT_GUEST_RSEQ_CPU_ID_REGISTRATION_FAILED;
+    return 0;
+}
 
 #ifdef CONFIG_LATX_KZT
 int kzt_guest_tls_snapshot_parent(CPUX86State *parent,
