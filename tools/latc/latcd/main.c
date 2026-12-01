@@ -71,6 +71,7 @@ static long superseded_grace_seconds(void);
 #define LATCD_DEFAULT_CPU_SECONDS 1200u
 #define LATCD_DEFAULT_ADDRESS_SPACE (UINT64_C(1) << 40)
 #define LATCD_DEFAULT_FILE_SIZE UINT64_MAX
+#define LATCD_EARLY_MODULE_SYNC_MIN (INT64_C(512) << 20)
 #define LATCD_DEFAULT_OPEN_FILES 256u
 #define LATCD_BATCH_QUIET_US (INT64_C(100) * 1000)
 #define LATCD_BATCH_MAX_US (INT64_C(500) * 1000)
@@ -210,6 +211,8 @@ typedef struct LatcdSingleCandidate {
     int fd;
     struct stat identity;
     bool valid;
+    bool sync_attempted;
+    int sync_errno;
     uint8_t digest[32];
     char error[256];
 } LatcdSingleCandidate;
@@ -1717,6 +1720,23 @@ static bool single_publication_has_headroom(void)
     return enough;
 }
 
+static gpointer sync_finished_candidate(gpointer opaque)
+{
+    LatcdSingleCandidate *candidate = opaque;
+    int64_t started = g_get_monotonic_time();
+    int status;
+    do {
+        status = fsync(candidate->fd);
+    } while (status && errno == EINTR);
+    candidate->sync_errno = status ? errno : 0;
+    if (compile_timing_enabled()) {
+        fprintf(stderr, "latcd: candidate early fsync start_us=%" PRIi64
+                " elapsed_us=%" PRIi64 " status=%s\n", started,
+                g_get_monotonic_time() - started, status ? "failed" : "ok");
+    }
+    return NULL;
+}
+
 static void inspect_compiler_candidate(int socket_fd, const char *path,
                                        LatcdSingleCandidate *candidate)
 {
@@ -1770,6 +1790,13 @@ static void inspect_compiler_candidate(int socket_fd, const char *path,
         fail(candidate->error, sizeof(candidate->error), "cannot acknowledge compiler candidate");
         return;
     }
+    /* Only the finished, pinned inode is synced early. The commit point
+     * still depends on both checks, compiler success, and a successful sync. */
+    GThread *flusher = NULL;
+    if (id->st_size >= LATCD_EARLY_MODULE_SYNC_MIN) {
+        flusher = g_thread_try_new("aot-module-sync", sync_finished_candidate,
+                                   candidate, NULL);
+    }
     int64_t start = g_get_monotonic_time();
     candidate->valid = single_candidate_inspect(received, candidate->requests,
         candidate->effective, candidate->digest, candidate->error, sizeof(candidate->error));
@@ -1777,6 +1804,10 @@ static void inspect_compiler_candidate(int socket_fd, const char *path,
         fprintf(stderr, "latcd: candidate early inspect start_us=%" PRIi64
                 " elapsed_us=%" PRIi64 " status=%s\n", start,
                 g_get_monotonic_time() - start, candidate->valid ? "ok" : "failed");
+    }
+    if (flusher) {
+        g_thread_join(flusher);
+        candidate->sync_attempted = true;
     }
 }
 
@@ -4209,12 +4240,20 @@ static int commit_single_module(const LatcdConfig *config, const char *temporary
     stable_identity = stable_identity && !fstat(fd, &identity_verified) &&
         metadata_equal(&identity_before, &identity_verified);
     int64_t sync_started = g_get_monotonic_time();
-    int sync_error = fsync(fd);
+    bool sync_attempted = pinned && early->sync_attempted;
+    if (sync_attempted && early->sync_errno) {
+        fail(error, error_size, "cannot sync single-generation module: %s",
+             strerror(early->sync_errno));
+        return LATCD_STATUS_IO_ERROR;
+    }
+    int sync_error = sync_attempted ? 0 : fsync(fd);
     if ((!pinned && close(fd)) || sync_error) {
         fail(error, error_size, "cannot sync single-generation module");
         return LATCD_STATUS_IO_ERROR;
     }
-    timing_sync_phase(source_hex, current.sequence, "module_fsync", sync_started);
+    timing_sync_phase(source_hex, current.sequence,
+                      sync_attempted ? "module_fsync_already_complete" : "module_fsync",
+                      sync_started);
     digest_hex(current.module_sha256, module_hash);
     snprintf(current.module, sizeof(current.module), "%s-%s.so", source_hex, module_hash);
     g_autofree char *text = lat_single_current_encode(source, &current);

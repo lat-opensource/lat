@@ -704,9 +704,11 @@ publishing a partial module.
 For static single-generation jobs with a prepared plan and sufficient
 resources, the compiler's plan coverage check and the daemon's candidate
 inspection and SHA-256 calculation can run in parallel on the same finished
-module. The daemon still waits for compiler success and verifies the file
-identity before durable publication. Set `LATCD_SINGLE_GEN_PARALLEL_PUBLICATION=0`
-on the daemon to use the serial checks.
+module. For modules of at least 512 MiB, the daemon also tries to sync the
+finished inode during inspection. If the sync thread cannot start, the daemon
+syncs at commit as usual. Publication still requires compiler success, both
+checks, a successful sync, and the same file identity. Set
+`LATCD_SINGLE_GEN_PARALLEL_PUBLICATION=0` to use the serial publication path.
 
 For planned compiles, `shard_compile_ms` includes shard translation and native
 export; `shard_merge_ms` measures the intermediate merges in the shard loop.
