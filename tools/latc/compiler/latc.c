@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -852,6 +853,54 @@ out:
     return result;
 }
 
+static int open_plan_candidate(const char *path)
+{
+    const char *setting = getenv("LATC_SINGLE_CANDIDATE_SOCKET");
+    if (!setting || !g_ascii_isdigit(*setting)) return -1;
+    char *end;
+    gint64 socket_fd = g_ascii_strtoll(setting, &end, 10);
+    if (*end || socket_fd < 3 || socket_fd > INT_MAX) return -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    struct stat id;
+    if (fd < 0) return -1;
+    if (fstat(fd, &id) || !S_ISREG(id.st_mode) || id.st_uid != geteuid() ||
+        id.st_nlink != 1 || id.st_size <= 0 || fchmod(fd, 0444)) {
+        close(fd);
+        return -1;
+    }
+    char ready = 'M';
+    struct iovec payload = {.iov_base = &ready, .iov_len = sizeof(ready)};
+    union {
+        struct cmsghdr align;
+        char buffer[CMSG_SPACE(sizeof(fd))];
+    } control = {0};
+    struct msghdr message = {
+        .msg_iov = &payload, .msg_iovlen = 1,
+        .msg_control = control.buffer, .msg_controllen = sizeof(control.buffer),
+    };
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(fd));
+    memcpy(CMSG_DATA(header), &fd, sizeof(fd));
+    ssize_t sent;
+    do {
+        sent = sendmsg(socket_fd, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } while (sent < 0 && errno == EINTR);
+    char accepted = 0;
+    ssize_t reply = -1;
+    if (sent == 1) {
+        do {
+            reply = recv(socket_fd, &accepted, sizeof(accepted), 0);
+        } while (reply < 0 && errno == EINTR);
+    }
+    if (reply != 1 || accepted != 'A') {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "build-id") == 0) {
@@ -970,7 +1019,12 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "validate-tbplan-module")) {
         if (argc != 5) { usage(argv[0]); return 2; }
         char error[256] = {0};
-        if (latc_tbplan_validate_module(argv[2], argv[3], argv[4], error, sizeof(error))) {
+        int fd = open_plan_candidate(argv[4]);
+        int result = fd >= 0 ?
+            latc_tbplan_validate_module_fd(argv[2], argv[3], fd, error, sizeof(error)) :
+            latc_tbplan_validate_module(argv[2], argv[3], argv[4], error, sizeof(error));
+        if (fd >= 0) close(fd);
+        if (result) {
             fprintf(stderr, "latc: %s\n", error);
             return 1;
         }

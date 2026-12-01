@@ -601,6 +601,7 @@ int latc_tbplan_load_base_cfg(const char *source,
 }
 
 static int inspect_plan(const char *source, const char *directory, const char *module,
+                      int module_fd,
                       char *error, size_t error_size)
 {
     if (!private_directory(directory))
@@ -657,6 +658,8 @@ static int inspect_plan(const char *source, const char *directory, const char *m
             have_previous = true;
             hash_key(sum, kind, &keys.keys[j]);
         }
+        if (valid && module_fd >= 0 && lat_aot_v2_module_validate_tbset_fd(
+                module_fd, shard_path, error, error_size)) valid = false;
         if (valid && module && lat_aot_v2_module_validate_tbset_file(
                 module, shard_path, error, error_size)) valid = false;
         if (valid) {
@@ -670,7 +673,8 @@ static int inspect_plan(const char *source, const char *directory, const char *m
     }
     if (total != g_key_file_get_uint64(manifest, "plan", "keys", NULL) ||
         strcmp(identity, lat_file_digest_get_hex(sum))) goto out;
-    if (!module && fwrite(listing->str, 1, listing->len, stdout) != listing->len) goto out;
+    if (!module && module_fd < 0 &&
+        fwrite(listing->str, 1, listing->len, stdout) != listing->len) goto out;
     result = 0;
 out:
     if (result && error && error_size) fail(error, error_size, "invalid or incomplete translation plan");
@@ -706,11 +710,18 @@ int latc_tbplan_list_offline(const char *source, const char *input,
 int latc_tbplan_list(const char *source, const char *directory,
                       char *error, size_t error_size)
 {
-    return inspect_plan(source, directory, NULL, error, error_size);
+    return inspect_plan(source, directory, NULL, -1, error, error_size);
 }
 
 int latc_tbplan_validate_module(const char *source, const char *directory,
                                  const char *module, char *error, size_t error_size)
 {
-    return inspect_plan(source, directory, module, error, error_size);
+    return inspect_plan(source, directory, module, -1, error, error_size);
+}
+
+int latc_tbplan_validate_module_fd(const char *source, const char *directory,
+                                   int module_fd, char *error, size_t error_size)
+{
+    g_return_val_if_fail(module_fd >= 0, -1);
+    return inspect_plan(source, directory, NULL, module_fd, error, error_size);
 }

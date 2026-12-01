@@ -204,6 +204,16 @@ typedef struct LatcdColdPath {
     LatcdEffectiveConfig effective;
 } LatcdColdPath;
 
+typedef struct LatcdSingleCandidate {
+    const LatTbKeySet *requests;
+    const LatcdEffectiveConfig *effective;
+    int fd;
+    struct stat identity;
+    bool valid;
+    uint8_t digest[32];
+    char error[256];
+} LatcdSingleCandidate;
+
 typedef struct LatcdOfflinePlan {
     char *directory;
     char *output;
@@ -1649,6 +1659,127 @@ static void compiler_limits(const LatcdConfig *config)
     }
 }
 
+static bool single_candidate_unchanged(const char *path, const struct stat *id)
+{
+    struct stat named;
+    return !lstat(path, &named) && named.st_dev == id->st_dev &&
+        named.st_ino == id->st_ino && named.st_mode == id->st_mode &&
+        named.st_uid == id->st_uid && named.st_nlink == id->st_nlink &&
+        named.st_size == id->st_size &&
+        named.st_mtim.tv_sec == id->st_mtim.tv_sec &&
+        named.st_mtim.tv_nsec == id->st_mtim.tv_nsec &&
+        named.st_ctim.tv_sec == id->st_ctim.tv_sec &&
+        named.st_ctim.tv_nsec == id->st_ctim.tv_nsec;
+}
+
+static bool single_candidate_inspect(int fd, const LatTbKeySet *requests,
+    const LatcdEffectiveConfig *effective, uint8_t digest[32],
+    char *error, size_t error_size)
+{
+    LatAotExpectedV2 expected = {
+        .available_features = LAT_AOT_FEATURE_LBT | LAT_AOT_FEATURE_LSX | LAT_AOT_FEATURE_LASX,
+    };
+    memcpy(expected.source_sha256, requests->source_sha256, 32);
+    expected_codegen_id(expected.codegen_id);
+    LatTbKeySet embedded = {0};
+    LatAotModuleInfoV2 info;
+    bool exact = !lat_aot_v2_module_inspect_single_candidate_fd(fd, &expected,
+        effective->digest, requests->sequence, &info, &embedded, digest,
+        error, error_size) && embedded.count == requests->count &&
+        !memcmp(embedded.keys, requests->keys, embedded.count * sizeof(*embedded.keys));
+    lat_tb_key_set_destroy(&embedded);
+    if (!exact && !error[0]) {
+        fail(error, error_size, "embedded requests differ from accepted TBSET");
+    }
+    return exact;
+}
+
+static bool single_publication_has_headroom(void)
+{
+    const uint64_t minimum_kib = UINT64_C(2) << 20;
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_AS, &limit) ||
+        (limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < minimum_kib * 1024)) {
+        return false;
+    }
+    FILE *meminfo = fopen("/proc/meminfo", "re");
+    if (!meminfo) return false;
+    bool enough = false;
+    char line[256];
+    while (fgets(line, sizeof(line), meminfo)) {
+        uint64_t available;
+        if (sscanf(line, "MemAvailable: %" SCNu64 " kB", &available) == 1) {
+            enough = available >= minimum_kib;
+            break;
+        }
+    }
+    fclose(meminfo);
+    return enough;
+}
+
+static void inspect_compiler_candidate(int socket_fd, const char *path,
+                                       LatcdSingleCandidate *candidate)
+{
+    char ready;
+    int received;
+    struct iovec payload = {.iov_base = &ready, .iov_len = sizeof(ready)};
+    union {
+        struct cmsghdr align;
+        char buffer[CMSG_SPACE(sizeof(received))];
+    } control;
+    struct msghdr message = {
+        .msg_iov = &payload, .msg_iovlen = 1,
+        .msg_control = control.buffer, .msg_controllen = CMSG_LEN(sizeof(received)),
+    };
+    ssize_t size;
+    do {
+        size = recvmsg(socket_fd, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    } while (size < 0 && errno == EINTR);
+    if (size < 0) return;
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    if (!header || header->cmsg_level != SOL_SOCKET ||
+        header->cmsg_type != SCM_RIGHTS || header->cmsg_len != CMSG_LEN(sizeof(received))) {
+        return;
+    }
+    memcpy(&received, CMSG_DATA(header), sizeof(received));
+    candidate->fd = received;
+    struct stat *id = &candidate->identity;
+    int flags = fcntl(received, F_GETFL);
+    if (size != 1 || ready != 'M' || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+        flags < 0 || (flags & O_ACCMODE) != O_RDONLY || fstat(received, id) ||
+        !S_ISREG(id->st_mode) || id->st_uid != geteuid() || id->st_nlink != 1 ||
+        id->st_size <= 0 || (id->st_mode & 07777) != 0444 ||
+        !single_candidate_unchanged(path, id)) {
+        fail(candidate->error, sizeof(candidate->error), "invalid compiler candidate handoff");
+        return;
+    }
+    if (!single_publication_has_headroom()) {
+        if (compile_timing_enabled()) {
+            fprintf(stderr, "latcd: serial candidate inspect reason=resource_headroom\n");
+        }
+        close(received);
+        candidate->fd = -1;
+        return;
+    }
+    /* Only acknowledge the handoff once both readers can use the pinned inode. */
+    ssize_t ack;
+    do {
+        ack = send(socket_fd, "A", 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } while (ack < 0 && errno == EINTR);
+    if (ack != 1) {
+        fail(candidate->error, sizeof(candidate->error), "cannot acknowledge compiler candidate");
+        return;
+    }
+    int64_t start = g_get_monotonic_time();
+    candidate->valid = single_candidate_inspect(received, candidate->requests,
+        candidate->effective, candidate->digest, candidate->error, sizeof(candidate->error));
+    if (compile_timing_enabled()) {
+        fprintf(stderr, "latcd: candidate early inspect start_us=%" PRIi64
+                " elapsed_us=%" PRIi64 " status=%s\n", start,
+                g_get_monotonic_time() - start, candidate->valid ? "ok" : "failed");
+    }
+}
+
 static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
                         uint32_t compiler_threads, bool competing,
                         const char *source, const char *tbset,
@@ -1658,6 +1789,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
                         const char *output_native,
                         const char *output, const uint8_t digest[32], const char *prepared_plan,
                         const LatcdSourcePlan *source_plan,
+                        LatcdSingleCandidate *candidate,
                         char *error, size_t error_size)
 {
     if (validate_toolchain(config, error, error_size)) {
@@ -1788,7 +1920,13 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     g_autofree char *direct_pack_environment = effective_path && requests_path &&
         !base_native && !base_module && !output_native && direct_pack ?
         g_strdup_printf("LATC_SINGLE_GEN_DIRECT_PACK=%s", direct_pack) : NULL;
-    const char *environment[32];
+    int handoff[2] = {-1, -1};
+    char handoff_environment[64];
+    if (candidate && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff) == 0) {
+        snprintf(handoff_environment, sizeof(handoff_environment),
+                 "LATC_SINGLE_CANDIDATE_SOCKET=%d", handoff[1]);
+    }
+    const char *environment[40];
     size_t environment_count = 0;
     environment[environment_count++] = "PATH=/usr/bin:/bin";
     environment[environment_count++] = "LANG=C";
@@ -1835,6 +1973,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (plan_environment) environment[environment_count++] = plan_environment;
     if (direct_pack_environment) environment[environment_count++] = direct_pack_environment;
     environment[environment_count++] = "LATC_SKIP_FINAL_INSPECT=1";
+    if (handoff[1] >= 0) environment[environment_count++] = handoff_environment;
     environment[environment_count] = NULL;
     int64_t compiler_started = g_get_monotonic_time();
     pid_t child = fork();
@@ -1851,10 +1990,13 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
 #endif
         }
         compiler_limits(config);
+        if (handoff[1] >= 0) (void)fcntl(handoff[1], F_SETFD, 0);
         execve(config->compiler, (char *const *)argv, (char *const *)environment);
         _exit(127);
     }
+    if (handoff[1] >= 0) close(handoff[1]);
     if (child < 0) {
+        if (handoff[0] >= 0) close(handoff[0]);
         g_free(library_path);
         g_free(temporary_path);
         g_free(guest_prefix);
@@ -1876,11 +2018,26 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         kill(-child, SIGTERM);
     }
     int status = 0;
-    pid_t waited;
+    pid_t waited = 0;
     struct rusage usage = {0};
-    do {
-        waited = wait4(child, &status, 0, &usage);
-    } while (waited < 0 && errno == EINTR);
+    if (handoff[0] >= 0) {
+        struct pollfd ready = {.fd = handoff[0], .events = POLLIN};
+        /* A compiler may exit before sending, even with live descendants. */
+        while (!waited) {
+            int result = poll(&ready, 1, 50);
+            if (result) break;
+            do {
+                waited = wait4(child, &status, WNOHANG, &usage);
+            } while (waited < 0 && errno == EINTR);
+        }
+        if (waited >= 0) inspect_compiler_candidate(handoff[0], output, candidate);
+        close(handoff[0]);
+    }
+    if (!waited) {
+        do {
+            waited = wait4(child, &status, 0, &usage);
+        } while (waited < 0 && errno == EINTR);
+    }
     /*
      * Compiler shell scripts can exit after SIGTERM while a grandchild keeps
      * translating in the compiler's process group.  Do not lose the PGID
@@ -4002,51 +4159,58 @@ static bool single_publish_failpoint(const char *name)
  * manifest to restore or native image to retain. */
 static int commit_single_module(const LatcdConfig *config, const char *temporary,
     const char *candidate, const LatTbKeySet *requests, const LatcdEffectiveConfig *effective,
-    GArray *evictions, char *error, size_t error_size)
+    const LatcdSingleCandidate *early, GArray *evictions, char *error, size_t error_size)
 {
     const uint8_t *source = requests->source_sha256;
     char source_hex[65], module_hash[65];
     digest_hex(source, source_hex);
     LatSingleCurrent current = {.sequence = requests->sequence};
     memcpy(current.config_sha256, effective->digest, 32);
-    LatAotExpectedV2 expected = {
-        .available_features = LAT_AOT_FEATURE_LBT | LAT_AOT_FEATURE_LSX | LAT_AOT_FEATURE_LASX,
-    };
-    memcpy(expected.source_sha256, source, 32);
-    expected_codegen_id(expected.codegen_id);
     if (hex_digest(LATC_BUILD_ID, current.build_id)) {
         fail(error, error_size, "invalid single-generation build identity");
         return LATCD_STATUS_INVALID_MODULE;
     }
-    int fd = open(candidate, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    bool pinned = early->fd >= 0;
+    int fd;
     struct stat staged;
-    if (fd < 0 || fstat(fd, &staged) || !S_ISREG(staged.st_mode) ||
-        staged.st_uid != geteuid() || staged.st_nlink != 1 || staged.st_size <= 0 ||
-        fchmod(fd, 0444)) {
-        if (fd >= 0) close(fd);
-        fail(error, error_size, "cannot protect single-generation candidate");
-        return LATCD_STATUS_IO_ERROR;
-    }
     bool want_identity = trusted_identities_enabled();
     struct stat identity_before, identity_verified;
-    bool stable_identity = want_identity && !fstat(fd, &identity_before);
-    LatTbKeySet embedded = {0};
-    LatAotModuleInfoV2 info;
-    bool exact = !lat_aot_v2_module_inspect_single_candidate_fd(fd, &expected,
-        current.config_sha256, current.sequence, &info, &embedded,
-        current.module_sha256, error, error_size) && embedded.count == requests->count &&
-        !memcmp(embedded.keys, requests->keys, embedded.count * sizeof(*embedded.keys));
-    lat_tb_key_set_destroy(&embedded);
-    if (!exact) {
-        close(fd);
-        if (!error[0]) fail(error, error_size, "embedded requests differ from accepted TBSET");
-        return LATCD_STATUS_INVALID_MODULE;
+    bool stable_identity;
+    if (pinned) {
+        if (!early->valid) {
+            g_strlcpy(error, early->error, error_size);
+            return LATCD_STATUS_INVALID_MODULE;
+        }
+        if (!single_candidate_unchanged(candidate, &early->identity)) {
+            fail(error, error_size, "single-generation candidate changed after handoff");
+            return LATCD_STATUS_INVALID_MODULE;
+        }
+        fd = early->fd;
+        staged = early->identity;
+        identity_before = early->identity;
+        stable_identity = want_identity;
+        memcpy(current.module_sha256, early->digest, sizeof(current.module_sha256));
+    } else {
+        fd = open(candidate, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0 || fstat(fd, &staged) || !S_ISREG(staged.st_mode) ||
+            staged.st_uid != geteuid() || staged.st_nlink != 1 || staged.st_size <= 0 ||
+            fchmod(fd, 0444)) {
+            if (fd >= 0) close(fd);
+            fail(error, error_size, "cannot protect single-generation candidate");
+            return LATCD_STATUS_IO_ERROR;
+        }
+        stable_identity = want_identity && !fstat(fd, &identity_before);
+        if (!single_candidate_inspect(fd, requests, effective, current.module_sha256,
+                                      error, error_size)) {
+            close(fd);
+            return LATCD_STATUS_INVALID_MODULE;
+        }
     }
     stable_identity = stable_identity && !fstat(fd, &identity_verified) &&
         metadata_equal(&identity_before, &identity_verified);
     int64_t sync_started = g_get_monotonic_time();
     int sync_error = fsync(fd);
-    if (close(fd) || sync_error) {
+    if ((!pinned && close(fd)) || sync_error) {
         fail(error, error_size, "cannot sync single-generation module");
         return LATCD_STATUS_IO_ERROR;
     }
@@ -4081,6 +4245,11 @@ static int commit_single_module(const LatcdConfig *config, const char *temporary
     struct stat before_link;
     stable_identity = stable_identity && !lstat(candidate, &before_link) &&
         metadata_equal(&identity_verified, &before_link);
+    if (pinned && !single_candidate_unchanged(candidate, &staged)) {
+        fail(error, error_size, "single-generation candidate changed before publication");
+        status = LATCD_STATUS_INVALID_MODULE;
+        goto done;
+    }
     if (link(candidate, final)) goto done;
     linked = true;
     struct stat installed;
@@ -4274,6 +4443,9 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
     g_autofree char *plan_path = NULL;
     LatcdSourcePlan source_plan = {.sequence = sequence};
     LatTbKeySet requests = {0};
+    LatcdSingleCandidate early = {
+        .requests = &requests, .effective = &job->effective, .fd = -1,
+    };
     int status = LATCD_STATUS_BAD_REQUEST;
     memcpy(response->source_sha256, source, 32);
     gsize size;
@@ -4306,7 +4478,7 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
         }
         if (run_compiler(config, worker_index, job->compiler_threads, job->competing,
                 snapshot, NULL, false, effective_path, NULL, false,
-                NULL, NULL, NULL, static_path, source, NULL, &source_plan,
+                NULL, NULL, NULL, static_path, source, NULL, &source_plan, NULL,
                 error, sizeof(error))) {
             status = LATCD_STATUS_COMPILE_FAILED;
             goto done;
@@ -4348,11 +4520,15 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
         job->offline_plan, tbset, sequence, job->source_key, &requests) : NULL;
     if (!prepared) g_clear_pointer(&job->offline_plan, offline_plan_free);
     if (stop_requested) goto done;
+    bool overlap = prepared && job->single_static_requests && !job->competing &&
+        job->compiler_threads >= 4 &&
+        g_strcmp0(getenv("LATCD_SINGLE_GEN_PARALLEL_PUBLICATION"), "0");
     job->compiler_attempts++;
     if (run_compiler(config, worker_index, job->compiler_threads, job->competing,
             snapshot, tbset, false, effective_path, request_path ? request_path : tbset,
             job->single_static_requests, NULL, NULL,
-            NULL, module, source, prepared, NULL, error, sizeof(error))) {
+            NULL, module, source, prepared, NULL, overlap ? &early : NULL,
+            error, sizeof(error))) {
         status = LATCD_STATUS_COMPILE_FAILED;
         goto done;
     }
@@ -4366,8 +4542,9 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
     offline_remove_directory(plan_root);
     job->single_evictions = g_array_new(FALSE, FALSE, sizeof(LatcdSingleEviction));
     status = commit_single_module(config, temporary, module, &requests, &job->effective,
-                                  job->single_evictions, error, sizeof(error));
+                                  &early, job->single_evictions, error, sizeof(error));
 done:
+    if (early.fd >= 0) close(early.fd);
     g_clear_pointer(&job->offline_plan, offline_plan_free);
     if (module) unlink(module);
     if (stage) rmdir(stage);
@@ -4736,7 +4913,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
                                        compiler_threads, competing, snapshot,
                                        compile_tbset, static_tbset, NULL, NULL, false,
                                        base_native, base_module, native,
-                                       module, digest, NULL, NULL, error, sizeof(error));
+                                       module, digest, NULL, NULL, NULL, error, sizeof(error));
     if (compiler_result) {
         if (!base_native) {
             status = LATCD_STATUS_COMPILE_FAILED;
@@ -4768,7 +4945,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
                                        full_compile_tbset, static_tbset, NULL, NULL, false,
-                                       NULL, NULL, native, module, digest, NULL, NULL,
+                                       NULL, NULL, native, module, digest, NULL, NULL, NULL,
                                        error, sizeof(error));
         if (compiler_result) {
             status = LATCD_STATUS_COMPILE_FAILED;
@@ -4811,7 +4988,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
         compiler_result = run_compiler(config, worker_index,
                                        compiler_threads, competing, snapshot,
                                        full_compile_tbset, static_tbset, NULL, NULL, false,
-                                       NULL, NULL, native, module, digest, NULL, NULL,
+                                       NULL, NULL, native, module, digest, NULL, NULL, NULL,
                                        error, sizeof(error));
         if (compiler_result) {
             status = LATCD_STATUS_COMPILE_FAILED;

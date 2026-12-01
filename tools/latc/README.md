@@ -701,6 +701,13 @@ ordinary path. Jobs without sealed Stage1 or using a native base/output also
 retain the ordinary path. A direct-pack failure fails the job without
 publishing a partial module.
 
+For static single-generation jobs with a prepared plan and sufficient
+resources, the compiler's plan coverage check and the daemon's candidate
+inspection and SHA-256 calculation can run in parallel on the same finished
+module. The daemon still waits for compiler success and verifies the file
+identity before durable publication. Set `LATCD_SINGLE_GEN_PARALLEL_PUBLICATION=0`
+on the daemon to use the serial checks.
+
 For planned compiles, `shard_compile_ms` includes shard translation and native
 export; `shard_merge_ms` measures the intermediate merges in the shard loop.
 Both are subphases of `translation_shards_ms`, not additional elapsed time.

@@ -250,6 +250,18 @@ static void test_large_coverage(const char *directory, const char *latc)
     g_assert_cmpint(lat_aot_v2_module_validate_tbset_file(old, input,
         error, sizeof(error)), ==, -1);
     g_assert_nonnull(strstr(error, "covered=2 total=3"));
+    int pinned = g_open(next, O_RDONLY | O_CLOEXEC, 0);
+    g_assert_cmpint(pinned, >=, 0);
+    g_assert_cmpint(g_unlink(next), ==, 0);
+    g_assert_cmpint(lat_aot_v2_module_validate_tbset_fd(pinned, input,
+        error, sizeof(error)), ==, 0);
+    g_assert_cmpint(close(pinned), ==, 0);
+    pinned = g_open(old, O_RDONLY | O_CLOEXEC, 0);
+    g_assert_cmpint(pinned, >=, 0);
+    g_assert_cmpint(lat_aot_v2_module_validate_tbset_fd(pinned, input,
+        error, sizeof(error)), ==, -1);
+    g_assert_nonnull(strstr(error, "covered=2 total=3"));
+    g_assert_cmpint(close(pinned), ==, 0);
     if (latc) {
         g_assert_cmpint(g_chmod(old, 0600), ==, 0);
         int module_fd = g_open(old, O_RDWR, 0);

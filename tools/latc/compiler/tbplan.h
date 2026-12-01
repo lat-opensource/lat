@@ -31,6 +31,8 @@ int latc_tbplan_list_offline(const char *source, const char *input,
                               char *error, size_t error_size);
 int latc_tbplan_validate_module(const char *source, const char *directory,
                                  const char *module, char *error, size_t error_size);
+int latc_tbplan_validate_module_fd(const char *source, const char *directory,
+                                   int module_fd, char *error, size_t error_size);
 int latc_tbplan_load_base_cfg(const char *source,
                               const char *directory, const char *config_path,
                               CfgProgram *program, uint8_t digest[32],

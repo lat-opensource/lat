@@ -579,15 +579,15 @@ out:
     return result;
 }
 
-static int module_missing_tbset_file(
-    const char *path, const char *tbset_path, LatAotModuleInfoV2 *info,
+static int module_missing_tbset(
+    GMappedFile *mapping, const char *tbset_path, LatAotModuleInfoV2 *info,
     LatTbKeySet *missing, size_t *requested_count,
     char *error, size_t error_size)
 {
     memset(missing, 0, sizeof(*missing));
     LatTbKeySet tbset = {0};
     ModuleTbView actual;
-    if (module_tb_view_open(path, info, &actual, error, error_size)) {
+    if (module_tb_view_init(mapping, info, &actual, error, error_size)) {
         return -1;
     }
     if (lat_tb_key_set_read_file_mode(tbset_path, info->note.source_sha256,
@@ -632,18 +632,18 @@ int lat_aot_v2_module_missing_tbset_file(
         return fail(error, error_size,
                     "invalid missing module TB set arguments");
     }
-    return module_missing_tbset_file(path, tbset_path, info, missing, NULL,
-                                     error, error_size);
+    return module_missing_tbset(module_map(path, error, error_size),
+                                tbset_path, info, missing, NULL, error, error_size);
 }
 
-int lat_aot_v2_module_inspect_and_validate_tbset_file(
-    const char *path, const char *tbset_path, LatAotModuleInfoV2 *info,
+static int module_validate_tbset(
+    GMappedFile *mapping, const char *tbset_path, LatAotModuleInfoV2 *info,
     char *error, size_t error_size)
 {
     LatTbKeySet missing = {0};
     size_t requested = 0;
-    if (module_missing_tbset_file(path, tbset_path, info, &missing,
-                                  &requested, error, error_size)) {
+    if (module_missing_tbset(mapping, tbset_path, info, &missing,
+                             &requested, error, error_size)) {
         return -1;
     }
     int result = 0;
@@ -656,4 +656,20 @@ int lat_aot_v2_module_inspect_and_validate_tbset_file(
     }
     lat_tb_key_set_destroy(&missing);
     return result;
+}
+
+int lat_aot_v2_module_inspect_and_validate_tbset_file(
+    const char *path, const char *tbset_path, LatAotModuleInfoV2 *info,
+    char *error, size_t error_size)
+{
+    return module_validate_tbset(module_map(path, error, error_size),
+                                 tbset_path, info, error, error_size);
+}
+
+int lat_aot_v2_module_validate_tbset_fd(int fd, const char *tbset_path,
+                                       char *error, size_t error_size)
+{
+    LatAotModuleInfoV2 info;
+    return module_validate_tbset(module_map_fd(fd, error, error_size),
+                                 tbset_path, &info, error, error_size);
 }
