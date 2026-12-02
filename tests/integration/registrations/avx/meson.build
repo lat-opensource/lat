@@ -1,3 +1,28 @@
+if 'CONFIG_LATX_AVX_OPT' in config_host
+  foreach guest : [['x86_64', '64'], ['i386', '32']]
+    if guest[0] + '-linux-user' in target_dirs
+      foreach lsx : [false, true]
+        latx_integration_tests += [{
+          'name': 'test-avx-memory-gather-' + guest[0] + (lsx ? '-lsx' : ''),
+          'runner': find_program('python3'),
+          'args': [files('../../test-avx-memory.py'),
+                   emulators['latx-' + guest[0]], files('../../avx-memory-access.asm'),
+                   '--guest-bits', guest[1]] + (lsx ? ['--lsx'] : []),
+          'timeout': lsx ? 600 : 120,
+        }]
+      endforeach
+      latx_integration_tests += [{
+        'name': 'test-avx-memory-gather-' + guest[0] + '-aot',
+        'runner': find_program('python3'),
+        'args': [files('../../test-avx-memory.py'),
+                 emulators['latx-' + guest[0]], files('../../avx-memory-access.asm'),
+                 '--guest-bits', guest[1], '--aot'],
+        'timeout': 300,
+      }]
+    endif
+  endforeach
+endif
+
 if 'x86_64-linux-user' in target_dirs
   foreach cvt_option : ['0', '1']
     latx_integration_tests += [{

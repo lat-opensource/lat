@@ -6508,6 +6508,33 @@ static void flush_gather_dest_ymmh_zero(IR1_OPND *opnd)
     }
 }
 
+static void gen_avx_gather_lane(IR2_OPND dest, IR2_OPND mask,
+                                IR2_OPND address, int lane, bool quad)
+{
+    IR2_OPND selected = ra_alloc_itemp();
+    IR2_OPND skip = ra_alloc_label();
+
+    if (quad) {
+        la_xvpickve2gr_d(selected, mask, lane);
+    } else {
+        la_xvpickve2gr_w(selected, mask, lane);
+    }
+    la_bge(selected, zero_ir2_opnd, skip);
+    gen_test_page_flag(address, 0, PAGE_READ, quad ? 8 : 4);
+    if (quad) {
+        la_ld_d(address, address, 0);
+        la_xvinsgr2vr_d(dest, address, lane);
+        la_xvinsgr2vr_d(mask, zero_ir2_opnd, lane);
+    } else {
+        la_ld_w(address, address, 0);
+        la_xvinsgr2vr_w(dest, address, lane);
+        la_xvinsgr2vr_w(mask, zero_ir2_opnd, lane);
+    }
+    /* Keep completed lanes visible if a later lane faults. */
+    la_label(skip);
+    ra_free_temp(selected);
+}
+
 bool translate_vpgatherdd(IR1_INST *pir1)
 {
     if (!option_enable_lasx) {
@@ -6527,12 +6554,9 @@ bool translate_vpgatherdd(IR1_INST *pir1)
     IR2_OPND index_op = ra_alloc_xmm(ir1_opnd_vsib_index_reg_num(opnd1));
     IR2_OPND temp_addr = ra_alloc_itemp();
     IR2_OPND temp_index = ra_alloc_itemp();
-    IR2_OPND temp_mask = ra_alloc_ftemp();
-    IR2_OPND temp_dest = ra_alloc_ftemp();
     bool has_base = ir1_opnd_has_base(opnd1);
     longx offset = ir1_opnd_simm(opnd1);
 
-    la_xvslti_w(temp_mask, mask, 0);
     li_guest_addr(temp_addr, offset);
     if(has_base){
         IR2_OPND base_op = ra_alloc_gpr(ir1_opnd_base_reg_num(opnd1));
@@ -6543,60 +6567,51 @@ bool translate_vpgatherdd(IR1_INST *pir1)
     la_xvpickve2gr_w(temp_index, index_op, 0);
     adjust_vsib_index(temp_index, temp_addr, temp_index,
                     ir1_opnd_scale(opnd1));
-    la_ld_w(temp_index, temp_index, 0);
-    la_xvinsgr2vr_w(temp_dest, temp_index, 0);
+    gen_avx_gather_lane(dest, mask, temp_index, 0, false);
 
     /* fetch the second element in vsib */
     la_xvpickve2gr_w(temp_index, index_op, 1);
     adjust_vsib_index(temp_index, temp_addr, temp_index,
                     ir1_opnd_scale(opnd1));
-    la_ld_w(temp_index, temp_index, 0);
-    la_xvinsgr2vr_w(temp_dest, temp_index, 1);
+    gen_avx_gather_lane(dest, mask, temp_index, 1, false);
 
     /* fetch the third element in vsib */
     la_xvpickve2gr_w(temp_index, index_op, 2);
     adjust_vsib_index(temp_index, temp_addr, temp_index,
                     ir1_opnd_scale(opnd1));
-    la_ld_w(temp_index, temp_index, 0);
-    la_xvinsgr2vr_w(temp_dest, temp_index, 2);
+    gen_avx_gather_lane(dest, mask, temp_index, 2, false);
 
     /* fetch the fourth element in vsib */
     la_xvpickve2gr_w(temp_index, index_op, 3);
     adjust_vsib_index(temp_index, temp_addr, temp_index,
                     ir1_opnd_scale(opnd1));
-    la_ld_w(temp_index, temp_index, 0);
-    la_xvinsgr2vr_w(temp_dest, temp_index, 3);
+    gen_avx_gather_lane(dest, mask, temp_index, 3, false);
 
     if(ir1_opnd_is_ymm(opnd0)){
         /* fetch the fifth element in vsib */
         la_xvpickve2gr_w(temp_index, index_op, 4);
         adjust_vsib_index(temp_index, temp_addr, temp_index,
                         ir1_opnd_scale(opnd1));
-        la_ld_w(temp_index, temp_index, 0);
-        la_xvinsgr2vr_w(temp_dest, temp_index, 4);
+        gen_avx_gather_lane(dest, mask, temp_index, 4, false);
 
         /* fetch the sixth element in vsib */
         la_xvpickve2gr_w(temp_index, index_op, 5);
         adjust_vsib_index(temp_index, temp_addr, temp_index,
                         ir1_opnd_scale(opnd1));
-        la_ld_w(temp_index, temp_index, 0);
-        la_xvinsgr2vr_w(temp_dest, temp_index, 5);
+        gen_avx_gather_lane(dest, mask, temp_index, 5, false);
 
         /* fetch the seventh element in vsib */
         la_xvpickve2gr_w(temp_index, index_op, 6);
         adjust_vsib_index(temp_index, temp_addr, temp_index,
                         ir1_opnd_scale(opnd1));
-        la_ld_w(temp_index, temp_index, 0);
-        la_xvinsgr2vr_w(temp_dest, temp_index, 6);
+        gen_avx_gather_lane(dest, mask, temp_index, 6, false);
 
         /* fetch the eighth element in vsib */
         la_xvpickve2gr_w(temp_index, index_op, 7);
         adjust_vsib_index(temp_index, temp_addr, temp_index,
                         ir1_opnd_scale(opnd1));
-        la_ld_w(temp_index, temp_index, 0);
-        la_xvinsgr2vr_w(temp_dest, temp_index, 7);
+        gen_avx_gather_lane(dest, mask, temp_index, 7, false);
     }
-    la_xvbitsel_v(dest, dest, temp_dest, temp_mask);
     la_xvxor_v(mask, mask, mask);
     if(ir1_opnd_is_xmm(opnd0))
         set_high128_xreg_to_zero(dest);
@@ -6619,12 +6634,9 @@ bool translate_vpgatherqd(IR1_INST *pir1)
     IR2_OPND index_op = ra_alloc_xmm(ir1_opnd_vsib_index_reg_num(opnd1));
     IR2_OPND temp_addr = ra_alloc_itemp();
     IR2_OPND temp_index = ra_alloc_itemp();
-    IR2_OPND temp_mask = ra_alloc_ftemp();
-    IR2_OPND temp_dest = ra_alloc_ftemp();
     bool has_base = ir1_opnd_has_base(opnd1);
     longx offset = ir1_opnd_simm(opnd1);
 
-    la_xvslti_w(temp_mask, mask, 0);
     li_guest_addr(temp_addr, offset);
     if(has_base){
         IR2_OPND base_op = ra_alloc_gpr(ir1_opnd_base_reg_num(opnd1));
@@ -6635,40 +6647,31 @@ bool translate_vpgatherqd(IR1_INST *pir1)
     la_xvpickve2gr_d(temp_index, index_op, 0);
     adjust_vsib_index(temp_index, temp_addr, temp_index,
                     ir1_opnd_scale(opnd1));
-    la_ld_w(temp_index, temp_index, 0);
-    la_xvinsgr2vr_w(temp_dest, temp_index, 0);
+    gen_avx_gather_lane(dest, mask, temp_index, 0, false);
 
     /* fetch the second element in vsib */
     la_xvpickve2gr_d(temp_index, index_op, 1);
     adjust_vsib_index(temp_index, temp_addr, temp_index,
                     ir1_opnd_scale(opnd1));
-    la_ld_w(temp_index, temp_index, 0);
-    la_xvinsgr2vr_w(temp_dest, temp_index, 1);
+    gen_avx_gather_lane(dest, mask, temp_index, 1, false);
 
     if(ir1_index_reg_is_ymm(opnd1)){
         /* fetch the third element in vsib */
         la_xvpickve2gr_d(temp_index, index_op, 2);
         adjust_vsib_index(temp_index, temp_addr, temp_index,
                         ir1_opnd_scale(opnd1));
-        la_ld_w(temp_index, temp_index, 0);
-        la_xvinsgr2vr_w(temp_dest, temp_index, 2);
+        gen_avx_gather_lane(dest, mask, temp_index, 2, false);
 
         /* fetch the fourth element in vsib */
         la_xvpickve2gr_d(temp_index, index_op, 3);
         adjust_vsib_index(temp_index, temp_addr, temp_index,
                         ir1_opnd_scale(opnd1));
-        la_ld_w(temp_index, temp_index, 0);
-        la_xvinsgr2vr_w(temp_dest, temp_index, 3);
+        gen_avx_gather_lane(dest, mask, temp_index, 3, false);
     }
-    if(ir1_index_reg_is_ymm(opnd1)) {
-        la_xvbitsel_v(dest, dest, temp_dest, temp_mask);
-        set_high128_xreg_to_zero(dest);
+    if (!ir1_index_reg_is_ymm(opnd1)) {
+        la_vinsgr2vr_d(dest, zero_ir2_opnd, 1);
     }
-    else {
-        la_xvbitsel_v(temp_dest, dest, temp_dest, temp_mask);
-        la_xvxor_v(dest, dest, dest);
-        la_xvinsve0_d(dest, temp_dest, 0);
-    }
+    set_high128_xreg_to_zero(dest);
     la_xvxor_v(mask, mask, mask);
 
     return true;
@@ -6693,12 +6696,9 @@ bool translate_vpgatherdq(IR1_INST *pir1)
     IR2_OPND index_op = ra_alloc_xmm(ir1_opnd_vsib_index_reg_num(opnd1));
     IR2_OPND temp_addr = ra_alloc_itemp();
     IR2_OPND temp_index = ra_alloc_itemp();
-    IR2_OPND temp_mask = ra_alloc_ftemp();
-    IR2_OPND temp_dest = ra_alloc_ftemp();
     bool has_base = ir1_opnd_has_base(opnd1);
     longx offset = ir1_opnd_simm(opnd1);
 
-    la_xvslti_d(temp_mask, mask, 0);
     li_guest_addr(temp_addr, offset);
     if(has_base){
         IR2_OPND base_op = ra_alloc_gpr(ir1_opnd_base_reg_num(opnd1));
@@ -6709,32 +6709,27 @@ bool translate_vpgatherdq(IR1_INST *pir1)
     la_xvpickve2gr_w(temp_index, index_op, 0);
     adjust_vsib_index(temp_index, temp_addr, temp_index,
                     ir1_opnd_scale(opnd1));
-    la_ld_d(temp_index, temp_index, 0);
-    la_xvinsgr2vr_d(temp_dest, temp_index, 0);
+    gen_avx_gather_lane(dest, mask, temp_index, 0, true);
 
     /* fetch the second element in vsib */
     la_xvpickve2gr_w(temp_index, index_op, 1);
     adjust_vsib_index(temp_index, temp_addr, temp_index,
                     ir1_opnd_scale(opnd1));
-    la_ld_d(temp_index, temp_index, 0);
-    la_xvinsgr2vr_d(temp_dest, temp_index, 1);
+    gen_avx_gather_lane(dest, mask, temp_index, 1, true);
 
     if(ir1_opnd_is_ymm(opnd0)){
         /* fetch the third element in vsib */
         la_xvpickve2gr_w(temp_index, index_op, 2);
         adjust_vsib_index(temp_index, temp_addr, temp_index,
                         ir1_opnd_scale(opnd1));
-        la_ld_d(temp_index, temp_index, 0);
-        la_xvinsgr2vr_d(temp_dest, temp_index, 2);
+        gen_avx_gather_lane(dest, mask, temp_index, 2, true);
 
         /* fetch the fourth element in vsib */
         la_xvpickve2gr_w(temp_index, index_op, 3);
         adjust_vsib_index(temp_index, temp_addr, temp_index,
                         ir1_opnd_scale(opnd1));
-        la_ld_d(temp_index, temp_index, 0);
-        la_xvinsgr2vr_d(temp_dest, temp_index, 3);
+        gen_avx_gather_lane(dest, mask, temp_index, 3, true);
     }
-    la_xvbitsel_v(dest, dest, temp_dest, temp_mask);
     if(ir1_opnd_is_xmm(opnd0)) {
         set_high128_xreg_to_zero(dest);
     }
@@ -6762,12 +6757,9 @@ bool translate_vpgatherqq(IR1_INST *pir1)
     IR2_OPND index_op = ra_alloc_xmm(ir1_opnd_vsib_index_reg_num(opnd1));
     IR2_OPND temp_addr = ra_alloc_itemp();
     IR2_OPND temp_index = ra_alloc_itemp();
-    IR2_OPND temp_mask = ra_alloc_ftemp();
-    IR2_OPND temp_dest = ra_alloc_ftemp();
     bool has_base = ir1_opnd_has_base(opnd1);
     longx offset = ir1_opnd_simm(opnd1);
 
-    la_xvslti_d(temp_mask, mask, 0);
     li_guest_addr(temp_addr, offset);
     if(has_base){
         IR2_OPND base_op = ra_alloc_gpr(ir1_opnd_base_reg_num(opnd1));
@@ -6778,32 +6770,27 @@ bool translate_vpgatherqq(IR1_INST *pir1)
     la_xvpickve2gr_d(temp_index, index_op, 0);
     adjust_vsib_index(temp_index, temp_addr, temp_index,
                     ir1_opnd_scale(opnd1));
-    la_ld_d(temp_index, temp_index, 0);
-    la_xvinsgr2vr_d(temp_dest, temp_index, 0);
+    gen_avx_gather_lane(dest, mask, temp_index, 0, true);
 
     /* fetch the second element in vsib */
     la_xvpickve2gr_d(temp_index, index_op, 1);
     adjust_vsib_index(temp_index, temp_addr, temp_index,
                     ir1_opnd_scale(opnd1));
-    la_ld_d(temp_index, temp_index, 0);
-    la_xvinsgr2vr_d(temp_dest, temp_index, 1);
+    gen_avx_gather_lane(dest, mask, temp_index, 1, true);
 
     if(ir1_opnd_is_ymm(opnd0)){
         /* fetch the third element in vsib */
         la_xvpickve2gr_d(temp_index, index_op, 2);
         adjust_vsib_index(temp_index, temp_addr, temp_index,
                         ir1_opnd_scale(opnd1));
-        la_ld_d(temp_index, temp_index, 0);
-        la_xvinsgr2vr_d(temp_dest, temp_index, 2);
+        gen_avx_gather_lane(dest, mask, temp_index, 2, true);
 
         /* fetch the fourth element in vsib */
         la_xvpickve2gr_d(temp_index, index_op, 3);
         adjust_vsib_index(temp_index, temp_addr, temp_index,
                         ir1_opnd_scale(opnd1));
-        la_ld_d(temp_index, temp_index, 0);
-        la_xvinsgr2vr_d(temp_dest, temp_index, 3);
+        gen_avx_gather_lane(dest, mask, temp_index, 3, true);
     }
-    la_xvbitsel_v(dest, dest, temp_dest, temp_mask);
     if(ir1_opnd_is_xmm(opnd0)) {
         set_high128_xreg_to_zero(dest);
     }
