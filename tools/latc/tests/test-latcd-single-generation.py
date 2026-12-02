@@ -377,7 +377,7 @@ def main():
 
     direct_options = {"LATC_TBPLAN_BATCH_SIZE": "1"}
     direct = work / "direct"
-    with serve("direct", direct, **direct_options):
+    with serve("direct", direct, **direct_options, LATCD_RAM_LINK_OBJECT="0"):
         out = run("direct-precompile", precompile + [effective, "/" + guest.name], env)
         assert b"compiled=1\nfailed=0" in out.stdout
         assert_pair(direct)
@@ -390,11 +390,11 @@ def main():
     assert not list(tmp.iterdir()), list(tmp.iterdir())
 
     # Holding the native reservation must not block the linker or prevent
-    # publishing a complete module when the opt-in path is requested.
+    # publishing a complete module when the default RAM link path is busy.
     ram_busy = work / "ram-busy"
     with latc.open("rb") as slot:
         fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with serve("ram-busy", ram_busy, **direct_options, LATCD_RAM_LINK_OBJECT="1"):
+        with serve("ram-busy", ram_busy, **direct_options):
             out = run("ram-busy-precompile", precompile + [effective, "/" + guest.name], env)
             assert b"compiled=1\nfailed=0" in out.stdout
             assert_pair(ram_busy)

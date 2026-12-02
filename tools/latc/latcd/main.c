@@ -2065,9 +2065,10 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         !base_native && !base_module && !output_native && direct_pack ?
         g_strdup_printf("LATC_SINGLE_GEN_DIRECT_PACK=%s", direct_pack) : NULL;
     const char *shard_memory = getenv("LATCD_NATIVE_SHARD_MEMORY");
+    const char *link_memory = getenv("LATCD_RAM_LINK_OBJECT");
     bool ram_link_object = single_static_requests && effective_path && requests_path &&
         !base_native && !base_module && !output_native &&
-        g_strcmp0(getenv("LATCD_RAM_LINK_OBJECT"), "1") == 0;
+        (!link_memory || !strcmp(link_memory, "1"));
     int handoff[2] = {-1, -1};
     char handoff_environment[64];
     if (candidate && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff) == 0) {

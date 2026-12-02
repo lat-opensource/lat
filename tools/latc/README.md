@@ -710,9 +710,10 @@ cache format. Set `LATCD_NATIVE_SHARD_MEMORY=0` on the daemon (or
 `LATC_NATIVE_SHARD_MEMORY=0` for a direct compiler invocation) to keep all
 shards file-backed.
 
-`LATCD_RAM_LINK_OBJECT=1` opts static single-generation direct-pack jobs into
-assembling `module-text.o` in a private, size-limited ramfs. It is off by
-default. The linker reads the same object through a read-only descriptor;
+Static single-generation direct-pack jobs also try to assemble
+`module-text.o` in a private, size-limited ramfs by default. Set
+`LATCD_RAM_LINK_OBJECT=0` on the daemon to keep link objects file-backed.
+The linker reads the same object through a read-only descriptor;
 the final module and manifest still use the normal publication paths. The
 2 GiB object cap shares the native shards' compiler-inode reservation, so
 the two reservations cannot overlap for that compiler. The link job uses
