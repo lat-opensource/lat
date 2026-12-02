@@ -264,16 +264,17 @@ static int write_all_at(int fd, const void *data, size_t size, off_t offset)
     return 0;
 }
 
-int lat_tb_key_set_write_fd(int fd, const LatTbKeySet *set,
-                            char *error, size_t error_size)
+int lat_tb_key_set_write_fd_mode(int fd, const LatTbKeySet *set, uint32_t flags,
+                                 char *error, size_t error_size)
 {
     if (fd < 0 || !set || (set->count && !set->keys) ||
-        set->count > TB_KEY_FILE_RECORDS_MAX) {
+        set->count > TB_KEY_FILE_RECORDS_MAX ||
+        (flags != code64_flags && flags != LAT_AOT_TB_PARALLEL)) {
         errno = EINVAL;
         return fail(error, error_size, "invalid TB key set output");
     }
     for (size_t i = 0; i < set->count; i++) {
-        if (!key_valid(&set->keys[i], code64_flags) ||
+        if (!key_valid(&set->keys[i], flags) ||
             (i && key_compare(&set->keys[i - 1], &set->keys[i]) >= 0)) {
             errno = EINVAL;
             return fail(error, error_size,
@@ -296,6 +297,12 @@ int lat_tb_key_set_write_fd(int fd, const LatTbKeySet *set,
                     strerror(errno));
     }
     return 0;
+}
+
+int lat_tb_key_set_write_fd(int fd, const LatTbKeySet *set,
+                            char *error, size_t error_size)
+{
+    return lat_tb_key_set_write_fd_mode(fd, set, code64_flags, error, error_size);
 }
 
 int lat_tb_key_set_append_submission_config(int fd, const void *config,

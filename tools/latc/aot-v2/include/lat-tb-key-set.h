@@ -49,6 +49,8 @@ int lat_tb_key_set_read_file_mode(const char *path,
                                  char *error, size_t error_size);
 int lat_tb_key_set_write_fd(int fd, const LatTbKeySet *set,
                             char *error, size_t error_size);
+int lat_tb_key_set_write_fd_mode(int fd, const LatTbKeySet *set, uint32_t flags,
+                                 char *error, size_t error_size);
 /* Only runtime PE submissions, not persisted sets, carry a config trailer. */
 int lat_tb_key_set_read_submission_fd(int fd, const uint8_t expected_source[32],
     LatTbKeySet *set, void *config, size_t capacity, size_t *config_size,

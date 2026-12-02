@@ -233,10 +233,11 @@ static int module_tb_view_init(GMappedFile *mapping, LatAotModuleInfoV2 *info,
             sizeof(LatAotTbV2)),
     };
     LatAotTbV2 previous = {0};
+    const uint32_t flags = lat_aot_module_tb_flags(info->note.module_flags);
     for (size_t i = 0; check_order && i < view->count; i++) {
         LatAotTbV2 tb;
         module_tb_at(view, i, &tb);
-        if (tb.flags != (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL) ||
+        if (tb.flags != flags ||
             (i && module_tb_key_compare(&previous, &tb) >= 0)) {
             fail(error, error_size, "AOT TB key %zu is invalid or unordered", i);
             goto failed;
@@ -292,11 +293,10 @@ static inline bool requested_tb_matches(const LatAotTbV2 *tb,
 
 static int inspect_exact_request(const ModuleTbView *actual,
                                  const unsigned char *records,
-                                 uint64_t text_size,
+                                 uint64_t text_size, uint32_t flags,
                                  char *error, size_t error_size)
 {
     uint64_t previous_rva = 0;
-    const uint32_t flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL;
 
     for (size_t i = 0; i < actual->count; i++) {
         LatAotTbV2 tb;
@@ -393,16 +393,16 @@ static int inspect_single_fd(
         goto out;
     }
     const unsigned char *records = file + request->sh_offset + sizeof(keys);
+    const uint32_t flags = lat_aot_module_tb_flags(info->note.module_flags);
     if (keys.record_count == actual.count) {
         /* Equal counts force a one-to-one match of the two sorted tables. */
-        if (inspect_exact_request(&actual, records, info->text_size,
+        if (inspect_exact_request(&actual, records, info->text_size, flags,
                                   error, error_size)) {
             goto out;
         }
         goto export_request;
     }
     size_t matched = 0;
-    const uint32_t flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL;
     LatTbKey key;
     uint64_t previous_rva = 0;
     if (keys.record_count) {
@@ -590,8 +590,9 @@ static int module_missing_tbset_file(
     if (module_tb_view_open(path, info, &actual, error, error_size)) {
         return -1;
     }
-    if (lat_tb_key_set_read_file(tbset_path, info->note.source_sha256,
-                                 &tbset, error, error_size)) {
+    if (lat_tb_key_set_read_file_mode(tbset_path, info->note.source_sha256,
+            NULL, lat_aot_module_tb_flags(info->note.module_flags), &tbset,
+            error, error_size)) {
         g_mapped_file_unref(actual.mapping);
         return -1;
     }

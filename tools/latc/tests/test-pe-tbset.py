@@ -99,18 +99,35 @@ def test_worker(latc, runner, wine, work, pe32):
                                 ("test.exe", "keys", "native", "effective"))
     base, source = fixture(pe32)
     pe.write_bytes(source)
-    write_key(pe, keys, ENTRY, PARALLEL if pe32 else CODE64 | PARALLEL)
+    flags = PARALLEL if pe32 else CODE64 | PARALLEL
+    write_key(pe, keys, ENTRY, flags)
     env = os.environ | {"LATX_AOT": "0", "LATX_AOT_V2": "1",
                         "LATX_AOT_V2_AUTOSTART": "0"}
     run([runner, "-latc-translation-config-single", "-latc-translation-config-out",
          config, wine], env=env)
     env |= {"LATC_TBSET_SELECTION": "exact", "LATC_SINGLE_GEN_CONFIG_VERIFY": str(config)}
-    script = Path(__file__).resolve().parents[1] / "scripts/compile-native-image.sh"
-    run([script, "--module", latc, runner, pe, native, keys], env=env)
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    run([scripts / "compile-native-image.sh", "--module", latc, runner,
+         pe, native, keys], env=env)
     info = json.loads(run([latc, "inspect-native", "--json", native]))
     assert info["preferred_guest_base"] == base and info["guest_entry"] == base + ENTRY
     assert info["guest_size"] == len(source) and info["tbs"] == 1
     assert info["pc_maps"] == (3 if pe32 else 2), info
+
+    module = work / "module.so"
+    run([scripts / "link-aot-v2-module.sh", latc, native,
+         runner.parent.parent / "lib", module], env=env)
+    run([latc, "validate-module-tbset", module, keys])
+    exported = work / "exported"
+    run([latc, "emit-module-tbset", module, "-o", exported])
+    assert exported.read_bytes() == keys.read_bytes()
+
+    write_key(pe, keys, ENTRY, flags ^ CODE64)
+    run([latc, "validate-module-tbset", module, keys], "TB key 0 is invalid")
+    write_key(pe, keys, ENTRY + 1, flags)
+    missing = work / "missing"
+    run([latc, "missing-module-tbset", module, keys, "-o", missing])
+    assert missing.read_bytes() == keys.read_bytes()
 
 
 if __name__ == "__main__":

@@ -288,7 +288,8 @@ static int missing_module_tbset(const char *module, const char *input,
                      strerror(errno));
             result = -1;
         } else {
-            result = lat_tb_key_set_write_fd(fd, &missing, error, sizeof(error));
+            result = lat_tb_key_set_write_fd_mode(fd, &missing,
+                lat_aot_module_tb_flags(info.note.module_flags), error, sizeof(error));
             if (close(fd) && !result) {
                 snprintf(error, sizeof(error), "cannot close delta TB set: %s",
                          strerror(errno));
@@ -880,8 +881,8 @@ int main(int argc, char **argv)
             return 1;
         }
         int fd = open(argv[4], O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        int result = fd < 0 ? -1 : lat_tb_key_set_write_fd(
-            fd, &keys, error, sizeof(error));
+        int result = fd < 0 ? -1 : lat_tb_key_set_write_fd_mode(fd, &keys,
+            lat_aot_module_tb_flags(info.note.module_flags), error, sizeof(error));
         if (fd < 0) {
             snprintf(error, sizeof(error), "cannot create TB set: %s",
                      strerror(errno));

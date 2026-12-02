@@ -51,6 +51,8 @@ enum LatAotModuleFlagV2 {
     LAT_AOT_MODULE_COMPACT_PC_MAP = 1u << 7,
     /* Host records followed by the same number of uint32_t guest RVAs. */
     LAT_AOT_MODULE_SPLIT_PC_MAP = 1u << 8,
+    /* Fixed-base PE32 with i386 translation blocks. */
+    LAT_AOT_MODULE_PE32 = 1u << 9,
 };
 
 #define LAT_AOT_MODULE_SYNTHETIC_FIXTURE (UINT64_C(1) << 63)
@@ -60,6 +62,12 @@ enum LatAotTbFlagV2 {
     LAT_AOT_TB_CODE64 = 1u << 0,
     LAT_AOT_TB_PARALLEL = 1u << 1,
 };
+
+static inline uint32_t lat_aot_module_tb_flags(uint64_t module_flags)
+{
+    return LAT_AOT_TB_PARALLEL |
+           (module_flags & LAT_AOT_MODULE_PE32 ? 0 : LAT_AOT_TB_CODE64);
+}
 
 enum LatAotPcMapFlagV2 {
     LAT_AOT_PC_MAP_DYNAMIC_STATE = 1u << 0,

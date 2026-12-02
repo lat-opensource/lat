@@ -1983,6 +1983,9 @@ static int emit_metadata(const char *path, const ModulePack *pack,
         "LAT_AOT_MODULE_COMPACT_PC_MAP|" : "";
     const char *compact_tb_flag = pack->compact_tb_table ?
         "LAT_AOT_MODULE_COMPACT_TB_TABLE|" : "";
+    /* PE native validation has already bound every TB to the source machine. */
+    const char *pe32_flag = pe_config && pack->tbs[0].flags == LAT_AOT_TB_PARALLEL ?
+        "LAT_AOT_MODULE_PE32|" : "";
     fprintf(file,
         "#include \"lat-aot-v2.h\"\n#include <elf.h>\n"
         "#define MAGIC { 'L','A','T','A','O','T','2',0 }\n"
@@ -1993,9 +1996,10 @@ static int emit_metadata(const char *path, const ModulePack *pack,
         "static const Note note = { {4,sizeof(LatAotNoteV2),0x4c415432},"
         "\"LAT\", { MAGIC,2,sizeof(LatAotNoteV2),"
         "LAT_AOT_MODULE_PARTIAL|LAT_AOT_MODULE_READONLY_TEXT|"
-        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s%s%s,"
+        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s%s%s%s,"
         "LAT_AOT_V2_REQUIRED_BASE_FEATURES|LAT_AOT_FEATURE_LASX,{ ",
-        relocatable_flag, compact_tb_flag, compact_pc_map_flag, guest_slot_flag);
+        relocatable_flag, compact_tb_flag, compact_pc_map_flag, pe32_flag,
+        guest_slot_flag);
     print_bytes(file, pack->header->guest_sha256);
     fprintf(file, " },{ ");
     print_bytes(file, codegen);
@@ -2013,9 +2017,10 @@ static int emit_metadata(const char *path, const ModulePack *pack,
         "const LatAotModuleV2 lat_aot_module_v2 = {"
         "MAGIC,2,sizeof(LatAotModuleV2),"
         "LAT_AOT_MODULE_PARTIAL|LAT_AOT_MODULE_READONLY_TEXT|"
-        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s%s%s,"
+        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s%s%s%s,"
         "LAT_AOT_V2_REQUIRED_BASE_FEATURES|LAT_AOT_FEATURE_LASX,{ ",
-        relocatable_flag, compact_tb_flag, compact_pc_map_flag, guest_slot_flag);
+        relocatable_flag, compact_tb_flag, compact_pc_map_flag, pe32_flag,
+        guest_slot_flag);
     print_bytes(file, pack->header->guest_sha256);
     fprintf(file, " },{ ");
     print_bytes(file, codegen);
