@@ -4592,9 +4592,13 @@ static const char *offline_plan_build(LatcdOfflinePlan *plan, const char *tbset,
     bool parallel_cfg_write = compiler_threads >= 2 &&
         requests->count >= LATCD_OFFLINE_CFG_WRITE_MIN_KEYS &&
         g_strcmp0(getenv("LATCD_OFFLINE_CFG_WRITE_OVERLAP"), "0");
-    const char *grant = parallel_cfg_write ? "P" : "G";
+    char grant = parallel_cfg_write ? 'P' : 'G';
+    if (parallel_cfg_write && compiler_threads >= 3 &&
+        g_strcmp0(getenv("LATCD_OFFLINE_CLOSURE_PARALLEL"), "0")) {
+        grant = '0' + MIN(compiler_threads, 4u);
+    }
     if (same &&
-        !link(tbset, plan->canonical) && send(plan->gate, grant, 1, MSG_NOSIGNAL) == 1) {
+        !link(tbset, plan->canonical) && send(plan->gate, &grant, 1, MSG_NOSIGNAL) == 1) {
         int64_t deadline = g_get_monotonic_time() + LATCD_OFFLINE_ANALYSIS_US;
         while (!stop_requested && g_get_monotonic_time() < deadline) {
             int status;

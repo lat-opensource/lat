@@ -79,13 +79,16 @@ def check_offline_worker(latc, guest, probe, root, config, config_env, raw_data)
         ('grant', None),
         ('parallel', None),
         ('parallel-artifact', None),
+        ('parallel-closure', None),
         ('cancel', b'cancelled before release'),
         ('invalid', b'cancelled before release'),
+        ('invalid-budget', b'cancelled before release'),
         ('timeout', b'gate timed out'),
         ('source', b'source changed before release'),
         ('config', b'configuration changed before release'),
         ('uncanonical', b'requires a canonical TB set sequence'),
         ('parallel-artifact-uncanonical', b'requires a canonical TB set sequence'),
+        ('parallel-closure-uncanonical', b'requires a canonical TB set sequence'),
     ):
         job = root / ('offline-' + mode)
         job.mkdir(mode=0o700)
@@ -116,8 +119,12 @@ def check_offline_worker(latc, guest, probe, root, config, config_env, raw_data)
                         source.write_bytes(source.read_bytes() + b'changed')
                     if mode == 'config':
                         config.write_bytes(other_config.read_bytes())
-                    command = b'P' if mode.startswith('parallel-artifact') else b'G'
-                    proc.stdin.write(b'X' if mode == 'invalid' else command)
+                    command = {'invalid': b'X', 'invalid-budget': b'5'}.get(mode, b'G')
+                    if mode.startswith('parallel-artifact'):
+                        command = b'P'
+                    if mode.startswith('parallel-closure'):
+                        command = b'4'
+                    proc.stdin.write(command)
                     proc.stdin.flush()
                 if mode != 'timeout':
                     proc.stdin.close()

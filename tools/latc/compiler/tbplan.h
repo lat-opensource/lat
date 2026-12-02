@@ -11,8 +11,9 @@ int latc_tbplan_write(const char *source, const char *input, const char *directo
                        const char *config_path,
                        char *error, size_t error_size);
 /* Private compiler job. The owner stages canonical input before sending 'G'
- * on stdin, or 'P' when two compiler threads are available. EOF, invalid
- * input or timeout never creates a plan. */
+ * on stdin, 'P' to allow a concurrent CFG writer, or a digit '2' to '4'
+ * to also grant that many total workers to the writer and the closure.
+ * EOF, invalid input or timeout never creates a plan. */
 int latc_tbplan_write_offline(const char *source, const char *input,
                                const char *directory, const char *raw_output,
                                size_t batch_size, size_t work_budget,

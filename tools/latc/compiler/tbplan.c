@@ -168,6 +168,7 @@ typedef struct PlanCfgWriter {
     char error[512];
     gint64 elapsed_us;
     int status;
+    gint completed;
 } PlanCfgWriter;
 
 static gpointer write_base_cfg(gpointer opaque)
@@ -177,7 +178,17 @@ static gpointer write_base_cfg(gpointer opaque)
     writer->status = latc_plan_cfg_write(writer->path, writer->identity,
         &writer->graph, writer->info, writer->error, sizeof(writer->error));
     writer->elapsed_us = latc_cfg_timing_elapsed(started);
+    g_atomic_int_set(&writer->completed, true);
     return NULL;
+}
+
+static void finish_base_cfg(GThread **thread, PlanCfgWriter *writer)
+{
+    if (*thread) {
+        g_thread_join(*thread);
+        *thread = NULL;
+        g_free(writer->graph.tbs);
+    }
 }
 
 static bool cfg_writer_has_headroom(size_t count)
@@ -221,6 +232,7 @@ static int write_plan_static_tbset(const char *path, const char *source,
 
 static int offline_plan_wait(const StaticPlanInput *gate, const char *source,
                              const CfgProgram *program, bool *parallel_artifact,
+                             unsigned *admitted_workers,
                              char *error, size_t error_size)
 {
     size_t written = 0;
@@ -245,9 +257,11 @@ static int offline_plan_wait(const StaticPlanInput *gate, const char *source,
         char command;
         ssize_t count = read(control.fd, &command, 1);
         if (count < 0 && errno == EINTR) continue;
-        if (count != 1 || (command != 'G' && command != 'P'))
+        bool parallel_closure = count == 1 && command >= '2' && command <= '4';
+        if (count != 1 || (command != 'G' && command != 'P' && !parallel_closure))
             return fail(error, error_size, "offline plan cancelled before release");
-        *parallel_artifact = command == 'P';
+        *parallel_artifact = command == 'P' || parallel_closure;
+        if (parallel_closure) *admitted_workers = command - '0';
         return 0;
     }
 }
@@ -303,6 +317,7 @@ static int tbplan_write(const char *source, const char *input, const char *direc
     GThread *writer_thread = NULL;
     gint64 artifact_start = 0, writer_start = 0, writer_wait = 0;
     bool allow_parallel_artifact = false;
+    unsigned admitted_workers = 0, closure_workers = 0;
     bool made_directory = false;
     bool made_input = false;
     int result = -1;
@@ -343,7 +358,7 @@ static int tbplan_write(const char *source, const char *input, const char *direc
     if (generated) {
         if (generated->raw_output) {
             if (offline_plan_wait(generated, source, &program, &allow_parallel_artifact,
-                                  error, error_size)) goto out;
+                                  &admitted_workers, error, error_size)) goto out;
         } else {
             size_t written;
             if (write_plan_static_tbset(input, source, &program, generated->sequence,
@@ -443,7 +458,19 @@ static int tbplan_write(const char *source, const char *input, const char *direc
     }
     discovery_us = latc_cfg_timing_elapsed(discovery_start);
     gint64 closure_start = cfg_start ? g_get_monotonic_time() : 0;
-    closure = latc_tb_closure_new(source, &program, options.root_workers,
+    bool parallel_artifact = writer_thread != NULL;
+    if (admitted_workers && writer_thread && g_atomic_int_get(&writer.completed)) {
+        /* Reclaim the completed writer's slot, but never wait for a live
+         * writer just to start an additional closure scanner. */
+        finish_base_cfg(&writer_thread, &writer);
+        if (writer.status) {
+            fail(error, error_size, "%s", writer.error);
+            goto out;
+        }
+    }
+    closure_workers = admitted_workers ?
+        admitted_workers - (writer_thread != NULL) : options.root_workers;
+    closure = latc_tb_closure_new(source, &program, closure_workers,
                                  error, error_size);
     if (!closure) goto out;
     bool done = false;
@@ -473,13 +500,10 @@ static int tbplan_write(const char *source, const char *input, const char *direc
     latc_tbset_filter_static_keys(source, base, (LatTbKey *)sets[1]->data, &supported);
     g_array_set_size(sets[1], supported);
     closure_us = latc_cfg_timing_elapsed(closure_start);
-    bool parallel_artifact = writer_thread != NULL;
     if (writer_thread) {
         gint64 started = latc_cfg_timing_start();
-        g_thread_join(writer_thread);
-        writer_thread = NULL;
+        finish_base_cfg(&writer_thread, &writer);
         writer_wait = latc_cfg_timing_elapsed(started);
-        g_free(writer.graph.tbs);
         if (writer.status) {
             fail(error, error_size, "%s", writer.error);
             goto out;
@@ -570,18 +594,15 @@ write_shards:;
                 " plan_discovery_ms=%" G_GINT64_FORMAT
                 " plan_closure_ms=%" G_GINT64_FORMAT
                 " plan_shard_write_ms=%" G_GINT64_FORMAT
-                " plan_sync_ms=%" G_GINT64_FORMAT "\n",
+                " plan_sync_ms=%" G_GINT64_FORMAT " plan_closure_workers=%u plan_workers_admitted=%u\n",
                 source_sha, discovery_us / 1000, closure_us / 1000,
-                write_us / 1000, sync_us / 1000);
+                write_us / 1000, sync_us / 1000, closure_workers, admitted_workers);
     }
     if (!result) fprintf(stderr,
         "latc: discovery plan complete required=%u static=%zu shards=%zu frontier=0\n",
         sets[0]->len, exact_static ? requested.count : (size_t)sets[1]->len, shards);
 out:
-    if (writer_thread) {
-        g_thread_join(writer_thread);
-        g_free(writer.graph.tbs);
-    }
+    finish_base_cfg(&writer_thread, &writer);
     if (result) {
         if (made_input) unlink(input);
         for (guint i = 0; i < created->len; i++) unlink(g_ptr_array_index(created, i));
