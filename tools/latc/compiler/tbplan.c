@@ -15,11 +15,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glib.h>
+#include <inttypes.h>
 #include <linux/fs.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -158,6 +160,50 @@ typedef struct StaticPlanInput {
     unsigned cfg_workers;
 } StaticPlanInput;
 
+typedef struct PlanCfgWriter {
+    CfgProgram graph;
+    const char *path;
+    const LatcPlanCfgIdentity *identity;
+    LatcPlanCfgInfo *info;
+    char error[512];
+    gint64 elapsed_us;
+    int status;
+} PlanCfgWriter;
+
+static gpointer write_base_cfg(gpointer opaque)
+{
+    PlanCfgWriter *writer = opaque;
+    gint64 started = latc_cfg_timing_start();
+    writer->status = latc_plan_cfg_write(writer->path, writer->identity,
+        &writer->graph, writer->info, writer->error, sizeof(writer->error));
+    writer->elapsed_us = latc_cfg_timing_elapsed(started);
+    return NULL;
+}
+
+static bool cfg_writer_has_headroom(size_t count)
+{
+    const uint64_t headroom_kib = UINT64_C(8) << 20;
+    struct rlimit limit;
+    if (count < 1 || count > (UINT64_C(256) << 20) / sizeof(CfgTb) ||
+        g_get_num_processors() < 4 || getrlimit(RLIMIT_AS, &limit) ||
+        (limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < headroom_kib * 1024)) {
+        return false;
+    }
+    FILE *file = fopen("/proc/meminfo", "re");
+    if (!file) return false;
+    bool enough = false;
+    char line[256];
+    while (fgets(line, sizeof(line), file)) {
+        uint64_t available;
+        if (sscanf(line, "MemAvailable: %" SCNu64 " kB", &available) == 1) {
+            enough = available >= headroom_kib;
+            break;
+        }
+    }
+    fclose(file);
+    return enough;
+}
+
 static int write_plan_static_tbset(const char *path, const char *source,
                                   const CfgProgram *program, uint64_t sequence,
                                   size_t *written, char *error, size_t error_size)
@@ -174,7 +220,8 @@ static int write_plan_static_tbset(const char *path, const char *source,
 }
 
 static int offline_plan_wait(const StaticPlanInput *gate, const char *source,
-                             const CfgProgram *program, char *error, size_t error_size)
+                             const CfgProgram *program, bool *parallel_artifact,
+                             char *error, size_t error_size)
 {
     size_t written = 0;
     if (write_plan_static_tbset(gate->raw_output, source, program, 0, &written,
@@ -198,8 +245,9 @@ static int offline_plan_wait(const StaticPlanInput *gate, const char *source,
         char command;
         ssize_t count = read(control.fd, &command, 1);
         if (count < 0 && errno == EINTR) continue;
-        if (count != 1 || command != 'G')
+        if (count != 1 || (command != 'G' && command != 'P'))
             return fail(error, error_size, "offline plan cancelled before release");
+        *parallel_artifact = command == 'P';
         return 0;
     }
 }
@@ -247,9 +295,14 @@ static int tbplan_write(const char *source, const char *input, const char *direc
     char *source_sha = NULL;
     g_autofree char *staging = NULL;
     g_autofree char *input_sha = NULL;
+    g_autofree char *artifact_path = NULL;
     const char *output_dir = directory;
     LatcPlanCfgIdentity cfg_identity = {.analysis_options = LATC_PLAN_CFG_JUMP_TABLES};
     LatcPlanCfgInfo cfg_info = {0};
+    PlanCfgWriter writer = {0};
+    GThread *writer_thread = NULL;
+    gint64 artifact_start = 0, writer_start = 0, writer_wait = 0;
+    bool allow_parallel_artifact = false;
     bool made_directory = false;
     bool made_input = false;
     int result = -1;
@@ -289,7 +342,8 @@ static int tbplan_write(const char *source, const char *input, const char *direc
     gint64 cfg_us = latc_cfg_timing_elapsed(cfg_start);
     if (generated) {
         if (generated->raw_output) {
-            if (offline_plan_wait(generated, source, &program, error, error_size)) goto out;
+            if (offline_plan_wait(generated, source, &program, &allow_parallel_artifact,
+                                  error, error_size)) goto out;
         } else {
             size_t written;
             if (write_plan_static_tbset(input, source, &program, generated->sequence,
@@ -314,7 +368,7 @@ static int tbplan_write(const char *source, const char *input, const char *direc
         }
     }
     if (write_cfg) {
-        gint64 artifact_start = latc_cfg_timing_start();
+        artifact_start = latc_cfg_timing_start();
         if (!source_sha) source_sha = file_sha(source, true);
         if (!parse_sha(source_sha, cfg_identity.source)) {
             fail(error, error_size, "cannot hash plan source");
@@ -328,15 +382,31 @@ static int tbplan_write(const char *source, const char *input, const char *direc
         }
         made_directory = true;
         output_dir = staging;
-        g_autofree char *path = g_build_filename(staging, LATC_PLAN_CFG_NAME, NULL);
-        if (latc_plan_cfg_write(path, &cfg_identity, &program, &cfg_info,
-                                 error, error_size)) goto out;
-        g_ptr_array_add(created, g_steal_pointer(&path));
-        if (artifact_start) {
-            fprintf(stderr, "latc: compile timing source=%s plan_cfg_write_ms=%"
-                    G_GINT64_FORMAT " plan_cfg_bytes=%" G_GUINT64_FORMAT "\n",
-                    source_sha, latc_cfg_timing_elapsed(artifact_start) / 1000,
-                    cfg_info.bytes);
+        artifact_path = g_build_filename(staging, LATC_PLAN_CFG_NAME, NULL);
+        g_ptr_array_add(created, g_strdup(artifact_path));
+        writer = (PlanCfgWriter){ .graph = program, .path = artifact_path,
+                                 .identity = &cfg_identity, .info = &cfg_info };
+        if (allow_parallel_artifact && cfg_writer_has_headroom(program.tb_count)) {
+            /* TBSET apply mutates/resizes the TB array; the other tables stay
+             * read-only until the writer joins. */
+            CfgTb *snapshot = g_try_new(CfgTb, program.tb_count);
+            if (snapshot) {
+                memcpy(snapshot, program.tbs, program.tb_count * sizeof(*snapshot));
+                writer.graph.tbs = snapshot;
+                writer_start = latc_cfg_timing_start();
+                writer_thread = g_thread_try_new("latc-plan-cfg", write_base_cfg, &writer, NULL);
+                if (!writer_thread) {
+                    g_free(snapshot);
+                    writer.graph.tbs = program.tbs;
+                }
+            }
+        }
+        if (!writer_thread) {
+            write_base_cfg(&writer);
+            if (writer.status) {
+                fail(error, error_size, "%s", writer.error);
+                goto out;
+            }
         }
     }
     gint64 discovery_start = cfg_start ? g_get_monotonic_time() : 0;
@@ -403,6 +473,26 @@ static int tbplan_write(const char *source, const char *input, const char *direc
     latc_tbset_filter_static_keys(source, base, (LatTbKey *)sets[1]->data, &supported);
     g_array_set_size(sets[1], supported);
     closure_us = latc_cfg_timing_elapsed(closure_start);
+    bool parallel_artifact = writer_thread != NULL;
+    if (writer_thread) {
+        gint64 started = latc_cfg_timing_start();
+        g_thread_join(writer_thread);
+        writer_thread = NULL;
+        writer_wait = latc_cfg_timing_elapsed(started);
+        g_free(writer.graph.tbs);
+        if (writer.status) {
+            fail(error, error_size, "%s", writer.error);
+            goto out;
+        }
+    }
+    if (artifact_start) {
+        fprintf(stderr, "latc: compile timing source=%s plan_cfg_write_ms=%"
+                G_GINT64_FORMAT " plan_cfg_bytes=%" G_GUINT64_FORMAT "\n",
+                source_sha, writer.elapsed_us / 1000, cfg_info.bytes);
+        fprintf(stderr, "latc: plan artifact timing parallel=%d prepare_us=%" G_GINT64_FORMAT
+                " wait_us=%" G_GINT64_FORMAT "\n", parallel_artifact,
+                parallel_artifact ? writer_start - artifact_start : 0, writer_wait);
+    }
 write_shards:;
     gint64 write_start = cfg_start ? g_get_monotonic_time() : 0;
     gint64 sync_us = 0;
@@ -488,6 +578,10 @@ write_shards:;
         "latc: discovery plan complete required=%u static=%zu shards=%zu frontier=0\n",
         sets[0]->len, exact_static ? requested.count : (size_t)sets[1]->len, shards);
 out:
+    if (writer_thread) {
+        g_thread_join(writer_thread);
+        g_free(writer.graph.tbs);
+    }
     if (result) {
         if (made_input) unlink(input);
         for (guint i = 0; i < created->len; i++) unlink(g_ptr_array_index(created, i));

@@ -97,6 +97,7 @@ static long superseded_grace_seconds(void);
 #define LATCD_MAX_SESSION_PARTICIPANTS 4096u
 #define LATCD_MAX_DEFERRED_SOURCES 4096u
 #define LATCD_OFFLINE_GATE_MS 120000
+#define LATCD_OFFLINE_CFG_WRITE_MIN_KEYS (UINT64_C(1) << 20)
 #define LATCD_OFFLINE_ANALYSIS_US (180 * G_USEC_PER_SEC)
 
 static bool single_generation_enabled(void)
@@ -4578,7 +4579,7 @@ static bool source_plan_enabled(const char *snapshot)
 
 static const char *offline_plan_build(LatcdOfflinePlan *plan, const char *tbset,
                                       uint64_t sequence, const char *source,
-                                      const LatTbKeySet *requests)
+                                      const LatTbKeySet *requests, uint32_t compiler_threads)
 {
     if (!plan) return NULL;
     LatTbKeySet raw = {0};
@@ -4588,8 +4589,12 @@ static const char *offline_plan_build(LatcdOfflinePlan *plan, const char *tbset,
         !raw.sequence && raw.count == requests->count &&
         !memcmp(raw.keys, requests->keys, sizeof(*raw.keys) * raw.count);
     lat_tb_key_set_destroy(&raw);
+    bool parallel_cfg_write = compiler_threads >= 2 &&
+        requests->count >= LATCD_OFFLINE_CFG_WRITE_MIN_KEYS &&
+        g_strcmp0(getenv("LATCD_OFFLINE_CFG_WRITE_OVERLAP"), "0");
+    const char *grant = parallel_cfg_write ? "P" : "G";
     if (same &&
-        !link(tbset, plan->canonical) && send(plan->gate, "G", 1, MSG_NOSIGNAL) == 1) {
+        !link(tbset, plan->canonical) && send(plan->gate, grant, 1, MSG_NOSIGNAL) == 1) {
         int64_t deadline = g_get_monotonic_time() + LATCD_OFFLINE_ANALYSIS_US;
         while (!stop_requested && g_get_monotonic_time() < deadline) {
             int status;
@@ -4699,7 +4704,7 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
     }
     module = g_build_filename(stage, "module.so", NULL);
     const char *prepared = plan_path ? plan_path : first_canonical_set ? offline_plan_build(
-        job->offline_plan, tbset, sequence, job->source_key, &requests) : NULL;
+        job->offline_plan, tbset, sequence, job->source_key, &requests, job->compiler_threads) : NULL;
     if (!prepared) g_clear_pointer(&job->offline_plan, offline_plan_free);
     if (stop_requested) goto done;
     bool overlap = prepared && job->single_static_requests && !job->competing &&
