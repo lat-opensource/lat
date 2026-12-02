@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "module-pack.h"
 #include "config-host.h"
 
@@ -7,6 +11,7 @@
 #include "lat-eflags-link.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <glib.h>
 #include <limits.h>
 #include <stddef.h>
@@ -15,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 _Static_assert((unsigned int)LAT_NATIVE_PC_MAP_DYNAMIC_STATE ==
                (unsigned int)LAT_AOT_PC_MAP_DYNAMIC_STATE,
@@ -3326,10 +3332,31 @@ int lat_aot_v2_emit_module_sources_from_shards(
     LatNativeImageHeaderV2 summary = {0};
     uint8_t pe_config[LAT_NATIVE_CONFIG_CAPACITY];
     int result = -1;
+    const char *descriptor_text = getenv("LATC_STAGE1_SHARD_FDS");
+    g_auto(GStrv) descriptors = descriptor_text ?
+        g_strsplit(descriptor_text, ",", count + 1) : NULL;
+    if (descriptors && g_strv_length(descriptors) != count) {
+        return fail(error, error_size, "invalid native shard descriptor count");
+    }
     for (size_t i = 0; i < count; i++) {
         NativeShard *s = &shards[i];
-        g_autofree char *path = g_strdup_printf("%s/shard-%zu.native", directory, i);
-        s->mapping = g_mapped_file_new(path, FALSE, NULL);
+        if (!descriptors || !strcmp(descriptors[i], "-1")) {
+            g_autofree char *path = g_strdup_printf("%s/shard-%zu.native", directory, i);
+            s->mapping = g_mapped_file_new(path, FALSE, NULL);
+        } else {
+            char *end;
+            const char *text = descriptors[i];
+            int64_t fd = g_ascii_strtoll(text, &end, 10);
+            int seals = fd >= 3 && fd <= INT_MAX ? fcntl(fd, F_GET_SEALS) : -1;
+            int required = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+            if (end == text || *end || fd == guest_fd || seals < 0 ||
+                (seals & required) != required) {
+                fail(error, error_size, "invalid sealed native shard %zu", i);
+                goto out;
+            }
+            s->mapping = g_mapped_file_new_from_fd(fd, FALSE, NULL);
+            close(fd);
+        }
         if (!s->mapping) {
             fail(error, error_size, "cannot map native shard %zu", i);
             goto out;

@@ -281,17 +281,24 @@ if [ "$planned" -eq 1 ]; then
     shard_compile_ns=0
     shard_merge_ns=0
     overlap_done=0
-    if [ "$direct_pack" -eq 1 ] && [ "$plan_prepared" -eq 1 ] &&
+    shard_mode=serial
+    if [ "$plan_prepared" -eq 1 ] &&
        [ "${LATC_AOT_THREADS:-1}" -gt 1 ] &&
        [ "${LATC_AOT_THREADS:-1}" = "$(getconf _NPROCESSORS_ONLN)" ]; then
+        shard_mode=direct
+    fi
+    if [ "$direct_pack" -eq 1 ] &&
+       { [ "$shard_mode" = direct ] || [ "${LATC_NATIVE_SHARD_MEMORY:-1}" != 0 ]; }; then
         if [ "$timing" -eq 1 ]; then shard_start=$(date +%s%N); fi
         "$shared_stage1" --latc-sealed-stage1-request "$work" "$sealed_pid" \
-            compile-shards "$plan" direct >/dev/null || status=$?
+            compile-shards "$plan" "$shard_mode" >/dev/null || status=$?
         if [ "$timing" -eq 1 ]; then
             shard_translated=$(date +%s%N)
             shard_compile_ns=$((shard_translated - shard_start))
         fi
-        if [ "$status" -eq 75 ]; then
+        if [ "$status" -eq 76 ] && [ "$shard_mode" = serial ]; then
+            status=0
+        elif [ "$status" -eq 75 ]; then
             # Keep the established recursive splitting path on exhaustion.
             rm -rf -- "$work"/part-* "$work"/shard-*.native
             status=0

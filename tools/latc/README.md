@@ -701,6 +701,15 @@ ordinary path. Jobs without sealed Stage1 or using a native base/output also
 retain the ordinary path. A direct-pack failure fails the job without
 publishing a partial module.
 
+Direct-pack jobs prefer sealed memory-backed native shards when the host has
+at least 10 GiB available and the compiler's reservation is free. The shard
+pool is capped at 5 GiB, shared by jobs using the same compiler inode. An
+oversized shard, unavailable reservation or unsupported memory backing uses
+the existing file-backed path. This does not disable swap or change the
+cache format. Set `LATCD_NATIVE_SHARD_MEMORY=0` on the daemon (or
+`LATC_NATIVE_SHARD_MEMORY=0` for a direct compiler invocation) to keep all
+shards file-backed.
+
 For static single-generation jobs with a prepared plan and sufficient
 resources, the compiler's plan coverage check and the daemon's candidate
 inspection and SHA-256 calculation can run in parallel on the same finished

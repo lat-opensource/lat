@@ -13,6 +13,7 @@ int latc_bundle_sealed_guest_fd(const char *label);
 const char *latc_bundle_sealed_guest_label(int fd);
 int latc_bundle_open_sealed_guest(void);
 void latc_bundle_note_export_start(void);
+int latc_bundle_native_output_fd(uint64_t size);
 
 /* Return the identity of the guest already verified by bundle injection. */
 int latc_bundle_verified_guest(uint8_t digest[32], uint64_t *guest_begin,

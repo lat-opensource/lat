@@ -2,6 +2,8 @@
 #include "lat-file-digest.h"
 
 #include "latc_native_export.h"
+
+#include <fcntl.h>
 #include "lat-aot-v2.h"
 #include "lat-native-image.h"
 #include "lat-eflags-link.h"
@@ -2000,8 +2002,19 @@ int latc_native_export(const char *path, const char *guest_path,
     snprintf(native_header.lat_build_id, sizeof(native_header.lat_build_id),
              "%s", LATC_BUILD_ID);
 
-    FILE *output = fopen(path, "wb");
+    uint64_t image_size = native_header.tu_table_offset +
+        native_header.tu_count * sizeof(LatNativeTuV1) +
+        native_header.translation_config_size;
+    int native_fd = private_guest ? latc_bundle_native_output_fd(image_size) : -1;
+    FILE *output;
+open_output:
+    output = native_fd >= 0 ? fdopen(native_fd, "wb") : fopen(path, "wb");
     if (!output) {
+        if (native_fd >= 0) {
+            close(native_fd);
+            native_fd = -1;
+            goto open_output;
+        }
         fprintf(stderr, "latc: cannot create native image %s: %s\n",
                 path, strerror(errno));
         goto out;
@@ -2054,13 +2067,25 @@ int latc_native_export(const char *path, const char *guest_path,
         const void *data = g_bytes_get_data(config, &size);
         if (fwrite(data, size, 1, output) != 1) goto write_error;
     }
-    if (fclose(output)) {
+    if (native_fd >= 0) {
+        if (fflush(output) || fcntl(native_fd, F_ADD_SEALS,
+                F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)) {
+            goto write_error;
+        }
+        fclose(output);
+    } else if (fclose(output)) {
         goto write_error_unclosed;
     }
     result = 0;
     goto out;
 
 write_error:
+    if (native_fd >= 0) {
+        /* Reuse the same translated bytes even if memory allocation failed. */
+        fclose(output);
+        native_fd = -1;
+        goto open_output;
+    }
     fclose(output);
 write_error_unclosed:
     unlink(path);

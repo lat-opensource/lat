@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -45,6 +46,8 @@ static int sealed_pe_view_fd = -1;
 static struct stat sealed_pe_view_stat;
 static int sealed_export_ready_fd = -1;
 static int sealed_export_gate_fd = -1;
+static int sealed_native_output = -1;
+static uint64_t sealed_native_limit;
 static struct stat sealed_guest_stat;
 static char sealed_guest_label[PATH_MAX];
 static bool pretranslation_complete;
@@ -909,12 +912,108 @@ typedef struct SealedShard {
     int ready_fd;
     int done_fd;
     int gate_fd;
+    int native_fd;
+    unsigned index;
     char *image;
 } SealedShard;
 
+/* Budget the serialized shard images, not the compiler's process RSS. */
+#define NATIVE_SHARD_BUDGET (UINT64_C(5) << 30)
+#define NATIVE_SHARD_MIN_AVAILABLE_KIB (UINT64_C(10) << 20)
+#define NATIVE_SHARD_SEALS (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)
+#define NATIVE_SHARD_LIMIT 1023
+
+typedef struct SealedNativeShards {
+    int lock_fd;
+    int fds[NATIVE_SHARD_LIMIT];
+    unsigned count;
+    uint64_t per_shard;
+} SealedNativeShards;
+
+int latc_bundle_native_output_fd(uint64_t size)
+{
+    return sealed_native_output >= 0 && size && size <= sealed_native_limit ?
+        fcntl(sealed_native_output, F_DUPFD_CLOEXEC, 3) : -1;
+}
+
+static void sealed_native_clear(SealedNativeShards *memory)
+{
+    for (unsigned i = 0; i < memory->count; i++) {
+        if (memory->fds[i] >= 0) {
+            close(memory->fds[i]);
+            memory->fds[i] = -1;
+        }
+    }
+    memory->count = 0;
+    memory->per_shard = 0;
+    if (memory->lock_fd >= 0) {
+        close(memory->lock_fd);
+        memory->lock_fd = -1;
+    }
+}
+
+static bool sealed_native_admit(SealedNativeShards *memory, FILE *parts)
+{
+    if (g_strcmp0(getenv("LATC_NATIVE_SHARD_MEMORY"), "0") == 0) {
+        return false;
+    }
+    long page_size = sysconf(_SC_PAGESIZE);
+    FILE *info = fopen("/proc/meminfo", "re");
+    if (page_size <= 0 || !info) {
+        if (info) {
+            fclose(info);
+        }
+        return false;
+    }
+    char row[256];
+    uint64_t available = 0;
+    while (fgets(row, sizeof(row), info)) {
+        if (sscanf(row, "MemAvailable: %" SCNu64 " kB", &available) == 1) {
+            break;
+        }
+    }
+    fclose(info);
+    if (available < NATIVE_SHARD_MIN_AVAILABLE_KIB) {
+        return false;
+    }
+    g_autofree char *line = NULL;
+    size_t size = 0;
+    unsigned count = 0;
+    while (count <= NATIVE_SHARD_LIMIT && getline(&line, &size, parts) >= 0) {
+        count++;
+    }
+    bool valid = !ferror(parts) && count && count <= NATIVE_SHARD_LIMIT;
+    rewind(parts);
+    if (!valid) {
+        return false;
+    }
+    /* Active supervisors using the same compiler inode share one reservation. */
+    int lock = open(getenv("LATC_STAGE1_PACK_COMPILER"), O_RDONLY | O_CLOEXEC);
+    if (lock < 0) {
+        return false;
+    }
+    if (flock(lock, LOCK_EX | LOCK_NB)) {
+        close(lock);
+        return false;
+    }
+    memory->lock_fd = lock;
+    memory->per_shard = NATIVE_SHARD_BUDGET / count / page_size * page_size;
+    for (unsigned i = 0; i < count; i++) {
+        int fd = syscall(SYS_memfd_create, "latc-native-shard",
+                         MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (fd < 0) {
+            sealed_native_clear(memory);
+            return false;
+        }
+        memory->fds[memory->count++] = fd;
+    }
+    return true;
+}
+
 static int sealed_start_shard(SealedShard *shard, bool has_previous,
                               int listener, int channel, FILE *parts,
-                              char *fields[5], pid_t supervisor)
+                              char *fields[5], pid_t supervisor, unsigned index,
+                              int native_fd, uint64_t native_limit)
 {
     int ready[2], done[2], gate[2] = { -1, -1 };
     if (pipe2(ready, O_CLOEXEC)) {
@@ -949,6 +1048,8 @@ static int sealed_start_shard(SealedShard *shard, bool has_previous,
         /* Keep done[1] open until exit so the supervisor can observe overlap. */
         sealed_export_ready_fd = ready[1];
         sealed_export_gate_fd = gate[0];
+        sealed_native_output = native_fd;
+        sealed_native_limit = native_limit;
         return -1;
     }
     close(ready[1]);
@@ -969,19 +1070,31 @@ static int sealed_start_shard(SealedShard *shard, bool has_previous,
         .ready_fd = ready[0],
         .done_fd = done[0],
         .gate_fd = gate[1],
+        .native_fd = native_fd,
+        .index = index,
         .image = g_strdup(fields[2]),
     };
     return 0;
 }
 
-static int sealed_shard_finished(SealedShard *shard, int channel)
+static int sealed_shard_finished(SealedShard *shard, int channel,
+                                 SealedNativeShards *memory)
 {
     if (!shard->pid) {
         return 0;
     }
     int status = sealed_wait_worker(channel, shard->pid);
     struct stat image;
-    if (status == 0 && (lstat(shard->image, &image) ||
+    int seals = shard->native_fd >= 0 ? fcntl(shard->native_fd, F_GET_SEALS) : -1;
+    bool from_memory = status == 0 && shard->native_fd >= 0 &&
+        seals >= 0 && (seals & NATIVE_SHARD_SEALS) == NATIVE_SHARD_SEALS &&
+        !fstat(shard->native_fd, &image) && image.st_size > 0 &&
+        (uint64_t)image.st_size <= memory->per_shard;
+    if (shard->native_fd >= 0 && !from_memory) {
+        close(shard->native_fd);
+        memory->fds[shard->index] = -1;
+    }
+    if (!from_memory && status == 0 && (lstat(shard->image, &image) ||
                         !S_ISREG(image.st_mode) || image.st_size <= 0)) {
         fprintf(stderr, "latc: missing shard output: %s\n", shard->image);
         status = EXIT_FAILURE;
@@ -996,12 +1109,17 @@ static int sealed_shard_finished(SealedShard *shard, int channel)
 }
 
 static int sealed_compile_shards(const char *work, const char *plan,
-                                 int listener, int channel, pid_t supervisor)
+                                 int listener, int channel, pid_t supervisor,
+                                 bool overlap, SealedNativeShards *memory)
 {
     g_autofree char *parts_path = g_build_filename(work, "parts", NULL);
     FILE *parts = fopen(parts_path, "re");
     if (!parts) {
         return EXIT_FAILURE;
+    }
+    if (!sealed_native_admit(memory, parts) && !overlap) {
+        fclose(parts);
+        return 76;
     }
     SealedShard previous = { .done_fd = -1 };
     SealedShard current = { .done_fd = -1 };
@@ -1013,7 +1131,8 @@ static int sealed_compile_shards(const char *work, const char *plan,
     unsigned overlapped_starts = 0;
     while (getline(&line, &length, parts) >= 0) {
         char *name = strchr(g_strchomp(line), ' ');
-        if (!name || index >= 1023) {
+        if (!name || index >= NATIVE_SHARD_LIMIT ||
+            (memory->count && index >= memory->count)) {
             status = EXIT_FAILURE;
             break;
         }
@@ -1041,11 +1160,13 @@ static int sealed_compile_shards(const char *work, const char *plan,
         }
         status = sealed_start_shard(&current, previous.pid != 0,
                                     listener, channel, parts, fields,
-                                    supervisor);
+                                    supervisor, index,
+                                    memory->count ? memory->fds[index] : -1,
+                                    memory->per_shard);
         if (status < 0) {
             return -1;
         }
-        if (status || (status = sealed_shard_finished(&previous, channel))) {
+        if (status || (status = sealed_shard_finished(&previous, channel, memory))) {
             break;
         }
         /* Do not let the next shard export unless the previous child succeeded. */
@@ -1070,7 +1191,7 @@ static int sealed_compile_shards(const char *work, const char *plan,
         }
         close(current.ready_fd);
         if (n == 0) {
-            status = sealed_shard_finished(&current, channel);
+            status = sealed_shard_finished(&current, channel, memory);
             status = status ? status : EXIT_FAILURE;
             break;
         }
@@ -1078,8 +1199,12 @@ static int sealed_compile_shards(const char *work, const char *plan,
         previous = current;
         current.pid = 0;
         index++;
+        if (!overlap && (status = sealed_shard_finished(&previous, channel, memory))) {
+            break;
+        }
     }
-    if (!status && (ferror(parts) || !index)) {
+    if (!status && (ferror(parts) || !index ||
+                    (memory->count && index != memory->count))) {
         status = EXIT_FAILURE;
     }
     fclose(parts);
@@ -1089,16 +1214,22 @@ static int sealed_compile_shards(const char *work, const char *plan,
     if (current.pid) {
         kill(current.pid, SIGKILL);
         close(current.ready_fd);
-        sealed_shard_finished(&current, channel);
+        sealed_shard_finished(&current, channel, memory);
     }
-    int last = sealed_shard_finished(&previous, channel);
-    fprintf(stderr, "latc: bounded shard overlap shards=%u export_notices=%u "
-            "starts_during_export=%u\n", index, export_notices, overlapped_starts);
+    int last = sealed_shard_finished(&previous, channel, memory);
+    if (overlap) {
+        fprintf(stderr, "latc: bounded shard overlap shards=%u export_notices=%u "
+                "starts_during_export=%u\n", index, export_notices, overlapped_starts);
+    }
+    if (status || last) {
+        sealed_native_clear(memory);
+    }
     return status ? status : last;
 }
 
 static int sealed_native_operation(const char *directory,
-                                   char *const fields[5], size_t count)
+                                   char *const fields[5], size_t count,
+                                   const SealedNativeShards *memory)
 {
     uint8_t digest[32];
     char error[256] = {0};
@@ -1132,6 +1263,32 @@ static int sealed_native_operation(const char *directory,
         for (size_t i = 0; i < sizeof(digest); i++) {
             snprintf(source + 2 * i, 3, "%02x", digest[i]);
         }
+        unsetenv("LATC_STAGE1_SHARD_FDS");
+        if (memory->count) {
+            GString *fds = g_string_new(NULL);
+            unsigned backed = 0;
+            if (g_ascii_strtoull(fields[1], NULL, 10) != memory->count) {
+                return EXIT_FAILURE;
+            }
+            for (unsigned i = 0; i < memory->count; i++) {
+                int shard_fd = memory->fds[i];
+                if (shard_fd >= 0) {
+                    if (fcntl(shard_fd, F_SETFD, 0)) {
+                        return EXIT_FAILURE;
+                    }
+                    backed++;
+                }
+                g_string_append_printf(fds, "%s%d", i ? "," : "", shard_fd);
+            }
+            if (backed && setenv("LATC_STAGE1_SHARD_FDS", fds->str, 1)) {
+                return EXIT_FAILURE;
+            }
+            g_string_free(fds, TRUE);
+            if (getenv("LATC_COMPILE_TIMING")) {
+                fprintf(stderr, "latc: native shard storage memory=%u disk=%u\n",
+                        backed, memory->count - backed);
+            }
+        }
         if (exact_pe) {
             execl(latc, latc, "emit-aot-v2-shards", directory, fields[2],
                   fields[1], fd_text, source, "--guest", guest, "--tbset", tbset,
@@ -1164,6 +1321,7 @@ static int sealed_native_operation(const char *directory,
 
 static int sealed_supervise(int *argc, char **argv, pid_t owner)
 {
+    SealedNativeShards memory = { .lock_fd = -1 };
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != owner) {
         return EXIT_FAILURE;
     }
@@ -1206,12 +1364,14 @@ static int sealed_supervise(int *argc, char **argv, pid_t owner)
             }
             if (cursor == end && count >= 3) {
                 if (count == 3 && !strcmp(fields[0], "compile-shards") &&
-                    !strcmp(fields[2], "direct") &&
+                    (!strcmp(fields[2], "direct") || !strcmp(fields[2], "serial")) &&
                     g_strcmp0(getenv("LATC_STAGE1_PRIVATE_NATIVE"), "1") == 0 &&
                     getenv("LATC_STAGE1_PACK_COMPILER")) {
+                    sealed_native_clear(&memory);
                     int result = sealed_compile_shards(argv[2], fields[1],
-                                                       listener, channel,
-                                                       supervisor);
+                                                       listener, channel, supervisor,
+                                                       !strcmp(fields[2], "direct"),
+                                                       &memory);
                     if (result < 0) {
                         *argc = 1;
                         argv[1] = NULL;
@@ -1232,7 +1392,7 @@ static int sealed_supervise(int *argc, char **argv, pid_t owner)
                         _exit(EXIT_FAILURE);
                     }
                     if (count != ARRAY_SIZE(fields)) {
-                        _exit(sealed_native_operation(argv[2], fields, count));
+                        _exit(sealed_native_operation(argv[2], fields, count, &memory));
                     }
                     if (!sealed_worker_environment(fields)) {
                         _exit(EXIT_FAILURE);
@@ -1242,7 +1402,19 @@ static int sealed_supervise(int *argc, char **argv, pid_t owner)
                     return -1;
                 }
                 if (child > 0) {
+                    bool packing = count == 3 && !strcmp(fields[0], "emit-module-sources");
+                    if (packing) {
+                        for (unsigned i = 0; i < memory.count; i++) {
+                            if (memory.fds[i] >= 0) {
+                                close(memory.fds[i]);
+                                memory.fds[i] = -1;
+                            }
+                        }
+                    }
                     int result = sealed_wait_worker(channel, child);
+                    if (packing) {
+                        sealed_native_clear(&memory);
+                    }
                     if (result < 0) {
                         return EXIT_FAILURE;
                     }

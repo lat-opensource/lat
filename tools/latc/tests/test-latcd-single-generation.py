@@ -36,6 +36,7 @@ def main():
            "LATX_AOT_V2_REPORT": "1"}
     for key in ("LATCD_SINGLE_GENERATION", "LATCD_STATIC_GROUP_BOOST",
                 "LATCD_SINGLE_GEN_DIRECT_PACK", "LATC_SINGLE_GEN_DIRECT_PACK",
+                "LATCD_NATIVE_SHARD_MEMORY", "LATC_NATIVE_SHARD_MEMORY",
                 "LATCD_SINGLE_GEN_PARALLEL_PUBLICATION",
                 "LATC_WRITE_PLAN_CFG", "LATC_REUSE_PLAN_CFG", "LATC_TBSET_SELECTION",
                 "LATX_AOT_V2_SINGLE_GEN_COLD",
@@ -413,7 +414,8 @@ def main():
     modules = []
     build_ids = set()
     for label, options in (("disabled", {"LATC_SINGLE_GEN_DIRECT_PACK": "0"}),
-                           ("default", {}), ("repeated", {})):
+                           ("default", {}), ("disk", {"LATC_NATIVE_SHARD_MEMORY": "0"}),
+                           ("repeated", {})):
         target = work / f"compare-{label}" / "module.so"
         target.parent.mkdir()
         compiled = run(f"direct-compare-{label}",
@@ -428,9 +430,9 @@ def main():
         payload = target.read_bytes()
         assert payload.count(build_id) == 1
         modules.append(payload.replace(build_id, bytes(len(build_id))))
-    assert modules[0] == modules[1] == modules[2]
+    assert all(module == modules[0] for module in modules)
     rejected = run("direct-corrupt", [compile_script, shim, runner, guest, runtime, broken, static],
-                   compile_env, ok=False)
+                   {**compile_env, "LATC_NATIVE_SHARD_MEMORY": "0"}, ok=False)
     assert b"native image is truncated" in rejected.stderr, rejected.stderr
     assert not broken.exists() and not list(isolated.iterdir())
 
@@ -442,6 +444,7 @@ def main():
     overlap_env = {**env, "LATC_TRUSTED_SOURCE_SHA256": digest,
                    "LATC_STAGE1_PRIVATE_NATIVE": "1",
                    "LATC_STAGE1_PACK_COMPILER": str(latc),
+                   "LATC_NATIVE_SHARD_MEMORY": "0",
                    "LATC_SINGLE_GEN_CONFIG_VERIFY": str(effective),
                    "LATC_NATIVE_ALLOW_MISSING": "1", "LATC_AOT_THREADS": "2"}
     for failure in ("export-error", "client-disconnect"):
