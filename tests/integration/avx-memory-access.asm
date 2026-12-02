@@ -1,11 +1,12 @@
 ; SPDX-License-Identifier: GPL-2.0-only
-; Gather memory accesses and partial-fault recovery.
+; Build with KIND=0 (mask move), 1 (byte mask), 2 (gather),
+; or 7 (MMX byte mask).
 ; No libc or guest runtime is needed.
 %ifndef KIND
-%define KIND 2
+%define KIND 0
 %endif
 %ifndef OP
-%define OP vpgatherdd
+%define OP vmaskmovps
 %endif
 %ifndef WIDE
 %define WIDE 0
@@ -80,6 +81,18 @@ default rel
 %define V1 xmm1
 %define V2 xmm2
 %endif
+
+%macro byte_mask_store 0
+%if KIND == 7
+    movdq2q mm0, xmm0
+    movdq2q mm1, xmm1
+    mov PTR [expected_pc], %%store
+%%store:
+    OP mm0, mm1
+%else
+    OP xmm0, xmm1
+%endif
+%endmacro
 
 section .text
 global _start
@@ -210,7 +223,204 @@ fail:
     sys3 NR_exit, 1, 0, 0
 
 run_test:
-%if KIND == 2
+%if KIND == 0 || KIND == 1 || KIND == 7
+    cmp byte [scenario], 'c'
+    jne .mask_cases
+    mov BP, [boundary]
+    vpxor V1, V1, V1
+    vmovdqu V0, [values]
+    mov byte [expected_fault], 1
+    mov PTR [expected_pc], .mask_probe
+%if KIND == 0
+.mask_probe:
+    OP V0, V1, [BP]
+%else
+    mov T, BP
+%if KIND == 7
+    movdq2q mm0, xmm0
+    movdq2q mm1, xmm1
+.mask_probe:
+    OP mm0, mm1
+%else
+.mask_probe:
+    OP xmm0, xmm1
+%endif
+%endif
+    jmp pass
+.mask_cases:
+    cmp byte [scenario], 'v'
+    je mask_values
+    mov BP, [boundary]
+    vmovdqu V1, [partial_mask]
+    vmovdqu V0, [values]
+    cmp byte [scenario], 'z'
+    jne .not_zero
+    vpxor V1, V1, V1
+    jmp .suppressed
+.not_zero:
+    cmp byte [scenario], 't'
+    jne .fault
+    sub BP, ELEMENT
+.suppressed:
+%if KIND == 0
+    OP V0, V1, [BP]
+    vmovdqu [result], ymm0
+    cmp byte [scenario], 'z'
+    jne .tail_value
+    mov S, result
+    mov ecx, 32 / 4
+.zero_check:
+    cmp dword [S], 0
+    jne fail
+    add S, 4
+    loop .zero_check
+    jmp .suppressed_store
+.tail_value:
+    cmp dword [result], 0x55555555
+    jne fail
+    mov S, result + ELEMENT
+    mov ecx, (32 - ELEMENT) / 4
+.tail_check:
+    cmp dword [S], 0
+    jne fail
+    add S, 4
+    loop .tail_check
+.suppressed_store:
+    vmovdqu V0, [values]
+    OP [BP], V1, V0
+%else
+    mov T, BP
+    byte_mask_store
+%endif
+    jmp pass
+.fault:
+    mov byte [expected_fault], 1
+%if KIND == 0
+    cmp byte [scenario], 'r'
+    je .read
+    mov PTR [expected_pc], .store
+.store:
+    OP [BP], V1, V0
+    jmp fail
+.read:
+    mov PTR [expected_pc], .load
+.load:
+    OP V0, V1, [BP]
+%else
+    mov T, BP
+    mov PTR [expected_pc], .byte_store
+.byte_store:
+    byte_mask_store
+%endif
+    jmp fail
+
+mask_values:
+    mov dword [pattern], 0
+.pattern:
+    mov T, mask_buffer
+    mov edx, [pattern]
+    mov ecx, LANES
+.build:
+%if ELEMENT == 1
+    mov al, 0x7f
+    test edx, 1
+    jz .mask_element
+    mov al, 0x80
+.mask_element:
+    stosb
+%else
+%if ELEMENT == 8
+    mov eax, 0x80000000
+    stosd
+%endif
+    mov eax, 0x7fffffff
+    test edx, 1
+    jz .mask_element
+    mov eax, 0x80000000
+.mask_element:
+    stosd
+%endif
+    shr edx, 1
+    loop .build
+    vmovdqu V1, [mask_buffer]
+%if KIND == 0
+    OP V0, V1, [values]
+    vmovdqu [result], ymm0
+    call check_mask_load
+    ; Destination/mask aliasing must not destroy mask bits before the load.
+    OP V1, V1, [values]
+    vmovdqu [result], ymm1
+    call check_mask_load
+    vmovdqu V1, [mask_buffer]
+%endif
+    mov T, [mapping]
+    mov ecx, 32
+    mov al, 0x55
+    rep stosb
+    mov BP, [mapping]
+    vmovdqu V0, [values]
+%if KIND == 0
+    OP [BP], V1, V0
+%else
+    mov T, BP
+    byte_mask_store
+%endif
+    mov S, BP
+    xor ecx, ecx
+.check_store:
+    cmp ecx, VECTOR_BYTES
+    mov al, 0x55
+    jae .compare_store
+    mov edx, [pattern]
+    mov eax, ecx
+%if ELEMENT == 8
+    shr eax, 3
+%elif ELEMENT == 4
+    shr eax, 2
+%endif
+    bt edx, eax
+    mov al, 0x55
+    jnc .compare_store
+    mov al, [values + C]
+.compare_store:
+    cmp [S + C], al
+    jne fail
+    inc ecx
+    cmp ecx, 32
+    jb .check_store
+    inc dword [pattern]
+    cmp dword [pattern], (1 << LANES)
+    jb .pattern
+    jmp pass
+
+%if KIND == 0
+check_mask_load:
+    xor ecx, ecx
+.byte:
+    xor eax, eax
+    cmp ecx, VECTOR_BYTES
+    jae .compare
+    mov edx, [pattern]
+    mov eax, ecx
+%if ELEMENT == 8
+    shr eax, 3
+%else
+    shr eax, 2
+%endif
+    bt edx, eax
+    mov eax, 0
+    jnc .compare
+    mov al, [values + C]
+.compare:
+    cmp [result + C], al
+    jne fail
+    inc ecx
+    cmp ecx, 32
+    jb .byte
+    ret
+%endif
+
+%elif KIND == 2
 %if INDEX64 && ELEMENT == 4
 %define G0 xmm0
 %define G1 xmm1
