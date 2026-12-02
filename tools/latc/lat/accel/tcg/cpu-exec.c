@@ -841,11 +841,17 @@ retry_guest_lookup:
 #ifdef CONFIG_LATX
     if (aot_target) {
         uint32_t hash = tb_jmp_cache_hash_func(pc);
+#ifdef TARGET_X86_64
+        bool code64 = flags & HF_CS64_MASK;
+#else
+        bool code64 = false;
+#endif
         bool lookup_target = true;
         LatcAotV2Target *cached = cpu_aot_v2_target_cache ?
             &cpu_aot_v2_target_cache[hash] : NULL;
         if (cached && cached->guest_pc == pc &&
-            cached->cflags == cflags && cached->generation_address) {
+            cached->cflags == cflags && cached->code64 == code64 &&
+            cached->generation_address) {
             if (cached->host_address) {
                 /*
                  * Activation acquires the instance reader and checks the
@@ -878,6 +884,7 @@ retry_guest_lookup:
                 }
                 if (cpu_aot_v2_target_cache) {
                     cpu_aot_v2_target_cache[hash] = *aot_target;
+                    cpu_aot_v2_target_cache[hash].code64 = code64;
                     cpu_aot_v2_target_cache[hash].reader_held = false;
                 }
             }

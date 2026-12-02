@@ -138,7 +138,7 @@ int lat_guest_pe_inspect_mapping_v2(int fd, uint64_t guest_start,
         return invalid(error, error_size, "mapping has no PE DOS header");
     }
     LatPeImageV2 image;
-    if (lat_pe_image_read_fd_v2(fd, &image, error, error_size)) {
+    if (lat_pe_image_read_x86_fd_v2(fd, &image, error, error_size)) {
         return -1;
     }
     LatGuestPeInfoV2 output = {
@@ -146,6 +146,7 @@ int lat_guest_pe_inspect_mapping_v2(int fd, uint64_t guest_start,
         .entry_rva = image.entry_rva,
         .preferred_base = image.preferred_base,
         .image_size = image.image_size,
+        .machine = image.machine,
     };
 
     bool have_base = false;
@@ -169,6 +170,10 @@ int lat_guest_pe_inspect_mapping_v2(int fd, uint64_t guest_start,
     }
     if (!have_base) {
         return invalid(error, error_size, "mapping is outside PE image data");
+    }
+    if (image.machine == LAT_PE_MACHINE_I386 &&
+        output.guest_base != image.preferred_base) {
+        return invalid(error, error_size, "PE32 mapping is not at its preferred base");
     }
     for (uint16_t i = 0; i < image.section_count; i++) {
         const LatPeSectionV2 *section = &image.sections[i];
@@ -212,11 +217,14 @@ int lat_guest_pe_inspect_image_v2(int fd, uint64_t guest_base,
         return invalid(error, error_size, "mapping has no PE DOS header");
     }
     LatPeImageV2 image;
-    if (lat_pe_image_read_fd_v2(fd, &image, error, error_size)) {
+    if (lat_pe_image_read_x86_fd_v2(fd, &image, error, error_size)) {
         return -1;
     }
     if (mapping_size < image.image_size) {
         return invalid(error, error_size, "mapped PE image is truncated");
+    }
+    if (image.machine == LAT_PE_MACHINE_I386 && guest_base != image.preferred_base) {
+        return invalid(error, error_size, "PE32 image is not at its preferred base");
     }
     LatGuestPeInfoV2 output = {
         .nt_offset = image.nt_offset,
@@ -224,6 +232,7 @@ int lat_guest_pe_inspect_image_v2(int fd, uint64_t guest_base,
         .preferred_base = image.preferred_base,
         .image_size = image.image_size,
         .guest_base = guest_base,
+        .machine = image.machine,
     };
     for (uint16_t i = 0; i < image.section_count; i++) {
         const LatPeSectionV2 *section = &image.sections[i];
@@ -341,6 +350,7 @@ void lat_guest_pe_tracker_note_v2(LatGuestPeTrackerV2 *tracker,
             .guest_base = info->guest_base,
             .guest_begin = exec->begin,
             .guest_end = exec->end,
+            .machine = info->machine,
         };
         memcpy(range.sha256, info->source_sha256, sizeof(range.sha256));
         lat_guest_pe_tracker_remove_range_v2(tracker, exec->begin,

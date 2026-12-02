@@ -119,6 +119,24 @@ static void image_parser_pe32(int fd)
     assert(image.preferred_base == 0x400000 && file.preferred_base == 0x400000);
     assert(image.entry_rva == 0x2020 && image.section_count == 3);
     assert(image.relocation_rva == 0x3000 && image.relocation_size == 12);
+    LatGuestPeInfoV2 mapped;
+    struct stat st;
+    assert(!lat_guest_pe_inspect_image_v2(fd, 0x400000, 0x5000, &mapped, &st,
+                                          NULL, 0));
+    assert(mapped.machine == LAT_PE_MACHINE_I386 && mapped.exec_range_count == 2);
+    assert(!lat_guest_pe_inspect_mapping_v2(fd, 0x402000, 0x200, 0x400,
+                                            &mapped, &st, NULL, 0));
+    assert(mapped.machine == LAT_PE_MACHINE_I386 && mapped.guest_base == 0x400000);
+    LatGuestPeTrackerV2 *tracker = lat_guest_pe_tracker_new_v2();
+    lat_guest_pe_tracker_note_v2(tracker, &mapped);
+    LatGuestPeSourceV2 source;
+    assert(lat_guest_pe_tracker_lookup_v2(tracker, 0x402020, &source));
+    assert(source.machine == LAT_PE_MACHINE_I386 && source.rva == 0x2020);
+    lat_guest_pe_tracker_free_v2(tracker);
+    assert(lat_guest_pe_inspect_image_v2(fd, 0x410000, 0x5000, &mapped, &st,
+                                         NULL, 0) == -1);
+    assert(lat_guest_pe_inspect_mapping_v2(fd, 0x412000, 0x200, 0x400,
+                                           &mapped, &st, NULL, 0) == -1);
     assert(lat_pe_image_exec_offset_v2(&image, 0x2020, &offset, &available));
     assert(offset == 0x420 && available == 0x160);
     assert(!lat_pe_image_exec_offset_v2(&image, 0x3000, NULL, NULL));

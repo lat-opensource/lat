@@ -133,7 +133,8 @@ static bool verified_tb_matches_mapping(const LatAotVerifiedTbRangeV2 *verified,
 
 static int validate_tb_table(uintptr_t tb_begin, size_t tb_count,
                              size_t tb_entry_size, bool compact,
-                             uint64_t text_size, char *error, size_t error_size)
+                             uint64_t text_size, uint32_t flags,
+                             char *error, size_t error_size)
 {
     uint64_t previous_rva = 0;
     for (size_t i = 0; i < tb_count; ++i) {
@@ -151,7 +152,7 @@ static int validate_tb_table(uintptr_t tb_begin, size_t tb_count,
         }
         if (!tb.host_size || tb.host_offset >= text_size ||
             tb.host_size > text_size - tb.host_offset ||
-            tb.flags != (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL) ||
+            tb.flags != flags ||
             (i && tb.guest_rva <= previous_rva)) {
             return fail(error, error_size,
                         "AOT TB entry %zu is invalid or unordered", i);
@@ -258,7 +259,8 @@ static int descriptor_matches_note(const LatAotModuleV2 *descriptor,
                                      (uintptr_t)base, tb_begin, tb_end,
                                      text_size, descriptor->module_flags) &&
         validate_tb_table(tb_begin, tb_count, tb_entry_size, compact_tb_table,
-                          text_size, error, error_size)) {
+                          text_size, lat_aot_module_tb_flags(descriptor->module_flags),
+                          error, error_size)) {
         return -1;
     }
     /* The validated TB table is sorted by guest RVA. */

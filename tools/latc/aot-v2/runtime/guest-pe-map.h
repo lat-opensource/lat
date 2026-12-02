@@ -20,6 +20,7 @@ typedef struct LatGuestPeInfoV2 {
     uint32_t image_size;
     uint64_t preferred_base;
     uint64_t guest_base;
+    uint16_t machine;
     uint16_t exec_range_count;
     LatGuestPeRangeV2 exec_ranges[LAT_GUEST_PE_MAX_EXEC_RANGES];
 } LatGuestPeInfoV2;
@@ -30,6 +31,7 @@ typedef struct LatGuestPeSourceV2 {
     uint32_t rva;
     uint64_t guest_begin;
     uint64_t guest_end;
+    uint16_t machine;
 } LatGuestPeSourceV2;
 
 typedef struct LatGuestPeTrackerV2 LatGuestPeTrackerV2;

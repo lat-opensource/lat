@@ -14,6 +14,7 @@ typedef struct LatcAotV2Target {
     target_ulong guest_pc;
     uint64_t generation;
     uint32_t cflags;
+    bool code64;
     const uint64_t *guest_slots_end;
     uint64_t guest_slot_count;
     bool reader_held;
