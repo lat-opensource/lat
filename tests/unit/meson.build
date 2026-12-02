@@ -387,3 +387,10 @@ test(
   args: [files('../ci/test_lat_ci_matrix.py'), 'MatrixSelectionTest'],
   suite: 'lat-pr-fast',
 )
+
+test(
+  'test-latx-version',
+  python,
+  args: [files('../ci/test_lat_ci_version.py'), 'LatxVersionTest'],
+  suite: 'lat-pr-fast',
+)

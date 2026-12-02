@@ -99,10 +99,17 @@ endif
 
 latx_version = get_option('latx_version')
 if latx_version == ''
-  latx_version = run_command('git', 'describe', '--always', check: false).stdout().strip()
+  latx_version_cmd = run_command(python,
+                                 meson.current_source_dir() / 'scripts/latx-version.py',
+                                 '--root', meson.current_source_dir(),
+                                 '--version', meson.project_version(),
+                                 check: false)
+  if latx_version_cmd.returncode() == 0
+    latx_version = latx_version_cmd.stdout().strip()
+  endif
 endif
 if latx_version == ''
-  latx_version = 'unknown'
+  latx_version = meson.project_version() != '' ? meson.project_version() : 'unknown'
 endif
 
 # Only version consumers include this header. A global -D changes every
