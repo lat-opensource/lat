@@ -49,6 +49,60 @@ else
     trap 'rm -rf "$work"' EXIT HUP INT TERM
 fi
 
+ram_object=
+if [ "$prepacked" -eq 1 ] && [ "${LATC_RAM_LINK_OBJECT:-0}" = 1 ] &&
+   [ "${LATC_SINGLE_GEN_STATIC_REQUESTS:-0}" = 1 ] &&
+   [ -n "${LATC_SINGLE_GEN_PUBLISH_REQUESTS:-}" ]; then
+    ram_limit=2147483648
+    ram_dir=${LATC_RAM_LINK_DIRECTORY:-}
+    if [ -n "$ram_dir" ]; then
+        case "$ram_dir" in "$work"/ram-link.*/object) ;; *) exit 1 ;; esac
+        test "$(findmnt -rn -M "$ram_dir" -o FSTYPE)" = ramfs
+        ram_object=$ram_dir/module-text.o
+    elif ! command -v flock >/dev/null || ! command -v unshare >/dev/null ||
+         ! command -v prlimit >/dev/null || ! command -v findmnt >/dev/null; then
+        echo 'latc: RAM link fallback=tools' >&2
+    elif ! payload=$(stat -Lc %s -- "$work/text.bin" "$work/tbs.bin" \
+             "$work/pc-maps.bin" "$work/guest-slots.bin" "$LATC_SINGLE_GEN_PUBLISH_REQUESTS") ||
+         ! printf '%s\n' "$payload" | awk -v cap="$ram_limit" \
+             '{ size += $1 } END { exit !(size <= cap - 16777216) }'; then
+        # Leave space for assembler-generated sections and ELF metadata.
+        echo 'latc: RAM link fallback=object_budget' >&2
+    elif ram_dir=$(mktemp -d "$work/ram-link.XXXXXX"); then
+        status=0
+        (
+            # Match the native supervisor's compiler-inode reservation. Keep
+            # it inherited until the last assembler/linker consumer exits.
+            exec 9<"$latc" || exit 1
+            flock -n -E 75 9 || exit "$?"
+            awk '$1=="MemAvailable:" {ok=($2>=6291456)} END {exit !ok}' /proc/meminfo || exit 76
+            mkdir -- "$ram_dir/object" || exit 1
+            unshare -Urm -- sh -c '
+                dir=$1
+                shift
+                mount -t ramfs -o nodev,nosuid,noexec ramfs "$dir/object" || exit 1
+                : >"$dir/started" || exit 1
+                export LATC_RAM_LINK_DIRECTORY=$dir/object
+                exec "$@"
+            ' sh "$ram_dir" "$0" --prepacked "$@"
+        ) || status=$?
+        if [ -f "$ram_dir/started" ]; then
+            rm -- "$ram_dir/started"
+            rmdir -- "$ram_dir/object" "$ram_dir"
+            exit "$status"
+        fi
+        if [ -d "$ram_dir/object" ]; then rmdir -- "$ram_dir/object"; fi
+        rmdir -- "$ram_dir"
+        case "$status" in
+            75) echo 'latc: RAM link fallback=memory_slot_busy' >&2 ;;
+            76) echo 'latc: RAM link fallback=memory_headroom' >&2 ;;
+             *) echo 'latc: RAM link fallback=setup' >&2 ;;
+        esac
+    else
+        echo 'latc: RAM link fallback=setup' >&2
+    fi
+fi
+
 reuse_plan_cfg=${LATC_REUSE_PLAN_CFG:-0}
 case "$reuse_plan_cfg" in 0|1) ;; *) echo 'latc: invalid LATC_REUSE_PLAN_CFG' >&2; exit 2 ;; esac
 if [ "$prepacked" -eq 1 ]; then
@@ -88,7 +142,21 @@ fi
     step_end=$(date +%s%N)
     report_duration module_meta_compile "$step_start" "$step_end"
     step_start=$step_end
-    "${CC:-cc}" -I"$include_dir" -fPIC -c -o module-text.o module.S
+    if [ -n "$ram_object" ]; then
+        ln -s -- "$ram_object" module-text.o
+        prlimit --fsize="$ram_limit:$ram_limit" -- \
+            "${CC:-cc}" -I"$include_dir" -fPIC -c -o module-text.o module.S
+        test -L module-text.o && test -s "$ram_object" || exit 1
+        chmod 0400 "$ram_object"
+        mount -o remount,ro,nodev,nosuid,noexec "${ram_object%/*}"
+        exec 8<"$ram_object"
+        rm -- module-text.o
+        ln -s /proc/self/fd/8 module-text.o
+        test "$ram_object" -ef module-text.o
+        echo 'latc: RAM link object assembled' >&2
+    else
+        "${CC:-cc}" -I"$include_dir" -fPIC -c -o module-text.o module.S
+    fi
     step_end=$(date +%s%N)
     report_duration module_text_compile "$step_start" "$step_end"
     step_start=$step_end

@@ -710,6 +710,16 @@ cache format. Set `LATCD_NATIVE_SHARD_MEMORY=0` on the daemon (or
 `LATC_NATIVE_SHARD_MEMORY=0` for a direct compiler invocation) to keep all
 shards file-backed.
 
+`LATCD_RAM_LINK_OBJECT=1` opts static single-generation direct-pack jobs into
+assembling `module-text.o` in a private, size-limited ramfs. It is off by
+default. The linker reads the same object through a read-only descriptor;
+the final module and manifest still use the normal publication paths. The
+2 GiB object cap shares the native shards' compiler-inode reservation, so
+the two reservations cannot overlap for that compiler. The link job uses
+its normal temporary directory if the slot is busy, available host memory
+is below 6 GiB, the payload is too large, or ramfs setup fails. This does
+not bound total process memory or disable swap.
+
 For static single-generation jobs with a prepared plan and sufficient
 resources, the compiler's plan coverage check and the daemon's candidate
 inspection and SHA-256 calculation can run in parallel on the same finished

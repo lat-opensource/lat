@@ -37,6 +37,7 @@ def main():
     for key in ("LATCD_SINGLE_GENERATION", "LATCD_STATIC_GROUP_BOOST",
                 "LATCD_SINGLE_GEN_DIRECT_PACK", "LATC_SINGLE_GEN_DIRECT_PACK",
                 "LATCD_NATIVE_SHARD_MEMORY", "LATC_NATIVE_SHARD_MEMORY",
+                "LATCD_RAM_LINK_OBJECT", "LATC_RAM_LINK_OBJECT", "LATC_RAM_LINK_DIRECTORY",
                 "LATCD_SINGLE_GEN_PARALLEL_PUBLICATION",
                 "LATC_WRITE_PLAN_CFG", "LATC_REUSE_PLAN_CFG", "LATC_TBSET_SELECTION",
                 "LATX_AOT_V2_SINGLE_GEN_COLD",
@@ -377,7 +378,27 @@ def main():
     direct_log = (work / "direct.daemon.log").read_bytes()
     match = re.search(rb"latc: direct pack shards=(\d+)", direct_log)
     assert match and int(match[1]) > 1, direct_log
+    assert b"latc: RAM link " not in direct_log, direct_log
     result = run("direct-warm", [runner, guest], guest_env(direct, LATC_STRICT_FILE_AOT="1"))
+    assert result.stdout == jit and b"module=registered" in result.stderr
+    assert not list(tmp.iterdir()), list(tmp.iterdir())
+
+    # Holding the native reservation must not block the linker or prevent
+    # publishing a complete module when the opt-in path is requested.
+    ram_busy = work / "ram-busy"
+    with latc.open("rb") as slot:
+        fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with serve("ram-busy", ram_busy, **direct_options, LATCD_RAM_LINK_OBJECT="1"):
+            out = run("ram-busy-precompile", precompile + [effective, "/" + guest.name], env)
+            assert b"compiled=1\nfailed=0" in out.stdout
+            assert_pair(ram_busy)
+    busy_log = (work / "ram-busy.daemon.log").read_bytes()
+    assert b"direct pack shards=" in busy_log, busy_log
+    have_tools = all(shutil.which(tool, path="/usr/bin:/bin")
+                     for tool in ("flock", "unshare", "prlimit", "findmnt"))
+    reason = b"memory_slot_busy" if have_tools else b"tools"
+    assert b"latc: RAM link fallback=" + reason + b"\n" in busy_log, busy_log
+    result = run("ram-busy-warm", [runner, guest], guest_env(ram_busy, LATC_STRICT_FILE_AOT="1"))
     assert result.stdout == jit and b"module=registered" in result.stderr
     assert not list(tmp.iterdir()), list(tmp.iterdir())
 
