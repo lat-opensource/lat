@@ -31,6 +31,8 @@ typedef struct LatTbKeySet {
 
 int lat_tb_key_set_read_fd(int fd, const uint8_t expected_source[32],
                            LatTbKeySet *set, char *error, size_t error_size);
+int lat_tb_key_set_read_fd_mode(int fd, const uint8_t expected_source[32],
+    uint32_t flags, LatTbKeySet *set, char *error, size_t error_size);
 int lat_tb_key_set_read_file(const char *path,
                              const uint8_t expected_source[32],
                              LatTbKeySet *set,
@@ -62,6 +64,8 @@ int lat_tb_key_set_sort_unique(LatTbKeySet *set,
 int lat_tb_key_set_union(const LatTbKeySet *left, const LatTbKeySet *right,
                          LatTbKeySet *result,
                          char *error, size_t error_size);
+int lat_tb_key_set_union_mode(const LatTbKeySet *left, const LatTbKeySet *right,
+    uint32_t flags, LatTbKeySet *result, char *error, size_t error_size);
 int lat_tb_key_set_difference(const LatTbKeySet *known,
                               const LatTbKeySet *published,
                               LatTbKeySet *result,

@@ -44,6 +44,11 @@ static int key_compare(const void *left, const void *right)
 
 static const uint32_t code64_flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL;
 
+static bool key_mode_valid(uint32_t flags)
+{
+    return flags == code64_flags || flags == LAT_AOT_TB_PARALLEL;
+}
+
 static int key_valid(const LatTbKey *key, uint32_t flags)
 {
     return !key->reserved && key->flags == flags;
@@ -188,12 +193,23 @@ static int read_fd(int fd, size_t max_records, const uint8_t expected_source[32]
     return 0;
 }
 
+int lat_tb_key_set_read_fd_mode(int fd, const uint8_t expected_source[32],
+    uint32_t flags, LatTbKeySet *set, char *error, size_t error_size)
+{
+    if (!key_mode_valid(flags)) {
+        errno = EINVAL;
+        return fail(error, error_size, "unsupported TB key mode");
+    }
+    return read_fd(fd, LAT_AOT_V2_TBSET_RECORD_LIMIT, expected_source,
+                   NULL, flags, set, NULL, 0, NULL,
+                   error, error_size);
+}
+
 int lat_tb_key_set_read_fd(int fd, const uint8_t expected_source[32],
                            LatTbKeySet *set, char *error, size_t error_size)
 {
-    return read_fd(fd, LAT_AOT_V2_TBSET_RECORD_LIMIT, expected_source,
-                   NULL, code64_flags, set, NULL, 0, NULL,
-                   error, error_size);
+    return lat_tb_key_set_read_fd_mode(fd, expected_source, code64_flags,
+                                       set, error, error_size);
 }
 
 int lat_tb_key_set_read_submission_fd(int fd, const uint8_t expected_source[32],
@@ -211,7 +227,7 @@ int lat_tb_key_set_read_file_mode(const char *path,
                                  uint32_t flags, LatTbKeySet *set,
                                  char *error, size_t error_size)
 {
-    if (flags != code64_flags && flags != LAT_AOT_TB_PARALLEL) {
+    if (!key_mode_valid(flags)) {
         errno = EINVAL;
         return fail(error, error_size, "unsupported TB key mode");
     }
@@ -269,7 +285,7 @@ int lat_tb_key_set_write_fd_mode(int fd, const LatTbKeySet *set, uint32_t flags,
 {
     if (fd < 0 || !set || (set->count && !set->keys) ||
         set->count > TB_KEY_FILE_RECORDS_MAX ||
-        (flags != code64_flags && flags != LAT_AOT_TB_PARALLEL)) {
+        !key_mode_valid(flags)) {
         errno = EINVAL;
         return fail(error, error_size, "invalid TB key set output");
     }
@@ -322,11 +338,11 @@ static int sources_match(const LatTbKeySet *left, const LatTbKeySet *right)
     return !memcmp(left->source_sha256, right->source_sha256, 32);
 }
 
-int lat_tb_key_set_union(const LatTbKeySet *left, const LatTbKeySet *right,
-                         LatTbKeySet *result,
-                         char *error, size_t error_size)
+int lat_tb_key_set_union_mode(const LatTbKeySet *left, const LatTbKeySet *right,
+    uint32_t flags, LatTbKeySet *result, char *error, size_t error_size)
 {
-    if (!left || !right || !result || result == left || result == right ||
+    if (!key_mode_valid(flags) || !left || !right || !result ||
+        result == left || result == right ||
         left->count > LAT_AOT_V2_TBSET_RECORD_LIMIT ||
         right->count > LAT_AOT_V2_TBSET_RECORD_LIMIT ||
         (left->count && !left->keys) || (right->count && !right->keys)) {
@@ -353,7 +369,7 @@ int lat_tb_key_set_union(const LatTbKeySet *left, const LatTbKeySet *right,
             }
             memcpy(inputs[i].keys, source->keys, bytes);
         }
-        if (lat_tb_key_set_sort_unique(&inputs[i], error, error_size)) {
+        if (sort_unique(&inputs[i], flags, error, error_size)) {
             goto failed;
         }
     }
@@ -400,6 +416,13 @@ failed:
     lat_tb_key_set_destroy(&inputs[1]);
     lat_tb_key_set_destroy(result);
     return -1;
+}
+
+int lat_tb_key_set_union(const LatTbKeySet *left, const LatTbKeySet *right,
+                         LatTbKeySet *result, char *error, size_t error_size)
+{
+    return lat_tb_key_set_union_mode(left, right, code64_flags, result,
+                                     error, error_size);
 }
 
 int lat_tb_key_set_difference(const LatTbKeySet *known,

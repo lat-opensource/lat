@@ -602,7 +602,7 @@ static void check_configured_pe_recovery(const char *parent, bool bitmap)
         g_autofree char *tmp = g_build_filename(cache, ".tmp", NULL);
         response_init(&registered, 17);
         g_assert_cmpint(snapshot_source(source, tmp, config.max_input,
-            &snapshot, registered.source_sha256, NULL, error, sizeof(error)), ==, 0);
+            &snapshot, registered.source_sha256, NULL, NULL, error, sizeof(error)), ==, 0);
         memcpy(bound.source_sha256, registered.source_sha256, 32);
         g_assert_cmpint(journal_build_id(bound.build_sha256), ==, 0);
         expected_codegen_id(bound.codegen_sha256);

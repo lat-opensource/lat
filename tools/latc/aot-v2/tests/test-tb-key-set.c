@@ -51,6 +51,20 @@ static void test_key_mode(void)
                                   error, sizeof(error)) < 0);
     assert(lat_tb_key_set_read_file(path, input.source_sha256, &readback,
                                     error, sizeof(error)) < 0);
+    assert(!lat_tb_key_set_read_fd_mode(fd, input.source_sha256, flags,
+                                       &readback, error, sizeof(error)));
+    LatTbKeySet merged = {0};
+    assert(lat_tb_key_set_union_mode(&readback, &input, flags, &merged,
+                                     error, sizeof(error)) < 0);
+    input.keys[0].flags = input.keys[1].flags = flags;
+    input.keys[1].guest_rva++;
+    assert(!lat_tb_key_set_union_mode(&readback, &input, flags, &merged,
+                                      error, sizeof(error)));
+    assert(merged.count == 3 && merged.keys[2].guest_rva == 0x1002);
+    assert(lat_tb_key_set_write_fd(fd, &merged, error, sizeof(error)) < 0);
+    assert(!lat_tb_key_set_write_fd_mode(fd, &merged, flags, error, sizeof(error)));
+    lat_tb_key_set_destroy(&merged);
+    lat_tb_key_set_destroy(&readback);
     assert(!close(fd));
     assert(!unlink(path));
     g_free(path);

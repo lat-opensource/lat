@@ -153,7 +153,7 @@ static void test_two_file_recovery(void)
     int source_fd = open(guest, O_RDONLY | O_CLOEXEC);
     g_assert_cmpint(source_fd, >=, 0);
     uint8_t digest[32];
-    g_assert_cmpint(hash_source(source_fd, sizeof(x86), digest, NULL, 0), ==, 0);
+    g_assert_cmpint(hash_source(source_fd, sizeof(x86), digest, false, NULL, 0), ==, 0);
     char source[65];
     digest_hex(digest, source);
     LatSingleCurrent current = {.sequence = 71};
@@ -377,7 +377,7 @@ static void test_pe_snapshots(void)
     struct stat identity, original;
     g_assert_cmpint(fstat(source_fd, &original), ==, 0);
     g_assert_cmpint(snapshot_source(source_fd, directory, sizeof(file),
-        &snapshot, digest, &identity, error, sizeof(error)), ==, 0);
+        &snapshot, digest, &identity, NULL, error, sizeof(error)), ==, 0);
     g_assert_cmpmem(digest, sizeof(digest), expected, sizeof(expected));
     g_assert_true(metadata_equal(&identity, &original));
     gchar *contents = NULL;
@@ -385,7 +385,7 @@ static void test_pe_snapshots(void)
     g_assert_true(g_file_get_contents(snapshot, &contents, &size, NULL));
     g_assert_cmpmem(contents, size, file, sizeof(file));
     g_free(contents);
-    g_assert_cmpint(hash_source(source_fd, sizeof(file), hashed,
+    g_assert_cmpint(hash_source(source_fd, sizeof(file), hashed, false,
                                 error, sizeof(error)), ==, 0);
     g_assert_cmpmem(hashed, sizeof(hashed), expected, sizeof(expected));
 
@@ -395,7 +395,7 @@ static void test_pe_snapshots(void)
     memcpy(keys.source_sha256, digest, sizeof(digest));
     int input_fd = open_test_tbset(input, &keys);
     char *key_snapshot = NULL;
-    g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest,
+    g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest, false,
                           NULL, NULL, &key_snapshot, error, sizeof(error)), ==, 0);
     LatTbKeySet captured;
     g_assert_cmpint(lat_tb_key_set_read_file(key_snapshot, digest, &captured,
@@ -414,7 +414,7 @@ static void test_pe_snapshots(void)
         LAT_CONFIG_ABI_X86_64, 1, error, sizeof(error)), ==, 0);
     translation.values[LAT_CONFIG_PARALLEL] = 1;
     g_autofree char *config_path = pe_config_path(&service_config, digest);
-    g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest,
+    g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest, false,
         &service_config, NULL, &key_snapshot, error, sizeof(error)), ==, -1);
     g_assert_false(g_file_test(config_path, G_FILE_TEST_EXISTS));
     for (int attempt = 0; attempt < 3; attempt++) {
@@ -435,7 +435,7 @@ static void test_pe_snapshots(void)
             g_assert_cmpint(fcntl(submitted, F_ADD_SEALS,
                 F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK), ==, 0);
         }
-        g_assert_cmpint(snapshot_tbset(submitted, snapshot, directory, digest,
+        g_assert_cmpint(snapshot_tbset(submitted, snapshot, directory, digest, false,
             &service_config, NULL, &key_snapshot, error, sizeof(error)), ==,
             attempt == 1 ? 0 : -1);
         if (attempt == 1) {
@@ -457,7 +457,7 @@ static void test_pe_snapshots(void)
     }
 
     digest[0] ^= 1;
-    g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest,
+    g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest, false,
                           NULL, NULL, &key_snapshot, error, sizeof(error)), ==, -1);
     g_assert_null(key_snapshot);
     digest[0] ^= 1;
@@ -470,7 +470,7 @@ static void test_pe_snapshots(void)
         valid[0].guest_rva = denied[i];
         keys.count = 1;
         input_fd = open_test_tbset(input, &keys);
-        g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest,
+        g_assert_cmpint(snapshot_tbset(input_fd, snapshot, directory, digest, false,
             NULL, NULL, &key_snapshot, error, sizeof(error)), ==, -1);
         g_assert_null(key_snapshot);
         g_assert_nonnull(strstr(error, "outside executable segments"));
@@ -484,7 +484,7 @@ static void test_pe_snapshots(void)
     source_fd = open(source, O_RDONLY | O_CLOEXEC);
     g_assert_cmpint(source_fd, >=, 0);
     g_assert_cmpint(snapshot_source(source_fd, directory, sizeof(file),
-        &snapshot, digest, NULL, error, sizeof(error)), ==, -1);
+        &snapshot, digest, NULL, NULL, error, sizeof(error)), ==, -1);
     g_assert_null(snapshot);
     g_assert_cmpint(close(source_fd), ==, 0);
     remove_fixture_tree(directory);

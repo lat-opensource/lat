@@ -232,6 +232,7 @@ typedef struct LatcdJob {
     bool tbset_canonical;
     bool static_tbset;
     bool single_static_requests;
+    bool pe32;
     bool source_only;
     bool static_group_ready;
     bool running;
@@ -808,11 +809,23 @@ static int validate_x86_elf(int fd, uint64_t file_size, char *error,
     return 0;
 }
 
-static int validate_x86_source(int fd, uint64_t size, char *error,
-                               size_t error_size)
+static uint32_t source_key_flags(bool pe32)
 {
+    return LAT_AOT_TB_PARALLEL | (pe32 ? 0 : LAT_AOT_TB_CODE64);
+}
+
+/* A mode output opts into PE32; other callers retain the PE32+ boundary. */
+static int validate_x86_source(int fd, uint64_t size, bool *pe32,
+                               char *error, size_t error_size)
+{
+    if (pe32) *pe32 = false;
     if (lat_pe_image_has_magic_fd_v2(fd)) {
         LatPeImageV2 image;
+        if (pe32) {
+            int result = lat_pe_image_read_x86_fd_v2(fd, &image, error, error_size);
+            if (!result) *pe32 = image.machine == LAT_PE_MACHINE_I386;
+            return result;
+        }
         return lat_pe_image_read_fd_v2(fd, &image, error, error_size);
     }
     return validate_x86_elf(fd, size, error, error_size);
@@ -831,7 +844,7 @@ static int metadata_equal(const struct stat *before, const struct stat *after)
 
 static int snapshot_source(int source_fd, const char *temporary_dir,
                            uint64_t max_input, char **snapshot_path,
-                           uint8_t digest[32], struct stat *identity,
+                           uint8_t digest[32], struct stat *identity, bool *pe32,
                            char *error, size_t error_size)
 {
     struct stat before;
@@ -842,7 +855,7 @@ static int snapshot_source(int source_fd, const char *temporary_dir,
         return fail(error, error_size,
                     "source descriptor must be a bounded read-only regular file");
     }
-    if (validate_x86_source(source_fd, before.st_size, error, error_size)) {
+    if (validate_x86_source(source_fd, before.st_size, pe32, error, error_size)) {
         return -1;
     }
     char *path = g_build_filename(temporary_dir, "source-XXXXXX", NULL);
@@ -912,7 +925,7 @@ out:
 }
 
 static int hash_source(int source_fd, uint64_t max_input, uint8_t digest[32],
-                       char *error, size_t error_size)
+                       bool allow_pe32, char *error, size_t error_size)
 {
     struct stat before;
     int flags = fcntl(source_fd, F_GETFL);
@@ -922,7 +935,9 @@ static int hash_source(int source_fd, uint64_t max_input, uint8_t digest[32],
         return fail(error, error_size,
                     "source descriptor must be a bounded read-only regular file");
     }
-    if (validate_x86_source(source_fd, before.st_size, error, error_size)) {
+    bool pe32;
+    if (validate_x86_source(source_fd, before.st_size,
+                            allow_pe32 ? &pe32 : NULL, error, error_size)) {
         return -1;
     }
     LatFileDigest *checksum = lat_file_digest_new();
@@ -1166,6 +1181,7 @@ static int admit_pe_config(const LatcdConfig *config, const uint8_t digest[32],
 static int snapshot_tbset(int tbset_fd, const char *source_path,
                           const char *temporary_dir,
                           const uint8_t source_digest[32],
+                          bool pe32,
                           const LatcdConfig *admission_config,
                           const char *journal_config_path,
                           char **snapshot_path,
@@ -1191,13 +1207,22 @@ static int snapshot_tbset(int tbset_fd, const char *source_path,
     g_autofree Elf64_Phdr *phdrs = NULL;
     uint64_t load_base = UINT64_MAX;
     if (pe) {
-        int result = lat_pe_image_read_fd_v2(source_fd, &pe_image,
-                                              error, error_size);
+        int result = pe32 ? lat_pe_image_read_x86_fd_v2(source_fd, &pe_image,
+                              error, error_size) :
+                            lat_pe_image_read_fd_v2(source_fd, &pe_image,
+                              error, error_size);
         close(source_fd);
         if (result) {
             return -1;
         }
+        if (pe32 != (pe_image.machine == LAT_PE_MACHINE_I386)) {
+            return fail(error, error_size, "PE exact source mode mismatch");
+        }
     } else {
+        if (pe32) {
+            close(source_fd);
+            return fail(error, error_size, "PE exact source mode mismatch");
+        }
         if (pread(source_fd, &header, sizeof(header), 0) != sizeof(header) ||
             header.e_phentsize != sizeof(Elf64_Phdr) || !header.e_phnum ||
             header.e_phnum > 4096) {
@@ -1229,7 +1254,8 @@ static int snapshot_tbset(int tbset_fd, const char *source_path,
     int read_result = pe && admission_config ?
         lat_tb_key_set_read_submission_fd(tbset_fd, source_digest, &set,
             pe_config, sizeof(pe_config), &pe_config_size, error, error_size) :
-        lat_tb_key_set_read_fd(tbset_fd, source_digest, &set, error, error_size);
+        lat_tb_key_set_read_fd_mode(tbset_fd, source_digest,
+            source_key_flags(pe32), &set, error, error_size);
     if (read_result) {
         return -1;
     }
@@ -1243,7 +1269,7 @@ static int snapshot_tbset(int tbset_fd, const char *source_path,
         }
         pe_config_size = size;
     }
-    if (pe && admission_config && !set.count) {
+    if ((pe32 || (pe && admission_config)) && !set.count) {
         lat_tb_key_set_destroy(&set);
         return fail(error, error_size, "PE submission requires observed keys");
     }
@@ -1276,8 +1302,8 @@ static int snapshot_tbset(int tbset_fd, const char *source_path,
         return fail(error, error_size, "cannot snapshot TB set: %s",
                     strerror(errno));
     }
-    int result = lat_tb_key_set_write_fd(output_fd, &set,
-                                          error, error_size) ||
+    int result = lat_tb_key_set_write_fd_mode(output_fd, &set,
+        source_key_flags(pe32), error, error_size) ||
                  fsync(output_fd);
     if (close(output_fd)) result = -1;
     output_fd = -1;
@@ -1309,7 +1335,7 @@ static char *configured_tbset_name(const char *source, const uint8_t config[32],
 
 static int merge_tbset_configured(const LatcdConfig *config, const uint8_t digest[32],
                        const LatcdEffectiveConfig *effective, bool static_requests,
-                       const char *incoming, char **canonical, bool *changed,
+                       bool pe32, const char *incoming, char **canonical, bool *changed,
                        char *error, size_t error_size)
 {
     if (changed) *changed = false;
@@ -1329,10 +1355,11 @@ static int merge_tbset_configured(const LatcdConfig *config, const uint8_t diges
     LatTbKeySet existing = {0};
     LatTbKeySet merged = {0};
     pthread_mutex_lock(&cache_lock);
-    int result = lat_tb_key_set_read_file(incoming, digest, &incoming_set,
-                                           error, error_size);
-    if (!result && lat_tb_key_set_read_file(final, digest, &existing,
-                                             error, error_size)) {
+    uint32_t key_flags = source_key_flags(pe32);
+    int result = lat_tb_key_set_read_file_mode(incoming, digest, NULL, key_flags,
+                                               &incoming_set, error, error_size);
+    if (!result && lat_tb_key_set_read_file_mode(final, digest, NULL, key_flags,
+                                                 &existing, error, error_size)) {
         if (errno != ENOENT) {
             result = -1;
         } else {
@@ -1367,8 +1394,8 @@ static int merge_tbset_configured(const LatcdConfig *config, const uint8_t diges
         current_manifest_clear(&manifest);
     }
     if (!result) {
-        result = lat_tb_key_set_union(&existing, &incoming_set, &merged,
-                                      error, error_size);
+        result = lat_tb_key_set_union_mode(&existing, &incoming_set, key_flags,
+                                           &merged, error, error_size);
     }
     char *temporary = NULL;
     if (!result) {
@@ -1382,7 +1409,8 @@ static int merge_tbset_configured(const LatcdConfig *config, const uint8_t diges
         if (fd < 0) {
             result = fail(error, error_size, "cannot create canonical TB set");
         } else {
-            if (lat_tb_key_set_write_fd(fd, &merged, error, error_size) ||
+            if (lat_tb_key_set_write_fd_mode(fd, &merged, key_flags,
+                                              error, error_size) ||
                 fsync(fd)) result = -1;
             if (close(fd)) result = -1;
             if (!result && rename(temporary, final)) {
@@ -1416,7 +1444,7 @@ static int merge_tbset(const LatcdConfig *config, const uint8_t digest[32],
                        const char *incoming, char **canonical, bool *changed,
                        char *error, size_t error_size)
 {
-    return merge_tbset_configured(config, digest, NULL, false, incoming, canonical, changed,
+    return merge_tbset_configured(config, digest, NULL, false, false, incoming, canonical, changed,
                                   error, error_size);
 }
 
@@ -4218,7 +4246,9 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
         }
         tbset = static_path;
     }
-    if (lat_tb_key_set_read_file(tbset, source, &requests, error, sizeof(error)) ||
+    uint32_t key_flags = source_key_flags(job->pe32);
+    if (lat_tb_key_set_read_file_mode(tbset, source, NULL, key_flags, &requests,
+                                     error, sizeof(error)) ||
         !requests.count) goto done;
     bool first_canonical_set = requests.sequence == 1;
     requests.sequence = sequence;
@@ -4226,7 +4256,8 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
     request_path = g_build_filename(temporary, "single-requests-XXXXXX", NULL);
     int fd = g_mkstemp_full(request_path, O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) goto done;
-    int write_result = lat_tb_key_set_write_fd(fd, &requests, error, sizeof(error));
+    int write_result = lat_tb_key_set_write_fd_mode(fd, &requests, key_flags,
+                                                    error, sizeof(error));
     if (close(fd) || write_result) goto done;
     module = g_build_filename(temporary, "module-XXXXXX", NULL);
     fd = g_mkstemp_full(module, O_RDWR | O_CLOEXEC, 0600);
@@ -4979,7 +5010,7 @@ static int process_request(const LatcdConfig *config, int source_fd,
     }
     struct stat identity;
     if (snapshot_source(source_fd, temporary_dir, config->max_input, &snapshot,
-                        response->source_sha256, &identity,
+                        response->source_sha256, &identity, NULL,
                         error, sizeof(error))) {
         response->status = LATCD_STATUS_BAD_SOURCE;
         goto out;
@@ -5005,7 +5036,7 @@ static int process_request(const LatcdConfig *config, int source_fd,
     }
     publish_file_identity(config, false, &identity, response->source_sha256);
     if (tbset_fd >= 0 && snapshot_tbset(
-            tbset_fd, snapshot, temporary_dir, response->source_sha256,
+            tbset_fd, snapshot, temporary_dir, response->source_sha256, false,
             static_tbset ? NULL : config, NULL, &tbset,
             error, sizeof(error))) {
         response->status = LATCD_STATUS_BAD_REQUEST;
@@ -5663,7 +5694,7 @@ static void *compiler_worker(void *opaque)
                               strerror(errno));
             } else {
                 result = snapshot_tbset(
-                    tbset_fd, job->snapshot, temporary_dir, job->digest, NULL,
+                    tbset_fd, job->snapshot, temporary_dir, job->digest, job->pe32, NULL,
                     NULL, &stable_tbset, error, sizeof(error));
             }
             if (tbset_fd >= 0) close(tbset_fd);
@@ -6453,7 +6484,7 @@ static int open_effective_precompile_config(const char *path)
 /* Consult only the typed current. Do not use legacy module keys or the pending
  * canonical TBSET to decide whether a completed request has been published.
  * Only a genuinely absent current permits first-generation admission. */
-static bool configured_current_reply(LatcdService *service, int tbset_fd,
+static bool configured_current_reply(LatcdService *service, int tbset_fd, bool pe32,
                                        const LatcdEffectiveConfig *effective,
                                        LatcdResponseV2 *response)
 {
@@ -6479,8 +6510,8 @@ static bool configured_current_reply(LatcdService *service, int tbset_fd,
         return result != 1;
     }
     LatTbKeySet requested = {0}, published = {0}, missing = {0};
-    if (tbset_fd >= 0 && lat_tb_key_set_read_fd(tbset_fd, response->source_sha256,
-                                               &requested, error, error_size)) {
+    if (tbset_fd >= 0 && lat_tb_key_set_read_fd_mode(tbset_fd, source,
+            source_key_flags(pe32), &requested, error, error_size)) {
         response->status = LATCD_STATUS_BAD_REQUEST;
         close(dir);
         return true;
@@ -6501,7 +6532,9 @@ static bool configured_current_reply(LatcdService *service, int tbset_fd,
         } else if (!lat_aot_v2_module_inspect_single_fd(module, &expected,
             current.module_sha256, current.config_sha256, current.sequence,
             &info, &published, error, error_size)) {
-            if (tbset_fd < 0 || !lat_tb_key_set_difference(&requested, &published,
+            if (source_key_flags(pe32) != lat_aot_module_tb_flags(info.note.module_flags)) {
+                fail(error, error_size, "single-generation module source mode mismatch");
+            } else if (tbset_fd < 0 || !lat_tb_key_set_difference(&requested, &published,
                                                          &missing, error, error_size)) {
                 response->status = LATCD_STATUS_OK;
                 if (!missing.count) {
@@ -6547,10 +6580,10 @@ static bool configured_current_request(LatcdService *service, int source_fd,
     if (configured_request_identity(service, config_fd, &effective, response)) return true;
     bool answered = true;
     if (hash_source(source_fd, service->config->max_input, response->source_sha256,
-                    response->message, sizeof(response->message))) {
+                    false, response->message, sizeof(response->message))) {
         response->status = LATCD_STATUS_BAD_SOURCE;
     } else {
-        answered = configured_current_reply(service, tbset_fd, &effective, response);
+        answered = configured_current_reply(service, tbset_fd, false, &effective, response);
     }
     g_bytes_unref(effective.bytes);
     return answered;
@@ -6558,7 +6591,7 @@ static bool configured_current_request(LatcdService *service, int source_fd,
 
 static char *reuse_known_source(LatcdService *service, int source_fd,
                                 const char *temporary_dir,
-                                uint8_t digest[32], struct stat *identity)
+                                uint8_t digest[32], struct stat *identity, bool *pe32)
 {
     struct stat before, after, snapshot_before, snapshot_after;
     int flags = fcntl(source_fd, F_GETFL);
@@ -6569,6 +6602,7 @@ static char *reuse_known_source(LatcdService *service, int source_fd,
         return NULL;
     }
     char *path = NULL;
+    bool snapshot_pe32 = false;
     pthread_mutex_lock(&service->lock);
     GHashTable *tables[] = {service->active, service->deferred};
     for (size_t table_index = 0;
@@ -6579,7 +6613,8 @@ static char *reuse_known_source(LatcdService *service, int source_fd,
         g_hash_table_iter_init(&iterator, tables[table_index]);
         while (g_hash_table_iter_next(&iterator, NULL, &value)) {
             LatcdJob *job = value;
-            if (!metadata_equal(&before, &job->source_identity)) continue;
+            if ((!pe32 && job->pe32) ||
+                !metadata_equal(&before, &job->source_identity)) continue;
             path = g_build_filename(temporary_dir, "source-reuse-XXXXXX", NULL);
             int fd = g_mkstemp_full(path, O_RDWR | O_CLOEXEC, 0600);
             if (fd >= 0) close(fd);
@@ -6588,6 +6623,7 @@ static char *reuse_known_source(LatcdService *service, int source_fd,
                 path = NULL;
             } else {
                 memcpy(digest, job->digest, 32);
+                snapshot_pe32 = job->pe32;
             }
             break;
         }
@@ -6625,13 +6661,14 @@ static char *reuse_known_source(LatcdService *service, int source_fd,
         return NULL;
     }
     *identity = before;
+    if (pe32) *pe32 = snapshot_pe32;
     return path;
 }
 
 static void service_defer_request_locked(
     LatcdService *service, uint64_t session_id, const char key[130],
     const char source_key[65], const struct stat *identity, char *snapshot,
-    char *tbset, bool tbset_canonical,
+    char *tbset, bool tbset_canonical, bool pe32,
     uint64_t source_size, uint64_t accepted_sequence,
     int64_t request_arrived_at_us, bool tbset_changed,
     const LatcdRequestV2 *request, const LatcdEffectiveConfig *effective,
@@ -6674,6 +6711,7 @@ static void service_defer_request_locked(
         deferred->source_identity = *identity;
         deferred->tbset = tbset;
         deferred->tbset_canonical = tbset_canonical;
+        deferred->pe32 = pe32;
         deferred->source_only = request->operation == LATCD_OP_REGISTER_SINGLE_SESSION_SOURCE ||
                                 request->operation == LATCD_OP_MARK_SINGLE_SESSION_PATHS;
         deferred->single_static_requests = deferred->source_only;
@@ -6729,12 +6767,16 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
     char *snapshot = NULL;
     char *tbset = NULL;
     struct stat identity;
+    bool pe32 = false;
+    bool *pe32_mode = effective && !journal_source && tbset_fd >= 0 &&
+        (request->operation == LATCD_OP_SUBMIT_SINGLE_KEYS ||
+         request->operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS) ? &pe32 : NULL;
     snapshot = reuse_known_source(service, source_fd, temporary_dir,
-                                  response->source_sha256, &identity);
+                                  response->source_sha256, &identity, pe32_mode);
     bool source_reused = snapshot != NULL;
     if (!snapshot && snapshot_source(source_fd, temporary_dir,
                         service->config->max_input, &snapshot,
-                        response->source_sha256, &identity,
+                        response->source_sha256, &identity, pe32_mode,
                         error, sizeof(error))) {
         response->status = LATCD_STATUS_BAD_SOURCE;
         g_strlcpy(response->message, error, sizeof(response->message));
@@ -6752,7 +6794,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
     }
     char source_key[65];
     digest_hex(response->source_sha256, source_key);
-    if (effective && configured_current_reply(service, tbset_fd, effective, response)) {
+    if (effective && configured_current_reply(service, tbset_fd, pe32, effective, response)) {
         unlink(snapshot);
         g_free(snapshot);
         g_free(temporary_dir);
@@ -6775,7 +6817,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
                                    &identity, response->source_sha256);
     }
     if (tbset_fd >= 0 && snapshot_tbset(
-            tbset_fd, snapshot, temporary_dir, response->source_sha256,
+            tbset_fd, snapshot, temporary_dir, response->source_sha256, pe32,
             effective || request->operation == LATCD_OP_SUBMIT_STATIC_KEYS ? NULL :
                 service->config,
             journal_config_path, &tbset, error, sizeof(error))) {
@@ -6938,7 +6980,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
     if (tbset && !static_tbset) {
         char *canonical = NULL;
         if (merge_tbset_configured(service->config, response->source_sha256,
-                        effective, single_static_requests, tbset,
+                        effective, single_static_requests, pe32, tbset,
                         &canonical, &tbset_changed,
                         error, sizeof(error))) {
             response->status = LATCD_STATUS_BAD_REQUEST;
@@ -7063,7 +7105,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         service_defer_request_locked(
             service, session_request && !resolved_path ? request->request_id : 0,
             key, source_key, &identity,
-            snapshot, tbset, tbset_canonical, source_size, accepted_sequence,
+            snapshot, tbset, tbset_canonical, pe32, source_size, accepted_sequence,
             request_arrived_at_us, tbset_changed, request, effective,
             journal_request, response);
         pthread_mutex_unlock(&service->lock);
@@ -7165,6 +7207,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
     job->tbset_canonical = tbset_canonical;
     job->static_tbset = static_tbset;
     job->single_static_requests = single_static_requests;
+    job->pe32 = pe32;
     if (effective) {
         job->effective = *effective;
         g_bytes_ref(job->effective.bytes);
@@ -7856,7 +7899,8 @@ static int prepare_flush_request(LatcdService *service, int source_fd,
     if (request->operation == LATCD_OP_FLUSH_SOURCE) {
         char error[sizeof(response->message)] = {0};
         if (hash_source(source_fd, service->config->max_input,
-                        response->source_sha256, error, sizeof(error))) {
+                        response->source_sha256, service->single_generation,
+                        error, sizeof(error))) {
             response->status = LATCD_STATUS_BAD_SOURCE;
             g_strlcpy(response->message, error, sizeof(response->message));
             return -1;
@@ -8171,7 +8215,7 @@ static void offline_prepare_worker(gpointer data, gpointer user_data)
         goto done;
     }
     if (snapshot_source(work->source_fd, plan->directory, config->max_input, &source,
-                        plan->source, NULL, response.message, sizeof(response.message))) goto done;
+                        plan->source, NULL, NULL, response.message, sizeof(response.message))) goto done;
     memcpy(plan->config, effective.digest, 32);
     gsize size;
     const void *bytes = g_bytes_get_data(effective.bytes, &size);
@@ -8243,7 +8287,7 @@ static void precompile_request_worker(gpointer data, gpointer user_data)
     char error[sizeof(response.message)] = {0};
     guest = precompile_guest_path(work->config, work->source_fd, error, sizeof(error));
     if (guest && !configured && hash_source(work->source_fd, work->config->max_input,
-                             response.source_sha256,
+                             response.source_sha256, false,
                              error, sizeof(error))) {
         g_free(guest);
         guest = NULL;
@@ -8405,7 +8449,7 @@ static void register_journal(const LatcdConfig *config, int source, int config_f
     char *snapshot = NULL;
     expected_codegen_id(codegen);
     if (journal_build_id(build) || snapshot_source(source, temporary, config->max_input,
-            &snapshot, response->source_sha256, NULL, error, sizeof(error))) {
+            &snapshot, response->source_sha256, NULL, NULL, error, sizeof(error))) {
         response->status = LATCD_STATUS_BAD_SOURCE;
     } else {
         char stream[33];
@@ -9055,7 +9099,7 @@ static int register_pe_source(const LatcdConfig *config, const char *path)
         fail(error, sizeof(error), "cache must be an existing private directory owned by this user");
         goto out;
     }
-    if (hash_source(fd, config->max_input, digest, error, sizeof(error))) goto out;
+    if (hash_source(fd, config->max_input, digest, false, error, sizeof(error))) goto out;
     if (journal_build_id(build) || lat_single_current_read(dir, digest, &current) ||
         memcmp(current.build_id, build, sizeof(build))) {
         fail(error, sizeof(error), "no compatible current module for this PE source digest");
