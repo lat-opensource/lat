@@ -121,6 +121,8 @@ typedef struct LatcdConfig {
     uint64_t max_queue_bytes;
     uint64_t max_cache_bytes;
     uint32_t max_jobs;
+    unsigned offline_lookahead;
+    bool max_jobs_explicit;
     uint32_t workers;
     uint32_t max_negative;
     uint32_t negative_ms;
@@ -2138,6 +2140,10 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         environment[environment_count++] = "LATC_SHARD_SCHEDULE=ordered";
     } else if (shard_schedule == LATCD_SHARDS_OVERLAP) {
         environment[environment_count++] = "LATC_SHARD_SCHEDULE=overlap";
+        if (config->flush_only && prepared_plan && single_static_requests &&
+            !g_strcmp0(getenv("LATCD_OFFLINE_SHARD_WORKER_PREFETCH"), "1")) {
+            environment[environment_count++] = "LATC_SHARD_WORKER_PREFETCH=1";
+        }
     }
     if (plan_environment) environment[environment_count++] = plan_environment;
     if (direct_pack_environment) environment[environment_count++] = direct_pack_environment;
@@ -5779,18 +5785,22 @@ static bool dominated_by_running_job_locked(LatcdService *service,
     GHashTableIter iterator;
     gpointer value;
     bool dominated = false;
+    bool early_peer = service->config->offline_lookahead &&
+        candidate->single_static_requests &&
+        candidate->priority == LATCD_PRIORITY_OFFLINE_HEAVY;
     g_hash_table_iter_init(&iterator, service->active);
     while (g_hash_table_iter_next(&iterator, NULL, &value)) {
         LatcdJob *job = value;
         if (job == candidate || !job->running) continue;
         uint64_t running_work = job->work_score ?
             job->work_score : job_work_score(job);
-        if (running_work / LATCD_DOMINANT_WORK_RATIO < candidate_work) continue;
-        dominated = true;
-        if (job->shard_schedule == LATCD_SHARDS_OVERLAP ||
-            job->shard_schedule == LATCD_SHARDS_ORDERED) {
+        bool dominates = running_work / LATCD_DOMINANT_WORK_RATIO >= candidate_work;
+        dominated |= dominates;
+        if ((dominates || early_peer) &&
+            (job->shard_schedule == LATCD_SHARDS_OVERLAP ||
+             job->shard_schedule == LATCD_SHARDS_ORDERED)) {
             *defer_shard_memory = true;
-            break;
+            if (dominated) break;
         }
     }
     return dominated;
@@ -6010,8 +6020,9 @@ static LatcdJob *queue_take_next_locked(LatcdService *service,
             fprintf(stderr, "latcd: shard export slot source=%s translation_threads=%u\n",
                     best->source_key, compiler_threads);
         } else if (shard_schedule == LATCD_SHARDS_DEFER_MEMORY) {
-            fprintf(stderr, "latcd: native shard memory deferred source=%s reason=dominant_job\n",
-                    best->source_key);
+            fprintf(stderr, "latcd: native shard memory deferred source=%s reason=%s\n",
+                    best->source_key, best->priority == LATCD_PRIORITY_OFFLINE_HEAVY ?
+                    "offline_heavy_peer" : "dominant_job");
         }
     }
     g_ptr_array_remove_index(service->queue, selected);
@@ -7729,7 +7740,11 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         g_free(tbset);
         return -1;
     }
-    if (service->queue->len >= service->config->max_jobs ||
+    unsigned queue_limit = service->config->max_jobs;
+    if (single_static_requests && !service->config->max_jobs_explicit) {
+        queue_limit = MAX(queue_limit, service->config->offline_lookahead);
+    }
+    if (service->queue->len >= queue_limit ||
         source_size > service->config->max_queue_bytes -
                       service->queued_bytes) {
         source_state->accepted_sequence = previous_accepted;
@@ -9836,9 +9851,10 @@ int main(int argc, char **argv)
             config.stats_path = argv[++i];
         else if (!strcmp(argv[i], "--max-input") && i + 1 < argc)
             config.max_input = g_ascii_strtoull(argv[++i], NULL, 10);
-        else if (!strcmp(argv[i], "--max-jobs") && i + 1 < argc)
+        else if (!strcmp(argv[i], "--max-jobs") && i + 1 < argc) {
             config.max_jobs = g_ascii_strtoull(argv[++i], NULL, 10);
-        else if (!strcmp(argv[i], "--max-queue-bytes") && i + 1 < argc)
+            config.max_jobs_explicit = true;
+        } else if (!strcmp(argv[i], "--max-queue-bytes") && i + 1 < argc)
             config.max_queue_bytes = g_ascii_strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--max-cache-bytes") && i + 1 < argc)
             config.max_cache_bytes = g_ascii_strtoull(argv[++i], NULL, 10);
@@ -9941,6 +9957,9 @@ int main(int argc, char **argv)
     }
     if (!config.workers) {
         config.workers = default_worker_count();
+    }
+    if (config.flush_only) {
+        config.offline_lookahead = latcd_offline_lookahead();
     }
     if (!config.cache_dir || !config.compiler || !config.runner ||
         !config.runtime_dir || !config.max_input || !config.max_jobs ||

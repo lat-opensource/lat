@@ -1148,7 +1148,9 @@ static int translate_aot_segments(seg_info **segments, int segment_count,
     }
     aot_parallel_translate = true;
     aot_static_export_mode = static_export_mode;
+    latc_bundle_translation_enter();
     int count = translate_lib(segments, 0, segment_count, cpu, messages);
+    latc_bundle_translation_leave();
     aot_static_export_mode = AOT_STATIC_EXPORT_DISABLED;
     aot_parallel_translate = false;
     aot_translation_trace = NULL;
@@ -1287,6 +1289,7 @@ static int parallel_translate_lib(seg_info **segments, int segment_count,
     int last_tb = segments[segment_count - 1]->last_tb_id;
     int total = last_tb - first_tb + 1;
     if (threads == 1 || total < 4096) {
+        latc_bundle_translation_batch(1);
         int count = translate_aot_segments(segments, segment_count, cpu,
                                            messages, static_export_mode);
         tb_vector = ts_vector;
@@ -1359,6 +1362,7 @@ static int parallel_translate_lib(seg_info **segments, int segment_count,
             workers[i].region_rank = i;
         }
     }
+    latc_bundle_translation_batch(active);
     for (int i = 1; i < active; i++) {
         qemu_thread_create(&workers[i].thread, "latc-aot",
                            aot_translate_worker, &workers[i],

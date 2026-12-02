@@ -37,6 +37,8 @@
 #define CACHE_NEW_ENTRY_SIZE 24u
 #define PRECOMPILE_MAX_FILE (UINT64_C(1) << 30)
 #define PRECOMPILE_MAX_SYMLINKS 40u
+#define PRECOMPILE_MAX_PENDING 112u
+#define PRECOMPILE_HEAVY_MIN_KEYS (UINT64_C(1) << 20)
 
 typedef struct ElfDependencies {
     char *interpreter;
@@ -805,21 +807,13 @@ typedef struct PrecompilePending {
     uint64_t *published_sequence;
     int client;
     bool cache_hit;
+    bool released;
 } PrecompilePending;
 
-static void release_pending_group(const char *socket_path, GArray *pending)
+static bool release_static_group(const char *socket_path,
+                                 const LatcdStaticGroupEntry *entries,
+                                 guint count)
 {
-    LatcdStaticGroupEntry entries[LATCD_MAX_STATIC_GROUP];
-    guint count = 0;
-    for (guint i = 0; i < pending->len; i++) {
-        PrecompilePending *entry = &g_array_index(pending, PrecompilePending, i);
-        if (entry->client >= 0) continue;
-        memcpy(entries[count].source_sha256, entry->dependency->source_sha256,
-               sizeof(entries[count].source_sha256));
-        entries[count++].accepted_sequence = entry->dependency->accepted_sequence;
-    }
-    if (count < 2) return;
-
     LatcdResponseV2 response = {0};
     char error[512] = {0};
     int peer = -1;
@@ -839,23 +833,43 @@ static void release_pending_group(const char *socket_path, GArray *pending)
     if (peer >= 0) {
         int status = latcd_receive_response(peer, &response, error, sizeof(error));
         close(peer);
-        if (!status && response.status == LATCD_STATUS_OK) return;
+        if (!status && response.status == LATCD_STATUS_OK) return true;
     }
     fprintf(stderr, "latcd: cannot release static group; flushing sources individually: %s\n",
             error[0] ? error : response.message[0] ? response.message : "cannot stage group descriptor");
+    return false;
+}
+
+static void release_pending_group(const char *socket_path, GArray *pending,
+                                  guint limit)
+{
+    LatcdStaticGroupEntry entries[LATCD_MAX_STATIC_GROUP];
+    PrecompilePending *selected[LATCD_MAX_STATIC_GROUP];
+    guint count = 0;
+    for (guint i = 0; i < pending->len && count < limit; i++) {
+        PrecompilePending *entry = &g_array_index(pending, PrecompilePending, i);
+        if (entry->client >= 0 || entry->released) continue;
+        memcpy(entries[count].source_sha256, entry->dependency->source_sha256,
+               sizeof(entries[count].source_sha256));
+        entries[count].accepted_sequence = entry->dependency->accepted_sequence;
+        selected[count++] = entry;
+    }
+    if (count >= 2 && release_static_group(socket_path, entries, count)) {
+        for (guint i = 0; i < count; i++) selected[i]->released = true;
+    }
 }
 
 static int drain_precompile(const char *socket_path, GArray *pending,
-                            bool batch, uint64_t *compiled)
+                            bool batch, guint jobs, uint64_t *compiled)
 {
-    guint count = batch ? pending->len : 1;
+    guint count = batch ? MIN(pending->len, jobs) : 1;
     g_autofree struct pollfd *peers = batch ? g_new(struct pollfd, count) : NULL;
     LatcdResponseV2 response = {0};
     char error[512] = {0};
     guint selected = 0;
     bool wait = true;
 
-    if (batch) release_pending_group(socket_path, pending);
+    if (batch) release_pending_group(socket_path, pending, LATCD_MAX_STATIC_GROUP);
 
     /* Watch each source independently and refill on any completed publication. */
     for (guint i = 0; i < count; i++) {
@@ -909,6 +923,15 @@ static int drain_precompile(const char *socket_path, GArray *pending,
     fprintf(stderr, "latcd: flush failed for %s: %s\n",
             entry.dependency->guest_path, error[0] ? error : response.message);
     return 1;
+}
+
+unsigned latcd_offline_lookahead(void)
+{
+    const char *value = getenv("LATCD_OFFLINE_LOOKAHEAD");
+    if (!value || !g_ascii_isdigit(*value)) return 0;
+    char *end;
+    guint64 limit = g_ascii_strtoull(value, &end, 10);
+    return !*end && limit <= PRECOMPILE_MAX_PENDING ? limit : 0;
 }
 
 static bool stage_effective_config(int fd, const char *path, GError **error)
@@ -1043,13 +1066,28 @@ static int run_precompile(const char *socket_path, const char *rootfs,
         return 1;
     }
     uint64_t cache_hits = 0, compiled = 0, failed_count = 0;
+    guint publication_window = MAX(1u, jobs);
+    guint lookahead = batch && configured && publication_window > 1 ?
+        latcd_offline_lookahead() : 0;
+    LatcdPrecompileDependency *heavy_library = NULL;
+    if (lookahead > publication_window) {
+        for (guint i = publication_window; i < MIN(lookahead, dependencies->len); i++) {
+            LatcdPrecompileDependency *dependency = g_ptr_array_index(dependencies, i);
+            if (!dependency->startup && dependency->static_tb_keys >= PRECOMPILE_HEAVY_MIN_KEYS &&
+                (!heavy_library || dependency->static_tb_keys > heavy_library->static_tb_keys)) {
+                heavy_library = dependency;
+            }
+        }
+    }
+    guint admission_window = heavy_library ? lookahead : publication_window;
+    guint since_release = 0;
     GArray *pending = g_array_new(FALSE, FALSE, sizeof(PrecompilePending));
     for (guint i = 0; i < dependencies->len; i++) {
         LatcdPrecompileDependency *dependency =
             g_ptr_array_index(dependencies, i);
         LatcdResponseV2 response = {0};
-        uint32_t priority = dependency->startup ? LATCD_PRIORITY_STARTUP :
-                                                  LATCD_PRIORITY_LIBRARY;
+        uint32_t priority = dependency == heavy_library ? LATCD_PRIORITY_OFFLINE_HEAVY :
+            dependency->startup ? LATCD_PRIORITY_STARTUP : LATCD_PRIORITY_LIBRARY;
         error[0] = '\0';
         int request_failed;
         for (;;) {
@@ -1067,7 +1105,9 @@ static int run_precompile(const char *socket_path, const char *rootfs,
                 break;
             }
             /* Only retry after a finite, accepted request has been drained. */
-            failed_count += drain_precompile(socket_path, pending, batch, &compiled);
+            failed_count += drain_precompile(socket_path, pending, batch,
+                                             publication_window, &compiled);
+            since_release = 0;
         }
         if (request_failed || response.status != LATCD_STATUS_OK ||
             (configured && !response.accepted_sequence)) {
@@ -1094,18 +1134,26 @@ static int run_precompile(const char *socket_path, const char *rootfs,
                 .cache_hit = cache_hit,
             };
             g_array_append_val(pending, entry);
+            if (admission_window > publication_window &&
+                ++since_release >= MAX(2u, publication_window)) {
+                release_pending_group(socket_path, pending, LATCD_MAX_STATIC_GROUP);
+                since_release = 0;
+            }
         }
         cache_hits += cache_hit;
         printf("dependency=%s source_sha256=%s static_tb_keys=%" PRIu64
                " submit=%s\n", dependency->guest_path,
                dependency->source_sha256, dependency->static_tb_keys,
                cache_hit ? "cache-hit" : "accepted");
-        if (pending->len >= MAX(1u, jobs)) {
-            failed_count += drain_precompile(socket_path, pending, batch, &compiled);
+        if (pending->len >= admission_window) {
+            failed_count += drain_precompile(socket_path, pending, batch,
+                                             publication_window, &compiled);
+            since_release = 0;
         }
     }
     while (pending->len) {
-        failed_count += drain_precompile(socket_path, pending, batch, &compiled);
+        failed_count += drain_precompile(socket_path, pending, batch,
+                                         publication_window, &compiled);
     }
     printf("precompile_elfs=%u\nstatic_tb_keys=%" PRIu64
            "\ncache_hits=%" PRIu64 "\ncompiled=%" PRIu64

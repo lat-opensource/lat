@@ -1121,6 +1121,17 @@ does not vary the generated branch forms. Set
 `LATCD_OFFLINE_SHARD_EXPORT_OVERLAP=0` on the daemon to serialize shard
 export while retaining that code-region order.
 
+For a dedicated offline batch, set `LATCD_OFFLINE_LOOKAHEAD=108` on both the
+`--flush-only` daemon and the manifest client to allow a bounded in-order
+submission window for one heavy dependency. The value is capped at 112;
+`--jobs` still bounds the number of publication observers. The daemon keeps
+an explicit `--max-jobs` and its byte limit. While a dominant shard-export
+job is active, the early heavy peer uses disk for its native shards and
+link object rather than taking the shared memory slot. Set
+`LATCD_OFFLINE_SHARD_WORKER_PREFETCH=1` on the daemon to allow the next
+memory-backed shard to fill free translation permits before export starts.
+It preserves the four-worker budget and existing ordered export gate.
+
 With `LATX_AOT_V2_REPORT=1`, the runner also reports `AOT v2 coverage`
 snapshots. For a complete process tree, take the last `sequence` for each
 `(pid, image)`, not the sum of all lines. A failed `exec` leaves the same

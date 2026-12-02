@@ -13,6 +13,9 @@ int latc_bundle_sealed_guest_fd(const char *label);
 const char *latc_bundle_sealed_guest_label(int fd);
 int latc_bundle_open_sealed_guest(void);
 void latc_bundle_note_export_start(void);
+void latc_bundle_translation_batch(unsigned workers);
+void latc_bundle_translation_enter(void);
+void latc_bundle_translation_leave(void);
 int latc_bundle_native_output_fd(uint64_t size);
 
 /* Return the identity of the guest already verified by bundle injection. */

@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/prctl.h>
@@ -46,6 +47,9 @@ static int sealed_pe_view_fd = -1;
 static struct stat sealed_pe_view_stat;
 static int sealed_export_ready_fd = -1;
 static int sealed_export_gate_fd = -1;
+static int sealed_translation_slots = -1;
+static int sealed_translation_unstarted;
+static int sealed_translation_announced;
 static int sealed_native_output = -1;
 static uint64_t sealed_native_limit;
 static struct stat sealed_guest_stat;
@@ -887,6 +891,43 @@ static bool sealed_worker_environment(char *const fields[5])
         !setenv("LATX_AOT_V2_AUTOSTART", "0", 1) && !setenv("LATC_EMIT_AOT", "1", 1);
 }
 
+enum { SEALED_EXPORT_READY = 1, SEALED_TRANSLATION_READY = 2 };
+
+void latc_bundle_translation_batch(unsigned workers)
+{
+    if (sealed_translation_slots >= 0 &&
+        !g_atomic_int_get(&sealed_translation_announced)) {
+        g_atomic_int_set(&sealed_translation_unstarted, workers);
+    }
+}
+
+void latc_bundle_translation_enter(void)
+{
+    if (sealed_translation_slots < 0) {
+        return;
+    }
+    if (TEMP_FAILURE_RETRY(eventfd_read(sealed_translation_slots,
+                                       &(eventfd_t){0}))) {
+        _exit(EXIT_FAILURE);
+    }
+    if (!g_atomic_int_get(&sealed_translation_announced) &&
+        g_atomic_int_dec_and_test(&sealed_translation_unstarted)) {
+        char ready = SEALED_TRANSLATION_READY;
+        g_atomic_int_set(&sealed_translation_announced, 1);
+        if (TEMP_FAILURE_RETRY(write(sealed_export_ready_fd, &ready, 1)) != 1) {
+            _exit(EXIT_FAILURE);
+        }
+    }
+}
+
+void latc_bundle_translation_leave(void)
+{
+    if (sealed_translation_slots >= 0 &&
+        TEMP_FAILURE_RETRY(eventfd_write(sealed_translation_slots, 1))) {
+        _exit(EXIT_FAILURE);
+    }
+}
+
 void latc_bundle_note_export_start(void)
 {
     if (sealed_export_gate_fd >= 0) {
@@ -898,9 +939,11 @@ void latc_bundle_note_export_start(void)
         sealed_export_gate_fd = -1;
     }
     if (sealed_export_ready_fd >= 0) {
-        char ready = 1;
-        if (TEMP_FAILURE_RETRY(write(sealed_export_ready_fd, &ready, 1)) != 1) {
-            _exit(EXIT_FAILURE);
+        if (sealed_translation_slots < 0) {
+            char ready = SEALED_EXPORT_READY;
+            if (TEMP_FAILURE_RETRY(write(sealed_export_ready_fd, &ready, 1)) != 1) {
+                _exit(EXIT_FAILURE);
+            }
         }
         close(sealed_export_ready_fd);
         sealed_export_ready_fd = -1;
@@ -1121,6 +1164,13 @@ static int sealed_compile_shards(const char *work, const char *plan,
         fclose(parts);
         return 76;
     }
+    if (overlap && memory->count &&
+        !g_strcmp0(getenv("LATC_AOT_THREADS"), "4") &&
+        !g_strcmp0(getenv("LATC_SHARD_WORKER_PREFETCH"), "1")) {
+        sealed_translation_slots = eventfd(4, EFD_CLOEXEC | EFD_SEMAPHORE);
+    }
+    bool prefetch = sealed_translation_slots >= 0;
+    char expected_ready = prefetch ? SEALED_TRANSLATION_READY : SEALED_EXPORT_READY;
     SealedShard previous = { .done_fd = -1 };
     SealedShard current = { .done_fd = -1 };
     g_autofree char *line = NULL;
@@ -1185,7 +1235,7 @@ static int sealed_compile_shards(const char *work, const char *plan,
             break;
         }
         ssize_t n = TEMP_FAILURE_RETRY(read(current.ready_fd, &ready, 1));
-        if (n < 0 || (n == 1 && ready != 1)) {
+        if (n < 0 || (n == 1 && ready != expected_ready)) {
             status = EXIT_FAILURE;
             break;
         }
@@ -1217,7 +1267,13 @@ static int sealed_compile_shards(const char *work, const char *plan,
         sealed_shard_finished(&current, channel, memory);
     }
     int last = sealed_shard_finished(&previous, channel, memory);
-    if (overlap) {
+    if (prefetch) {
+        close(sealed_translation_slots);
+        sealed_translation_slots = -1;
+        fprintf(stderr, "latc: bounded shard worker prefetch shards=%u "
+                "start_notices=%u starts_during_previous=%u slots=4\n",
+                index, export_notices, overlapped_starts);
+    } else if (overlap) {
         fprintf(stderr, "latc: bounded shard overlap shards=%u export_notices=%u "
                 "starts_during_export=%u\n", index, export_notices, overlapped_starts);
     }
