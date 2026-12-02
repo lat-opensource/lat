@@ -142,6 +142,16 @@ Meson 安装目标会把模板安装到 configure 指定的 ``sysconfdir``。默
      - ``1``
      - 仅 AVX 构建可用。设为 ``0`` 会改变 AVX 相关 CPUID 上报，但不会关闭
        已编译的 AVX 翻译；必须在 guest 启动前设置。
+   * - ``LATX_MASKED_MEMORY``
+     - ``0``
+     - 默认关闭。设为 ``1``，让带掩码的读写指令只访问掩码选中的内存元素，
+       避免访问未选中的地址而产生访存错误。适用于 ``MASKMOVQ/DQU``、
+       ``VMASKMOVDQU``、``VMASKMOVPS/PD`` 和 ``VPMASKMOVD/Q``。
+       部分元素被选中时，会拆成多次较小的读写，可能降低性能。
+       开启后会关闭 AOT，不生成也不加载 AOT 缓存；显式设置
+       ``LATX_AOT=1`` 或 ``-latx-aot 1`` 也不会重新开启 AOT。
+       Gather 指令始终只读取掩码选中的元素，不受此开关影响。
+       命令行参数为 ``-latx-masked-memory 0|1``。
    * - ``LAT_LD_PREFIX``
      - ABI 路径
      - 覆盖动态链接 guest 的运行时根目录，等价于 ``-L <path>``。先用
