@@ -252,6 +252,7 @@ typedef enum LatcdShardSchedule {
     LATCD_SHARDS_DEFAULT,
     LATCD_SHARDS_ORDERED,
     LATCD_SHARDS_OVERLAP,
+    LATCD_SHARDS_DEFER_MEMORY,
 } LatcdShardSchedule;
 
 typedef struct LatcdJob {
@@ -2078,7 +2079,9 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         g_strdup_printf("LATC_SINGLE_GEN_DIRECT_PACK=%s", direct_pack) : NULL;
     const char *shard_memory = getenv("LATCD_NATIVE_SHARD_MEMORY");
     const char *link_memory = getenv("LATCD_RAM_LINK_OBJECT");
-    bool ram_link_object = single_static_requests && effective_path && requests_path &&
+    bool defer_compiler_memory = shard_schedule == LATCD_SHARDS_DEFER_MEMORY;
+    bool ram_link_object = !defer_compiler_memory &&
+        single_static_requests && effective_path && requests_path &&
         !base_native && !base_module && !output_native &&
         (!link_memory || !strcmp(link_memory, "1"));
     int handoff[2] = {-1, -1};
@@ -2138,7 +2141,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     if (plan_environment) environment[environment_count++] = plan_environment;
     if (direct_pack_environment) environment[environment_count++] = direct_pack_environment;
-    if (shard_memory && !strcmp(shard_memory, "0")) {
+    if (defer_compiler_memory || (shard_memory && !strcmp(shard_memory, "0"))) {
         environment[environment_count++] = "LATC_NATIVE_SHARD_MEMORY=0";
     }
     if (ram_link_object) environment[environment_count++] = "LATC_RAM_LINK_OBJECT=1";
@@ -4738,7 +4741,8 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
         g_strcmp0(getenv("LATCD_SINGLE_GEN_PARALLEL_PUBLICATION"), "0");
     job->compiler_attempts++;
     if (run_compiler(config, worker_index, job->compiler_threads, job->competing,
-            prepared ? job->shard_schedule : LATCD_SHARDS_DEFAULT,
+            prepared || job->shard_schedule == LATCD_SHARDS_DEFER_MEMORY ?
+                job->shard_schedule : LATCD_SHARDS_DEFAULT,
             snapshot, tbset, false, effective_path, request_path ? request_path : tbset,
             job->single_static_requests, NULL, NULL,
             NULL, module, source, prepared, NULL, overlap ? &early : NULL,
@@ -5769,21 +5773,27 @@ static uint64_t job_work_score(const LatcdJob *job)
 
 static bool dominated_by_running_job_locked(LatcdService *service,
                                              const LatcdJob *candidate,
-                                             uint64_t candidate_work)
+                                             uint64_t candidate_work,
+                                             bool *defer_shard_memory)
 {
     GHashTableIter iterator;
     gpointer value;
+    bool dominated = false;
     g_hash_table_iter_init(&iterator, service->active);
     while (g_hash_table_iter_next(&iterator, NULL, &value)) {
         LatcdJob *job = value;
         if (job == candidate || !job->running) continue;
         uint64_t running_work = job->work_score ?
             job->work_score : job_work_score(job);
-        if (running_work / LATCD_DOMINANT_WORK_RATIO >= candidate_work) {
-            return true;
+        if (running_work / LATCD_DOMINANT_WORK_RATIO < candidate_work) continue;
+        dominated = true;
+        if (job->shard_schedule == LATCD_SHARDS_OVERLAP ||
+            job->shard_schedule == LATCD_SHARDS_ORDERED) {
+            *defer_shard_memory = true;
+            break;
         }
     }
-    return false;
+    return dominated;
 }
 
 static gint deferred_job_compare(gconstpointer left, gconstpointer right)
@@ -5977,7 +5987,16 @@ static LatcdJob *queue_take_next_locked(LatcdService *service,
                 LATCD_SHARDS_OVERLAP : LATCD_SHARDS_ORDERED;
         }
     }
-    bool competing = dominated_by_running_job_locked(service, best, best_work);
+    bool defer_shard_memory = false;
+    bool competing = dominated_by_running_job_locked(service, best, best_work,
+                                                      &defer_shard_memory);
+    /* Both native shards and the RAM link object use the compiler inode's
+     * slot. Keep it free while the dominant job prepares its shard plan. */
+    if (defer_shard_memory && service->config->flush_only &&
+        best->single_static_requests &&
+        g_strcmp0(getenv("LATCD_OFFLINE_NATIVE_SLOT_PRIORITY"), "0")) {
+        shard_schedule = LATCD_SHARDS_DEFER_MEMORY;
+    }
     if (competing) compiler_threads = MIN(compiler_threads, LATCD_COMPETING_THREADS);
     compiler_threads = MIN(compiler_threads, online - running_threads);
     if (getenv("LATCD_COMPILE_TIMING")) {
@@ -5990,6 +6009,9 @@ static LatcdJob *queue_take_next_locked(LatcdService *service,
         if (shard_schedule == LATCD_SHARDS_OVERLAP) {
             fprintf(stderr, "latcd: shard export slot source=%s translation_threads=%u\n",
                     best->source_key, compiler_threads);
+        } else if (shard_schedule == LATCD_SHARDS_DEFER_MEMORY) {
+            fprintf(stderr, "latcd: native shard memory deferred source=%s reason=dominant_job\n",
+                    best->source_key);
         }
     }
     g_ptr_array_remove_index(service->queue, selected);

@@ -734,12 +734,14 @@ static gpointer prepare_emit_cfg(gpointer opaque)
 static int wait_pack_cfg(void *opaque, char *error, size_t error_size)
 {
     EmitCfg *cfg = opaque;
-    gint64 wait_start = latc_cfg_timing_start();
-    g_thread_join(cfg->thread);
-    cfg->thread = NULL;
-    if (wait_start) {
-        fprintf(stderr, "latc: parallel pack cfg_wait_ms=%" G_GINT64_FORMAT "\n",
-                latc_cfg_timing_elapsed(wait_start) / 1000);
+    if (cfg->thread) {
+        gint64 wait_start = latc_cfg_timing_start();
+        g_thread_join(cfg->thread);
+        cfg->thread = NULL;
+        if (wait_start) {
+            fprintf(stderr, "latc: parallel pack cfg_wait_ms=%" G_GINT64_FORMAT "\n",
+                    latc_cfg_timing_elapsed(wait_start) / 1000);
+        }
     }
     if (!cfg->prepared) {
         g_strlcpy(error, cfg->error, error_size);
@@ -761,7 +763,7 @@ static int wait_pack_cfg(void *opaque, char *error, size_t error_size)
     return 0;
 }
 
-static bool pack_cfg_has_headroom(void)
+static bool pack_cfg_has_headroom(uint64_t *available_kib)
 {
     /* The normal pack already uses several GiB for a large ELF. Do not
      * overlap its allocations with CFG scratch on a constrained host. */
@@ -781,6 +783,9 @@ static bool pack_cfg_has_headroom(void)
     while (fgets(line, sizeof(line), meminfo)) {
         uint64_t available;
         if (sscanf(line, "MemAvailable: %" SCNu64 " kB", &available) == 1) {
+            if (available_kib) {
+                *available_kib = available;
+            }
             enough = available >= min_kib;
             break;
         }
@@ -789,29 +794,67 @@ static bool pack_cfg_has_headroom(void)
     return enough;
 }
 
+static int begin_cfg_after_shards(void *opaque, char *error, size_t error_size)
+{
+    EmitCfg *cfg = opaque;
+    uint64_t available = 0;
+    bool enough = pack_cfg_has_headroom(&available);
+    if (enough) {
+        cfg->thread = g_thread_try_new("latc-pack-cfg", prepare_emit_cfg, cfg, NULL);
+    }
+    if (latc_cfg_timing_start()) {
+        fprintf(stderr, "latc: cfg after native release available_kib=%" PRIu64 " mode=%s\n",
+                available, cfg->thread ? "parallel" : "serial");
+        if (!enough) {
+            fprintf(stderr, "latc: serial pack cfg_reason=resource_headroom\n");
+        }
+    }
+    if (cfg->thread) {
+        return 0;
+    }
+    prepare_emit_cfg(cfg);
+    if (!cfg->prepared) {
+        g_strlcpy(error, cfg->error, error_size);
+        return -1;
+    }
+    return 0;
+}
+
 static int emit_module_command(const char *native, const char *output,
                                EmitCfg *cfg, int guest_fd, size_t shard_count,
                                char *error, size_t error_size)
 {
     int result = -1;
     gint64 pack_start = 0;
+    LatModulePackCfgStep cfg_begin = NULL;
     if (shard_count >= 16 && cfg->tbset && cfg->plan && cfg->config &&
         g_strcmp0(g_getenv("LATC_SINGLE_GEN_STATIC_REQUESTS"), "1") == 0) {
-        if (!pack_cfg_has_headroom()) {
+        uint64_t available = 0;
+        if (!pack_cfg_has_headroom(&available)) {
+            if (available && g_getenv("LATC_STAGE1_SHARD_FDS") &&
+                g_strcmp0(g_getenv("LATC_PACK_CFG_DEFER"), "0") &&
+                !latc_plan_cfg_config_digest(cfg->config, cfg->config_digest,
+                                             error, error_size)) {
+                cfg_begin = begin_cfg_after_shards;
+            }
             if (latc_cfg_timing_start()) {
-                fprintf(stderr, "latc: serial pack cfg_reason=resource_headroom\n");
+                if (cfg_begin) {
+                    fprintf(stderr, "latc: defer pack cfg available_kib=%" PRIu64 "\n", available);
+                } else {
+                    fprintf(stderr, "latc: serial pack cfg_reason=resource_headroom\n");
+                }
             }
         } else if (!latc_plan_cfg_config_digest(cfg->config, cfg->config_digest,
                                                error, error_size)) {
             cfg->thread = g_thread_try_new("latc-pack-cfg", prepare_emit_cfg, cfg, NULL);
         }
     }
-    if (cfg->thread) {
+    if (cfg->thread || cfg_begin) {
         pack_start = latc_cfg_timing_start();
         result = lat_aot_v2_emit_module_sources_from_shards(
             native, shard_count, guest_fd, output, &cfg->program,
             cfg->sealed_digest, cfg->config_digest, LATC_BUILD_ID,
-            wait_pack_cfg, cfg, error, error_size);
+            cfg_begin, wait_pack_cfg, cfg, error, error_size);
         if (cfg->thread) {
             /* Native validation failed before reaching the output barrier. */
             g_thread_join(cfg->thread);
@@ -833,7 +876,7 @@ static int emit_module_command(const char *native, const char *output,
                                                error, error_size)) {
             result = lat_aot_v2_emit_module_sources_from_shards(
                 native, shard_count, guest_fd, output, &cfg->program, cfg->digest,
-                cfg->config_digest, LATC_BUILD_ID, NULL, NULL, error, error_size);
+                cfg->config_digest, LATC_BUILD_ID, NULL, NULL, NULL, error, error_size);
         }
     }
     if (pack_start && cfg->prepared) {
