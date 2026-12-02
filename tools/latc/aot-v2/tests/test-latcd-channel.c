@@ -91,7 +91,9 @@ static void test_source_reuse(const char *directory, const char *source_path)
     g_hash_table_insert(service.active, "source", &job);
     uint8_t digest[32];
     struct stat identity;
-    char *reused = reuse_known_source(&service, source, directory, digest, &identity, NULL);
+    LatcdRequestV2 request = {.operation = LATCD_OP_SUBMIT_KEYS};
+    char *reused = reuse_known_source(&service, source, -1, NULL, &request,
+                                      directory, digest, &identity, NULL);
     g_assert_nonnull(reused);
     g_assert_cmpmem(digest, 32, job.digest, 32);
     g_assert_true(metadata_equal(&identity, &job.source_identity));
@@ -104,21 +106,25 @@ static void test_source_reuse(const char *directory, const char *source_path)
 
     int writable = open(source_path, O_RDWR | O_CLOEXEC);
     g_assert_cmpint(writable, >=, 0);
-    g_assert_null(reuse_known_source(&service, writable, directory, digest, &identity, NULL));
+    g_assert_null(reuse_known_source(&service, writable, -1, NULL, &request,
+                                     directory, digest, &identity, NULL));
     /* Even matching candidate metadata must not bypass byte comparison. */
     unsigned char byte;
     g_assert_cmpint(pread(writable, &byte, 1, 0), ==, 1);
     unsigned char changed = byte ^ 1;
     g_assert_cmpint(pwrite(writable, &changed, 1, 0), ==, 1);
     g_assert_cmpint(fstat(source, &job.source_identity), ==, 0);
-    g_assert_null(reuse_known_source(&service, source, directory, digest, &identity, NULL));
+    g_assert_null(reuse_known_source(&service, source, -1, NULL, &request,
+                                     directory, digest, &identity, NULL));
     g_assert_cmpint(pwrite(writable, &byte, 1, 0), ==, 1);
     g_assert_cmpint(fstat(source, &job.source_identity), ==, 0);
-    reused = reuse_known_source(&service, source, directory, digest, &identity, NULL);
+    reused = reuse_known_source(&service, source, -1, NULL, &request,
+                                directory, digest, &identity, NULL);
     g_assert_nonnull(reused);
     unlink(job.snapshot);
     g_assert_cmpint(access(reused, R_OK), ==, 0);
-    g_assert_null(reuse_known_source(&service, source, directory, digest, &identity, NULL));
+    g_assert_null(reuse_known_source(&service, source, -1, NULL, &request,
+                                     directory, digest, &identity, NULL));
     unlink(reused);
     g_free(reused);
     g_assert_true(g_hash_table_remove(service.active, "source"));
@@ -129,7 +135,8 @@ static void test_source_reuse(const char *directory, const char *source_path)
         &deferred.snapshot, deferred.digest, &deferred.source_identity, NULL,
         error, sizeof(error)), ==, 0);
     g_hash_table_insert(service.deferred, "source", &deferred);
-    reused = reuse_known_source(&service, source, directory, digest, &identity, NULL);
+    reused = reuse_known_source(&service, source, -1, NULL, &request,
+                                directory, digest, &identity, NULL);
     g_assert_nonnull(reused);
     g_assert_cmpmem(digest, 32, deferred.digest, 32);
     g_assert_true(metadata_equal(&identity, &deferred.source_identity));

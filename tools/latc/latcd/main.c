@@ -219,6 +219,7 @@ typedef struct LatcdSingleCandidate {
 
 typedef struct LatcdOfflinePlan {
     char *directory;
+    char *snapshot;
     char *output;
     char *raw;
     char *canonical;
@@ -227,6 +228,7 @@ typedef struct LatcdOfflinePlan {
     int client;
     int64_t expires;
     uint64_t sequence;
+    struct stat source_identity;
     struct stat raw_identity;
     uint8_t source[32];
     uint8_t config[32];
@@ -4539,6 +4541,7 @@ static void offline_plan_free(LatcdOfflinePlan *plan)
     }
     atomic_store(plan->reserved, false);
     g_free(plan->directory);
+    g_free(plan->snapshot);
     g_free(plan->output);
     g_free(plan->raw);
     g_free(plan->canonical);
@@ -7030,7 +7033,21 @@ static bool configured_current_request(LatcdService *service, int source_fd,
     return answered;
 }
 
+static char *pin_source_snapshot(const char *snapshot, const char *directory)
+{
+    char *path = g_build_filename(directory, "source-reuse-XXXXXX", NULL);
+    int fd = g_mkstemp_full(path, O_RDWR | O_CLOEXEC, 0600);
+    if (fd >= 0) close(fd);
+    if (fd < 0 || unlink(path) || link(snapshot, path)) {
+        g_free(path);
+        return NULL;
+    }
+    return path;
+}
+
 static char *reuse_known_source(LatcdService *service, int source_fd,
+                                int tbset_fd, const LatcdEffectiveConfig *effective,
+                                const LatcdRequestV2 *request,
                                 const char *temporary_dir,
                                 uint8_t digest[32], struct stat *identity, bool *pe32)
 {
@@ -7044,7 +7061,24 @@ static char *reuse_known_source(LatcdService *service, int source_fd,
     }
     char *path = NULL;
     bool snapshot_pe32 = false;
+    bool offline_reused = false;
+    int64_t started = g_get_monotonic_time();
     pthread_mutex_lock(&service->lock);
+    LatcdOfflinePlan *offline = service->offline_plan;
+    struct stat raw;
+    if (offline && !offline->sequence && offline_plan_live(offline) &&
+        request->operation == LATCD_OP_SUBMIT_SINGLE_STATIC_KEYS && effective &&
+        !memcmp(offline->config, effective->digest, 32) &&
+        metadata_equal(&before, &offline->source_identity) &&
+        tbset_fd >= 0 && !fstat(tbset_fd, &raw) &&
+        metadata_equal(&raw, &offline->raw_identity) &&
+        g_strcmp0(getenv("LATCD_OFFLINE_SOURCE_REUSE"), "0")) {
+        path = pin_source_snapshot(offline->snapshot, temporary_dir);
+        if (path) {
+            memcpy(digest, offline->source, 32);
+            offline_reused = true;
+        }
+    }
     GHashTable *tables[] = {service->active, service->deferred};
     for (size_t table_index = 0;
          !path && table_index < G_N_ELEMENTS(tables); table_index++) {
@@ -7056,13 +7090,8 @@ static char *reuse_known_source(LatcdService *service, int source_fd,
             LatcdJob *job = value;
             if ((!pe32 && job->pe32) ||
                 !metadata_equal(&before, &job->source_identity)) continue;
-            path = g_build_filename(temporary_dir, "source-reuse-XXXXXX", NULL);
-            int fd = g_mkstemp_full(path, O_RDWR | O_CLOEXEC, 0600);
-            if (fd >= 0) close(fd);
-            if (fd < 0 || unlink(path) || link(job->snapshot, path)) {
-                g_free(path);
-                path = NULL;
-            } else {
+            path = pin_source_snapshot(job->snapshot, temporary_dir);
+            if (path) {
                 memcpy(digest, job->digest, 32);
                 snapshot_pe32 = job->pe32;
             }
@@ -7103,6 +7132,12 @@ static char *reuse_known_source(LatcdService *service, int source_fd,
     }
     *identity = before;
     if (pe32) *pe32 = snapshot_pe32;
+    if (offline_reused && compile_timing_enabled()) {
+        char source[65];
+        digest_hex(digest, source);
+        fprintf(stderr, "latcd: timing offline source snapshot reused source=%s wall_ms=%" PRIi64 "\n",
+                source, elapsed_ms(started));
+    }
     return path;
 }
 
@@ -7212,7 +7247,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
     bool *pe32_mode = effective && (source_only || (tbset_fd >= 0 &&
         (journal_source || request->operation == LATCD_OP_SUBMIT_SINGLE_KEYS ||
          request->operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS))) ? &pe32 : NULL;
-    snapshot = reuse_known_source(service, source_fd, temporary_dir,
+    snapshot = reuse_known_source(service, source_fd, tbset_fd, effective, request, temporary_dir,
                                   response->source_sha256, &identity, pe32_mode);
     bool source_reused = snapshot != NULL;
     if (!snapshot && snapshot_source(source_fd, temporary_dir,
@@ -8648,7 +8683,6 @@ static void offline_prepare_worker(gpointer data, gpointer user_data)
     LatcdResponseV2 response;
     response_init(&response, work->request_id);
     LatcdEffectiveConfig effective = {0};
-    g_autofree char *source = NULL;
     g_autofree char *config_path = NULL;
     int raw = -1;
     if (configured_request_identity(service, work->config_fd, &effective, &response)) goto done;
@@ -8659,8 +8693,9 @@ static void offline_prepare_worker(gpointer data, gpointer user_data)
         g_clear_pointer(&plan->directory, g_free);
         goto done;
     }
-    if (snapshot_source(work->source_fd, plan->directory, config->max_input, &source,
-                        plan->source, NULL, NULL, response.message, sizeof(response.message))) goto done;
+    if (snapshot_source(work->source_fd, plan->directory, config->max_input, &plan->snapshot,
+                        plan->source, &plan->source_identity, NULL, response.message,
+                        sizeof(response.message))) goto done;
     memcpy(plan->config, effective.digest, 32);
     gsize size;
     const void *bytes = g_bytes_get_data(effective.bytes, &size);
@@ -8674,7 +8709,7 @@ static void offline_prepare_worker(gpointer data, gpointer user_data)
     if (compile_timing_enabled()) {
         fprintf(stderr, "latcd: timing offline CFG threads=%u\n", work->offline_cfg_threads);
     }
-    if (offline_spawn(plan, config, source, config_path, work->offline_cfg_threads,
+    if (offline_spawn(plan, config, plan->snapshot, config_path, work->offline_cfg_threads,
                       ready, sizeof(ready))) goto done;
     const char *prefix = "static_tb_keys=";
     if (!g_str_has_prefix(ready, prefix)) goto done;

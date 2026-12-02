@@ -678,6 +678,10 @@ been analyzed. Subsequent closure and translation budgets are unchanged.
 Exact planning and disabled plan CFG output use the ordinary path.
 Set `LATCD_OFFLINE_CFG_REUSE=0` on the daemon or
 manifest client to disable this optimization.
+For the matching offline submission, the daemon can reuse its synchronized
+source snapshot after verifying the submitted source byte for byte. A
+mismatch or unavailable snapshot uses the ordinary snapshot and validation
+path. Set `LATCD_OFFLINE_SOURCE_REUSE=0` on the daemon to force that path.
 
 Both policies use same-job base CFG reuse by default when compiling a planned
 module from an explicit TB set. Exact jobs and compatibility deltas linked

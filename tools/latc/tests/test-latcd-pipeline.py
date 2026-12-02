@@ -300,7 +300,8 @@ def check_offline_plan(prefix, guest, work):
            'LATX_AOT_V2_AUTOSTART': '0', 'LATCD_SINGLE_GENERATION': '1',
            'LATCD_COMPILE_TIMING': '1', 'LATC_TBSET_SELECTION': 'bounded',
            'LATC_TBPLAN_BATCH_SIZE': '1'}
-    for name in ('LATCD_OFFLINE_CFG_REUSE', 'LATC_WRITE_PLAN_CFG', 'LATC_REUSE_PLAN_CFG'):
+    for name in ('LATCD_OFFLINE_CFG_REUSE', 'LATCD_OFFLINE_SOURCE_REUSE',
+                 'LATC_WRITE_PLAN_CFG', 'LATC_REUSE_PLAN_CFG'):
         env.pop(name, None)
     config = work / 'effective.bin'
     app.chmod(0o700)
@@ -310,7 +311,8 @@ def check_offline_plan(prefix, guest, work):
     source_sha = file_hash(app.read_bytes()).hex()
     disabled = ('daemon-disabled', 'client-disabled', 'artifact-disabled', 'artifact-default-disabled')
     parallel_modes = ('parallel', 'parallel-failure', 'parallel-reservation')
-    for mode in ('sibling-fail', 'success', *parallel_modes, 'worker-timeout', 'worker-crash',
+    for mode in ('sibling-fail', 'success', 'source-reuse-disabled', 'source-changed',
+                 *parallel_modes, 'worker-timeout', 'worker-crash',
                  'queue-retry', 'client-exit', 'shutdown', *disabled):
         test = work / mode
         test.mkdir()
@@ -338,6 +340,10 @@ if args[0] == 'emit-static-tbset' and pathlib.Path(args[1]).name == 'app':
     if mode == 'parallel-failure':
         assert not list((pidfile.parent / 'cache' / '.tmp').glob('offline-*'))
 if args[0] == 'emit-static-tbset' and pathlib.Path(args[1]).name == 'sibling':
+    if mode == 'source-changed':
+        assert pidfile.exists()
+        with pathlib.Path(args[1]).with_name('app').open('ab') as app:
+            app.write(b' changed after offline discovery')
     if mode == 'sibling-fail':
         assert pidfile.exists()
         os.kill(int(pidfile.read_text()), 0)
@@ -359,6 +365,8 @@ os.execv(real, [real] + args)
         daemon_env, client_env = env.copy(), env.copy()
         if mode == 'daemon-disabled':
             daemon_env['LATCD_OFFLINE_CFG_REUSE'] = '0'
+        if mode == 'source-reuse-disabled':
+            daemon_env['LATCD_OFFLINE_SOURCE_REUSE'] = '0'
         if mode == 'client-disabled':
             client_env['LATCD_OFFLINE_CFG_REUSE'] = '0'
         if mode == 'artifact-disabled':
@@ -425,7 +433,8 @@ os.execv(real, [real] + args)
                         (test / 'release-cfg').touch()
                     result = subprocess.run(cmd, env=client_env, capture_output=True, timeout=40)
                 (test / 'batch.log').write_bytes(result.stdout + result.stderr)
-                assert result.returncode == (1 if mode == 'sibling-fail' else 0), result.stderr
+                assert result.returncode == (1 if mode in ('sibling-fail', 'source-changed')
+                                              else 0), result.stderr
                 if mode in disabled:
                     assert not (test / 'pid').exists(), mode
                 else:
@@ -438,17 +447,28 @@ os.execv(real, [real] + args)
                 counters = read_stats(stats)
                 log_text = log_path.read_text()
                 reused = 'latc: using offline plan source=' + source_sha
+                snapshot = 'latcd: timing offline source snapshot reused source=' + source_sha
                 if mode == 'sibling-fail':
                     assert counters['queued'] == counters['compiled'] == 0, counters
                     assert b'submit=' not in result.stdout
                     assert not list(cache.glob('*.current'))
                     assert reused not in log_text
+                elif mode == 'source-changed':
+                    assert counters['compiled'] == 1 and not counters['failed'], counters
+                    sibling_sha = hashlib.sha256(sibling.read_bytes()).hexdigest()
+                    assert [p.stem for p in cache.glob('*.current')] == [sibling_sha]
+                    assert b'submit failed for /app' in result.stderr and snapshot not in log_text
                 else:
                     assert counters['compiled'] == 2 and not counters['failed'], counters
                     assert len(list(cache.glob('*.current'))) == len(list(cache.glob('*.so'))) == 2
                     assert not list(cache.glob('*.tbset')) and not list(cache.glob('*.native*'))
-                    count = 1 if mode in ('success', 'parallel', 'parallel-reservation', 'queue-retry') else 0
+                    count = 1 if mode in ('success', 'source-reuse-disabled', 'parallel',
+                                         'parallel-reservation', 'queue-retry') else 0
                     assert log_text.count(reused) == count, log_text
+                    if mode == 'success':
+                        assert log_text.count(snapshot) == 1, log_text
+                    if mode == 'source-reuse-disabled':
+                        assert snapshot not in log_text
                     if mode == 'queue-retry':
                         assert counters['queue_full'] > 0, counters
                     if mode in ('success', 'parallel'):
@@ -461,6 +481,8 @@ os.execv(real, [real] + args)
                 if daemon.poll() is None:
                     daemon.terminate()
                 assert daemon.wait(timeout=20) == 0
+                if mode == 'source-changed':
+                    app.write_bytes(guest.read_bytes() + b'offline main')
     print('test-latcd-offline-plan: PASS serial/parallel reuse, reservation, fallback, opt-outs, '
           'zero submit, timeout, crash, cache hit, queue retry, client exit and shutdown')
 
