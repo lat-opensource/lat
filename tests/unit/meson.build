@@ -317,6 +317,16 @@ test(
   suite: 'lat-pr-fast',
 )
 
+test(
+  'check-kzt-tls-preinit-deferral',
+  python,
+  args: [
+    files('kzt/check_kzt_tls_preinit_deferral.py'),
+    project_source_root / 'target/i386/latx/context/myalign.c',
+  ],
+  suite: 'lat-pr-fast',
+)
+
 test_kzt_relocation_transaction = executable(
   'test-kzt-relocation-transaction',
   files(
