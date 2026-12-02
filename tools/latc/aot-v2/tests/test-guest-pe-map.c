@@ -42,7 +42,11 @@ static void image_parser(int fd, uint8_t data[FIXTURE_SIZE])
     assert(!lat_pe_image_parse_v2(data, FIXTURE_SIZE, &memory,
                                  error, sizeof(error)));
     assert(!lat_pe_image_read_fd_v2(fd, &file, error, sizeof(error)));
-    assert(memory.preferred_base == file.preferred_base &&
+    assert(!lat_pe_image_parse_x86_v2(data, FIXTURE_SIZE, &memory,
+                                     error, sizeof(error)));
+    assert(memory.machine == LAT_PE_MACHINE_AMD64 &&
+           memory.machine == file.machine &&
+           memory.preferred_base == file.preferred_base &&
            memory.section_count == file.section_count);
     assert(memory.relocation_rva == 0x3000 &&
            memory.relocation_size == 12);
@@ -82,6 +86,69 @@ static void image_parser(int fd, uint8_t data[FIXTURE_SIZE])
         assert(lat_pe_image_parse_v2(data, size, &file, error, sizeof(error)) ==
                (size < 0xa00 ? -1 : 0));
     }
+}
+
+static void image_parser_pe32(int fd)
+{
+    enum { OPTIONAL_SIZE = 224, DIRECTORIES = 96 };
+    uint8_t data[FIXTURE_SIZE];
+    uint8_t *optional = data + OPTIONAL_OFFSET;
+    LatPeImageV2 image, file;
+    char error[256];
+    uint64_t offset;
+    size_t available;
+
+    build_pe_fixture(data);
+    memmove(optional + OPTIONAL_SIZE, data + SECTION_OFFSET, 3 * 40);
+    memset(optional + DIRECTORIES, 0, OPTIONAL_SIZE - DIRECTORIES);
+    write16(data + NT_OFFSET + 4, LAT_PE_MACHINE_I386);
+    write16(data + NT_OFFSET + 20, OPTIONAL_SIZE);
+    write16(optional, 0x10b);
+    write32(optional + 24, 0x3000); /* BaseOfData, not ImageBase. */
+    write32(optional + 28, 0x400000);
+    write32(optional + DIRECTORIES - 4, 16);
+    write32(optional + DIRECTORIES + 5 * 8, 0x3000);
+    write32(optional + DIRECTORIES + 5 * 8 + 4, 12);
+    write16(data + 0x608, 0x3020);
+    store(fd, data, sizeof(data));
+
+    assert(!lat_pe_image_parse_x86_v2(data, sizeof(data), &image,
+                                     error, sizeof(error)));
+    assert(!lat_pe_image_read_x86_fd_v2(fd, &file, error, sizeof(error)));
+    assert(image.machine == LAT_PE_MACHINE_I386 && file.machine == image.machine);
+    assert(image.preferred_base == 0x400000 && file.preferred_base == 0x400000);
+    assert(image.entry_rva == 0x2020 && image.section_count == 3);
+    assert(image.relocation_rva == 0x3000 && image.relocation_size == 12);
+    assert(lat_pe_image_exec_offset_v2(&image, 0x2020, &offset, &available));
+    assert(offset == 0x420 && available == 0x160);
+    assert(!lat_pe_image_exec_offset_v2(&image, 0x3000, NULL, NULL));
+    assert(lat_pe_image_parse_v2(data, sizeof(data), &image, NULL, 0) == -1);
+    assert(lat_pe_image_read_fd_v2(fd, &file, NULL, 0) == -1);
+
+    write16(optional, 0x20b);
+    assert(lat_pe_image_parse_x86_v2(data, sizeof(data), &image, NULL, 0) == -1);
+    write16(optional, 0x10b);
+    write16(data + NT_OFFSET + 4, LAT_PE_MACHINE_AMD64);
+    assert(lat_pe_image_parse_x86_v2(data, sizeof(data), &image, NULL, 0) == -1);
+    write16(data + NT_OFFSET + 4, LAT_PE_MACHINE_I386);
+    write32(optional + DIRECTORIES - 4, 17);
+    assert(lat_pe_image_parse_x86_v2(data, sizeof(data), &image, NULL, 0) == -1);
+    write32(optional + DIRECTORIES - 4, 16);
+    write32(optional + 28, 0xffffb000);
+    assert(!lat_pe_image_parse_x86_v2(data, sizeof(data), &image, NULL, 0));
+    write32(optional + 28, 0xffffb001);
+    assert(lat_pe_image_parse_x86_v2(data, sizeof(data), &image, NULL, 0) == -1);
+    write32(optional + 28, 0x400000);
+
+    memmove(optional + DIRECTORIES, optional + OPTIONAL_SIZE, 3 * 40);
+    write32(optional + DIRECTORIES - 4, 0);
+    write16(data + NT_OFFSET + 20, DIRECTORIES - 1);
+    assert(lat_pe_image_parse_x86_v2(data, sizeof(data), &image, NULL, 0) == -1);
+    write16(data + NT_OFFSET + 20, DIRECTORIES);
+    assert(!lat_pe_image_parse_x86_v2(data, sizeof(data), &image, NULL, 0));
+    assert(!image.relocation_rva && !image.relocation_size);
+    assert(lat_pe_image_parse_x86_v2(data, 0x9ff, &image, NULL, 0) == -1);
+    assert(!lat_pe_image_parse_x86_v2(data, 0xa00, &image, NULL, 0));
 }
 
 static LatGuestPeInfoV2 inspect(int fd, uint64_t start, uint64_t size,
@@ -397,6 +464,8 @@ int main(void)
     build_pe_fixture(data);
     store(fd, data, sizeof(data));
     image_parser(fd, data);
+    image_parser_pe32(fd);
+    store(fd, data, sizeof(data));
     mapped_sources(fd, data);
     malformed_headers(fd, data);
     flat_image(fd, data);

@@ -11,13 +11,13 @@
 #include <unistd.h>
 
 enum {
-    PE_AMD64 = 0x8664,
     PE_EXECUTABLE_IMAGE = 0x0002,
+    PE32 = 0x10b,
     PE32_PLUS = 0x20b,
     PE_SECTION_SIZE = 40,
-    PE_OPTIONAL_DIRECTORY_OFFSET = 112,
-    PE_OPTIONAL_PREFIX_SIZE = 112,
-    PE_OPTIONAL_RELOCATION_END = 160,
+    PE32_DIRECTORY_OFFSET = 96,
+    PE32_PLUS_DIRECTORY_OFFSET = 112,
+    PE_RELOCATION_DIRECTORY_INDEX = 5,
 };
 
 typedef bool (*PeRead)(const void *source, void *buffer, size_t size,
@@ -53,9 +53,10 @@ static bool overlaps(uint64_t a, uint64_t as, uint64_t b, uint64_t bs)
 }
 
 static int parse_image(const void *source, uint64_t size, PeRead read,
-                       LatPeImageV2 *image, char *error, size_t error_size)
+                       bool allow_i386, LatPeImageV2 *image, char *error,
+                       size_t error_size)
 {
-    uint8_t dos[64], nt[24], optional[PE_OPTIONAL_PREFIX_SIZE];
+    uint8_t dos[64], nt[24], optional[PE32_PLUS_DIRECTORY_OFFSET];
     uint8_t relocation[8];
     if (!source || !image || size < sizeof(dos) ||
         !read(source, dos, sizeof(dos), 0) || memcmp(dos, "MZ", 2)) {
@@ -67,32 +68,41 @@ static int parse_image(const void *source, uint64_t size, PeRead read,
         !read(source, nt, sizeof(nt), result.nt_offset)) {
         return invalid(error, error_size, "truncated PE header");
     }
-    if (memcmp(nt, "PE\0\0", 4) || le16(nt + 4) != PE_AMD64 ||
+    result.machine = le16(nt + 4);
+    bool i386 = result.machine == LAT_PE_MACHINE_I386;
+    if (memcmp(nt, "PE\0\0", 4) ||
+        (result.machine != LAT_PE_MACHINE_AMD64 && !(allow_i386 && i386)) ||
         !(le16(nt + 22) & PE_EXECUTABLE_IMAGE)) {
         return invalid(error, error_size, "unsupported PE machine or image");
     }
+    uint16_t directory_offset = i386 ? PE32_DIRECTORY_OFFSET :
+                                      PE32_PLUS_DIRECTORY_OFFSET;
     result.section_count = le16(nt + 6);
     uint16_t optional_size = le16(nt + 20);
     uint64_t table_offset = optional_offset + optional_size;
     uint64_t table_end = table_offset + result.section_count * PE_SECTION_SIZE;
     if (!result.section_count || result.section_count > LAT_PE_MAX_SECTIONS ||
-        optional_size < sizeof(optional) || table_end > size) {
-        return invalid(error, error_size, "invalid PE32+ header bounds");
+        optional_size < directory_offset || table_end > size) {
+        return invalid(error, error_size, i386 ? "invalid PE32 header bounds" :
+                                                "invalid PE32+ header bounds");
     }
-    if (!read(source, optional, sizeof(optional), optional_offset) ||
-        le16(optional) != PE32_PLUS ||
-        le32(optional + 108) >
-            (uint32_t)(optional_size - PE_OPTIONAL_DIRECTORY_OFFSET) / 8) {
-        return invalid(error, error_size, "invalid PE32+ optional header");
+    if (!read(source, optional, directory_offset, optional_offset) ||
+        le16(optional) != (i386 ? PE32 : PE32_PLUS)) {
+        return invalid(error, error_size, i386 ? "invalid PE32 optional header" :
+                                                "invalid PE32+ optional header");
+    }
+    uint32_t directory_count = le32(optional + directory_offset - 4);
+    if (directory_count > (uint32_t)(optional_size - directory_offset) / 8) {
+        return invalid(error, error_size, "invalid PE data directory count");
     }
     result.entry_rva = le32(optional + 16);
-    result.preferred_base = le64(optional + 24);
+    result.preferred_base = i386 ? le32(optional + 28) : le64(optional + 24);
     result.image_size = le32(optional + 56);
     result.header_size = le32(optional + 60);
-    if (le32(optional + 108) > 5 &&
-        optional_size >= PE_OPTIONAL_RELOCATION_END) {
+    if (directory_count > PE_RELOCATION_DIRECTORY_INDEX) {
         if (!read(source, relocation, sizeof(relocation),
-                  optional_offset + PE_OPTIONAL_DIRECTORY_OFFSET + 5 * 8)) {
+                  optional_offset + directory_offset +
+                  PE_RELOCATION_DIRECTORY_INDEX * 8)) {
             return invalid(error, error_size,
                            "truncated PE relocation directory");
         }
@@ -103,6 +113,7 @@ static int parse_image(const void *source, uint64_t size, PeRead read,
         result.header_size > result.image_size ||
         result.entry_rva >= result.image_size ||
         result.preferred_base > UINT64_MAX - result.image_size ||
+        (i386 && result.preferred_base + result.image_size > (UINT64_C(1) << 32)) ||
         (result.relocation_size &&
          (result.relocation_rva >= result.image_size ||
           (uint64_t)result.relocation_rva + result.relocation_size >
@@ -176,10 +187,17 @@ bool lat_pe_image_has_magic_fd_v2(int fd)
 int lat_pe_image_parse_v2(const void *data, size_t size, LatPeImageV2 *image,
                          char *error, size_t error_size)
 {
-    return parse_image(data, size, read_memory, image, error, error_size);
+    return parse_image(data, size, read_memory, false, image, error, error_size);
 }
 
-int lat_pe_image_read_fd_v2(int fd, LatPeImageV2 *image,
+int lat_pe_image_parse_x86_v2(const void *data, size_t size,
+                             LatPeImageV2 *image, char *error,
+                             size_t error_size)
+{
+    return parse_image(data, size, read_memory, true, image, error, error_size);
+}
+
+static int read_pe_image_fd(int fd, bool allow_i386, LatPeImageV2 *image,
                             char *error, size_t error_size)
 {
     struct stat status;
@@ -187,7 +205,20 @@ int lat_pe_image_read_fd_v2(int fd, LatPeImageV2 *image,
         status.st_size < 0) {
         return invalid(error, error_size, "cannot read PE image");
     }
-    return parse_image(&fd, status.st_size, read_fd, image, error, error_size);
+    return parse_image(&fd, status.st_size, read_fd, allow_i386, image, error,
+                       error_size);
+}
+
+int lat_pe_image_read_fd_v2(int fd, LatPeImageV2 *image,
+                            char *error, size_t error_size)
+{
+    return read_pe_image_fd(fd, false, image, error, error_size);
+}
+
+int lat_pe_image_read_x86_fd_v2(int fd, LatPeImageV2 *image,
+                               char *error, size_t error_size)
+{
+    return read_pe_image_fd(fd, true, image, error, error_size);
 }
 
 bool lat_pe_image_exec_offset_v2(const LatPeImageV2 *image, uint64_t rva,

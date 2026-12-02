@@ -11,6 +11,11 @@
 #define LAT_PE_SECTION_WRITE UINT32_C(0x80000000)
 #define LAT_PE_RUNTIME_JUMP_SIZE 16u
 
+enum {
+    LAT_PE_MACHINE_I386 = 0x014c,
+    LAT_PE_MACHINE_AMD64 = 0x8664,
+};
+
 typedef struct LatPeSectionV2 {
     uint32_t rva;
     uint32_t virtual_size;
@@ -27,6 +32,7 @@ typedef struct LatPeImageV2 {
     uint32_t header_size;
     uint32_t relocation_rva;
     uint32_t relocation_size;
+    uint16_t machine;
     uint16_t section_count;
     LatPeSectionV2 sections[LAT_PE_MAX_SECTIONS];
 } LatPeImageV2;
@@ -43,6 +49,12 @@ int lat_pe_image_parse_v2(const void *data, size_t size, LatPeImageV2 *image,
                          char *error, size_t error_size);
 int lat_pe_image_read_fd_v2(int fd, LatPeImageV2 *image,
                             char *error, size_t error_size);
+/* Only callers that handle both code modes may use the x86 variants. */
+int lat_pe_image_parse_x86_v2(const void *data, size_t size,
+                             LatPeImageV2 *image, char *error,
+                             size_t error_size);
+int lat_pe_image_read_x86_fd_v2(int fd, LatPeImageV2 *image,
+                               char *error, size_t error_size);
 /* Only initialized, file-backed executable bytes are valid translation input. */
 bool lat_pe_image_exec_offset_v2(const LatPeImageV2 *image, uint64_t rva,
                                  uint64_t *offset, size_t *available);
