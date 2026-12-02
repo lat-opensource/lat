@@ -1114,6 +1114,13 @@ member can start with at least four compiler threads while leaving capacity for
 its peers. This policy is on by default; set `LATCD_STATIC_GROUP_BOOST=0` on the
 daemon to use the original thread budget.
 
+A large prepared offline job in that group can reserve one more CPU slot
+for its shard exporter without changing its translation width. The job
+assigns translation code regions in worker order so the export overlap
+does not vary the generated branch forms. Set
+`LATCD_OFFLINE_SHARD_EXPORT_OVERLAP=0` on the daemon to serialize shard
+export while retaining that code-region order.
+
 With `LATX_AOT_V2_REPORT=1`, the runner also reports `AOT v2 coverage`
 snapshots. For a complete process tree, take the last `sequence` for each
 `(pid, image)`, not the sum of all lines. A failed `exec` leaves the same

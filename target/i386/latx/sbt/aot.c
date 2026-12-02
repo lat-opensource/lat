@@ -1107,6 +1107,12 @@ char in_white_list(char *lib)
     return in_list(lib, lib_white_list);
 }
 
+typedef struct AotRegionOrder {
+    GMutex lock;
+    GCond ready;
+    int next;
+} AotRegionOrder;
+
 typedef struct AotTranslateWorker {
     QemuThread thread;
     CPUState *cpu;
@@ -1121,6 +1127,8 @@ typedef struct AotTranslateWorker {
     int relocation_count;
     bool register_thread;
     AotStaticExportMode static_export_mode;
+    AotRegionOrder *region_order;
+    int region_rank;
 } AotTranslateWorker;
 
 static int translate_aot_segments(seg_info **segments, int segment_count,
@@ -1152,7 +1160,19 @@ static void *aot_translate_worker(void *opaque)
     AotTranslateWorker *worker = opaque;
     if (worker->register_thread) {
         rcu_register_thread();
+        AotRegionOrder *order = worker->region_order;
+        if (order) {
+            g_mutex_lock(&order->lock);
+            while (order->next != worker->region_rank) {
+                g_cond_wait(&order->ready, &order->lock);
+            }
+        }
         tcg_register_thread();
+        if (order) {
+            order->next++;
+            g_cond_broadcast(&order->ready);
+            g_mutex_unlock(&order->lock);
+        }
         latx_lsenv_init_translation_thread(worker->cpu->env_ptr);
         gitcapstone_thread_init();
     }
@@ -1325,6 +1345,20 @@ static int parallel_translate_lib(seg_info **segments, int segment_count,
         worker->register_thread = active != 0;
         active++;
     }
+    AotRegionOrder order = { .next = 1 };
+    const char *schedule = getenv("LATC_SHARD_SCHEDULE");
+    bool order_regions = active > 2 &&
+        !g_strcmp0(getenv("LATC_STAGE1_PRIVATE_NATIVE"), "1") &&
+        (!g_strcmp0(schedule, "ordered") || !g_strcmp0(schedule, "overlap"));
+    if (order_regions) {
+        /* Only registration is ordered: its host offsets can select jump forms. */
+        g_mutex_init(&order.lock);
+        g_cond_init(&order.ready);
+        for (int i = 1; i < active; i++) {
+            workers[i].region_order = &order;
+            workers[i].region_rank = i;
+        }
+    }
     for (int i = 1; i < active; i++) {
         qemu_thread_create(&workers[i].thread, "latc-aot",
                            aot_translate_worker, &workers[i],
@@ -1333,6 +1367,13 @@ static int parallel_translate_lib(seg_info **segments, int segment_count,
     aot_translate_worker(&workers[0]);
     for (int i = 1; i < active; i++) {
         qemu_thread_join(&workers[i].thread);
+    }
+    if (order_regions) {
+        g_cond_clear(&order.ready);
+        g_mutex_clear(&order.lock);
+        if (getenv("LATC_COMPILE_TIMING")) {
+            fprintf(stderr, "latc: ordered AOT code regions workers=%d\n", active);
+        }
     }
     int combined = 0;
     for (int i = 0; i < active; i++) {

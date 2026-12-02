@@ -1581,7 +1581,8 @@ int latc_native_export(const char *path, const char *guest_path,
         .load_bias = guest_load_bias, .ranges = storage,
         .indexes = tb_range_indexes,
     };
-    if (within_shard) {
+    /* A reserved export slot overlaps one exporter with the next pool. */
+    if (within_shard && g_strcmp0(getenv("LATC_SHARD_SCHEDULE"), "overlap")) {
         map_thread = g_thread_try_new("latc-native-map", run_native_pc_map_task,
                                      &map_task, NULL);
     }

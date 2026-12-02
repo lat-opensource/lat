@@ -98,6 +98,7 @@ static long superseded_grace_seconds(void);
 #define LATCD_MAX_DEFERRED_SOURCES 4096u
 #define LATCD_OFFLINE_GATE_MS 120000
 #define LATCD_OFFLINE_CFG_WRITE_MIN_KEYS (UINT64_C(1) << 20)
+#define LATCD_OFFLINE_SHARD_OVERLAP_MIN_KEYS (UINT64_C(1) << 20)
 #define LATCD_OFFLINE_ANALYSIS_US (180 * G_USEC_PER_SEC)
 
 static bool single_generation_enabled(void)
@@ -247,6 +248,12 @@ typedef struct LatcdSingleEviction {
     uint64_t sequence;
 } LatcdSingleEviction;
 
+typedef enum LatcdShardSchedule {
+    LATCD_SHARDS_DEFAULT,
+    LATCD_SHARDS_ORDERED,
+    LATCD_SHARDS_OVERLAP,
+} LatcdShardSchedule;
+
 typedef struct LatcdJob {
     char *snapshot;
     struct stat source_identity;
@@ -262,6 +269,7 @@ typedef struct LatcdJob {
     bool batch;
     bool exclusive;
     bool competing;
+    LatcdShardSchedule shard_schedule;
     LatcdEffectiveConfig effective;
     LatcdOfflinePlan *offline_plan;
     GArray *single_evictions;
@@ -1917,6 +1925,7 @@ static void sweep_compiler_scratch(void)
 
 static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
                         uint32_t compiler_threads, bool competing,
+                        LatcdShardSchedule shard_schedule,
                         const char *source, const char *tbset,
                         bool static_tbset, const char *effective_path,
                         const char *requests_path, bool single_static_requests,
@@ -2122,6 +2131,11 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (effective_environment) environment[environment_count++] = effective_environment;
     if (requests_environment) environment[environment_count++] = requests_environment;
     if (single_static_requests) environment[environment_count++] = "LATC_SINGLE_GEN_STATIC_REQUESTS=1";
+    if (shard_schedule == LATCD_SHARDS_ORDERED) {
+        environment[environment_count++] = "LATC_SHARD_SCHEDULE=ordered";
+    } else if (shard_schedule == LATCD_SHARDS_OVERLAP) {
+        environment[environment_count++] = "LATC_SHARD_SCHEDULE=overlap";
+    }
     if (plan_environment) environment[environment_count++] = plan_environment;
     if (direct_pack_environment) environment[environment_count++] = direct_pack_environment;
     if (shard_memory && !strcmp(shard_memory, "0")) {
@@ -4560,6 +4574,13 @@ static bool offline_plan_live(const LatcdOfflinePlan *plan)
     return g_get_monotonic_time() < plan->expires && !offline_client_gone(plan->client);
 }
 
+static bool offline_plan_matches_job(const LatcdOfflinePlan *plan, const LatcdJob *job)
+{
+    return plan && job->single_static_requests && plan->sequence == job->accepted_sequence &&
+        !memcmp(plan->source, job->digest, 32) &&
+        !memcmp(plan->config, job->effective.digest, 32) && offline_plan_live(plan);
+}
+
 static bool source_plan_enabled(const char *snapshot)
 {
     const char *selection = getenv("LATC_TBSET_SELECTION");
@@ -4667,7 +4688,8 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
                 goto done;
             }
         }
-        if (run_compiler(config, worker_index, job->compiler_threads, job->competing,
+        if (run_compiler(config, worker_index, job->compiler_threads,
+                job->competing, LATCD_SHARDS_DEFAULT,
                 snapshot, NULL, false, effective_path, NULL, false,
                 NULL, NULL, NULL, static_path, source, NULL, &source_plan, NULL,
                 error, sizeof(error))) {
@@ -4716,6 +4738,7 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
         g_strcmp0(getenv("LATCD_SINGLE_GEN_PARALLEL_PUBLICATION"), "0");
     job->compiler_attempts++;
     if (run_compiler(config, worker_index, job->compiler_threads, job->competing,
+            prepared ? job->shard_schedule : LATCD_SHARDS_DEFAULT,
             snapshot, tbset, false, effective_path, request_path ? request_path : tbset,
             job->single_static_requests, NULL, NULL,
             NULL, module, source, prepared, NULL, overlap ? &early : NULL,
@@ -5101,7 +5124,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
     uint32_t compiler_threads = timing_job ? timing_job->compiler_threads : 0;
     bool competing = timing_job && timing_job->competing;
     int compiler_result = run_compiler(config, worker_index,
-                                       compiler_threads, competing, snapshot,
+                                       compiler_threads, competing, LATCD_SHARDS_DEFAULT, snapshot,
                                        compile_tbset, static_tbset, NULL, NULL, false,
                                        base_native, base_module, native,
                                        module, digest, NULL, NULL, NULL, error, sizeof(error));
@@ -5134,7 +5157,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
             timing_job->full_fallbacks++;
         }
         compiler_result = run_compiler(config, worker_index,
-                                       compiler_threads, competing, snapshot,
+                                       compiler_threads, competing, LATCD_SHARDS_DEFAULT, snapshot,
                                        full_compile_tbset, static_tbset, NULL, NULL, false,
                                        NULL, NULL, native, module, digest, NULL, NULL, NULL,
                                        error, sizeof(error));
@@ -5177,7 +5200,7 @@ static int publish_snapshot(const LatcdConfig *config, uint32_t worker_index,
             timing_job->full_fallbacks++;
         }
         compiler_result = run_compiler(config, worker_index,
-                                       compiler_threads, competing, snapshot,
+                                       compiler_threads, competing, LATCD_SHARDS_DEFAULT, snapshot,
                                        full_compile_tbset, static_tbset, NULL, NULL, false,
                                        NULL, NULL, native, module, digest, NULL, NULL, NULL,
                                        error, sizeof(error));
@@ -5824,7 +5847,9 @@ static uint32_t running_compiler_threads_locked(LatcdService *service)
     g_hash_table_iter_init(&iterator, service->active);
     while (g_hash_table_iter_next(&iterator, NULL, &value)) {
         LatcdJob *job = value;
-        if (job->running) threads += job->compiler_threads;
+        if (job->running) {
+            threads += job->compiler_threads + (job->shard_schedule == LATCD_SHARDS_OVERLAP);
+        }
     }
     return threads;
 }
@@ -5931,6 +5956,7 @@ static LatcdJob *queue_take_next_locked(LatcdService *service,
     const char *static_group_boost = getenv("LATCD_STATIC_GROUP_BOOST");
     uint32_t compiler_threads = compiler_thread_count(service->config,
                                                        best->tbset);
+    LatcdShardSchedule shard_schedule = LATCD_SHARDS_DEFAULT;
     if (closed_batch && pending_tail_count == 0 && running_threads == 0) {
         compiler_threads = MIN(online, 8u);
     } else if (service->config->flush_only && best->static_group_ready &&
@@ -5940,6 +5966,16 @@ static LatcdJob *queue_take_next_locked(LatcdService *service,
                best_work / LATCD_DOMINANT_WORK_RATIO >= peers.runner_up &&
                (!static_group_boost || !strcmp(static_group_boost, "1"))) {
         compiler_threads = MAX(compiler_threads, LATCD_STATIC_GROUP_BOOST_THREADS);
+        /* Keep the same translation width and room for both competing jobs. */
+        const LatcdOfflinePlan *plan = service->offline_plan;
+        if (online > compiler_threads + 2 * LATCD_COMPETING_THREADS &&
+            offline_plan_matches_job(plan, best) && plan->raw_identity.st_size >=
+                (off_t)(sizeof(LatTbKeyFileHeader) +
+                        LATCD_OFFLINE_SHARD_OVERLAP_MIN_KEYS * sizeof(LatTbKey)) &&
+            g_strcmp0(getenv("LATCD_SINGLE_GEN_DIRECT_PACK"), "0")) {
+            shard_schedule = g_strcmp0(getenv("LATCD_OFFLINE_SHARD_EXPORT_OVERLAP"), "0") ?
+                LATCD_SHARDS_OVERLAP : LATCD_SHARDS_ORDERED;
+        }
     }
     bool competing = dominated_by_running_job_locked(service, best, best_work);
     if (competing) compiler_threads = MIN(compiler_threads, LATCD_COMPETING_THREADS);
@@ -5951,12 +5987,17 @@ static LatcdJob *queue_take_next_locked(LatcdService *service,
                 " compiler_threads=%u\n",
                 best->source_key, pending_tail_count, running_threads,
                 online, compiler_threads);
+        if (shard_schedule == LATCD_SHARDS_OVERLAP) {
+            fprintf(stderr, "latcd: shard export slot source=%s translation_threads=%u\n",
+                    best->source_key, compiler_threads);
+        }
     }
     g_ptr_array_remove_index(service->queue, selected);
     service->queued_bytes -= best->source_size;
     best->work_score = best_work;
     best->exclusive = exclusive;
     best->compiler_threads = compiler_threads;
+    best->shard_schedule = shard_schedule;
     best->competing = competing;
     if (exclusive) service->exclusive_worker = worker_index;
     g_hash_table_add(service->running_sources,
@@ -6070,9 +6111,7 @@ static void *compiler_worker(void *opaque)
         write_stats_locked(service);
         job->compile_sequence = job->accepted_sequence;
         LatcdOfflinePlan *plan = service->offline_plan;
-        if (plan && job->single_static_requests && plan->sequence == job->compile_sequence &&
-            !memcmp(plan->source, job->digest, 32) &&
-            !memcmp(plan->config, job->effective.digest, 32) && offline_plan_live(plan)) {
+        if (offline_plan_matches_job(plan, job)) {
             service->offline_plan = NULL;
             job->offline_plan = plan;
         }

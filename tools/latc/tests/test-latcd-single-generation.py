@@ -692,6 +692,7 @@ def main():
             expected = {sha: "1" for sha in sources}
             expected[large_sha] = str(heavy_threads)
             assert assigned == expected, (assigned, expected, log)
+            assert "latcd: shard export slot " not in log, log
             assert len(list(cache.glob("*.current"))) == len(list(cache.glob("*.so"))) == 3
 
     offline_interrupted = work / "offline-interrupted"

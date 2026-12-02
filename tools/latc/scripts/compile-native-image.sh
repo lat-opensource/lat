@@ -284,7 +284,8 @@ if [ "$planned" -eq 1 ]; then
     shard_mode=serial
     if [ "$plan_prepared" -eq 1 ] &&
        [ "${LATC_AOT_THREADS:-1}" -gt 1 ] &&
-       [ "${LATC_AOT_THREADS:-1}" = "$(getconf _NPROCESSORS_ONLN)" ]; then
+       { [ "${LATC_AOT_THREADS:-1}" = "$(getconf _NPROCESSORS_ONLN)" ] ||
+         [ "${LATC_SHARD_SCHEDULE:-}" = overlap ]; }; then
         shard_mode=direct
     fi
     if [ "$direct_pack" -eq 1 ] &&
