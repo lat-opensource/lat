@@ -2,7 +2,7 @@
 """Exercise the single policy switch through the installed runner and daemon."""
 
 import configparser
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import fcntl
 from file_digest import file_hash
 import json
@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -60,7 +61,8 @@ def main():
                     ["--flush-only"] if flush_only else [])
 
     @contextmanager
-    def serve(label, cache, workers=1, compiler=latc, flush_only=True, **extra):
+    def serve(label, cache, workers=1, compiler=latc, flush_only=True,
+              expect_kill=False, **extra):
         stats = work / (label + ".json")
         with (work / (label + ".daemon.log")).open("w") as log:
             daemon = subprocess.Popen(daemon_args(label, cache, workers, compiler, flush_only),
@@ -71,10 +73,14 @@ def main():
                 while not (sock.is_socket() and stats.is_file()):
                     assert daemon.poll() is None and time.monotonic() < deadline, label
                     time.sleep(0.02)
-                yield
+                yield daemon
             finally:
-                daemon.terminate()
-                assert daemon.wait(timeout=30) == 0, label
+                if daemon.poll() is None:
+                    daemon.terminate()
+                assert daemon.wait(timeout=30) == (-signal.SIGKILL if expect_kill else 0), label
+                if expect_kill:
+                    with suppress(FileNotFoundError):
+                        sock.unlink()
 
     def guest_env(cache, **extra):
         return {**env, "LATX_AOT_V2_CACHE_DIR": str(cache), **extra}
@@ -401,6 +407,77 @@ def main():
     result = run("ram-busy-warm", [runner, guest], guest_env(ram_busy, LATC_STRICT_FILE_AOT="1"))
     assert result.stdout == jit and b"module=registered" in result.stderr
     assert not list(tmp.iterdir()), list(tmp.iterdir())
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 15
+        while not predicate():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+
+    ready = work / "scratch-ready"
+    sentinel = work / "scratch-sentinel"
+    sentinel.touch()
+    probe = work / "scratch-compiler"
+    probe.write_text("#!/bin/sh\nset -eu\n"
+                     'if [ "$1" = compile-module ]; then\n'
+                     '    mkdir "$TMPDIR/nested"\n'
+                     '    : >"$TMPDIR/nested/output"\n'
+                     '    mkfifo "$TMPDIR/nested/gate"\n'
+                     f'    ln -s {shlex.quote(str(sentinel))} "$TMPDIR/nested/symlink"\n'
+                     f'    printf "%s\\n%s\\n" "$$" "$TMPDIR" >{shlex.quote(str(ready))}\n'
+                     '    read token <"$TMPDIR/nested/gate"\n'
+                     'fi\n'
+                     f'exec {shlex.quote(str(latc))} "$@"\n')
+    probe.chmod(0o700)
+
+    def start_scratch(label):
+        with suppress(FileNotFoundError):
+            ready.unlink()
+        args = precompile + [effective, "/" + guest.name]
+        with (work / (label + ".client.log")).open("wb") as log:
+            client = subprocess.Popen(args, env=env, stdout=log, stderr=log)
+        wait_for(lambda: ready.is_file() and len(ready.read_text().splitlines()) == 2)
+        pid, scratch = ready.read_text().splitlines()
+        scratch = Path(scratch)
+        assert scratch.parent == tmp and scratch.name.startswith("latcd-job.")
+        assert (scratch / "nested/output").is_file()
+        return client, int(pid), scratch
+
+    cancelled = work / "scratch-cancel"
+    with serve("scratch-cancel", cancelled, compiler=probe):
+        client, pid, scratch = start_scratch("scratch-cancel")
+        os.killpg(pid, signal.SIGKILL)
+        assert client.wait(timeout=15) != 0
+        wait_for(lambda: not scratch.exists())
+        assert not current(cancelled).exists() and not list(cancelled.rglob("*.so"))
+        assert list(cancelled.rglob("*.static.tbset"))
+    assert sentinel.is_file()
+
+    restarted = work / "scratch-restart"
+    unrelated = tmp / "latcd-job.manual"
+    unrelated.mkdir(mode=0o700)
+    (unrelated / "keep").touch()
+    orphan = None
+    try:
+        with serve("scratch-before-restart", restarted, compiler=probe, expect_kill=True) as daemon:
+            client, orphan, scratch = start_scratch("scratch-before-restart")
+            daemon.kill()
+            assert client.wait(timeout=15) != 0
+        with serve("scratch-after-restart", restarted):
+            assert (scratch / "nested/output").is_file()
+            os.killpg(orphan, signal.SIGKILL)
+            orphan = None
+            wait_for(lambda: not scratch.exists())
+            assert sentinel.is_file() and (unrelated / "keep").is_file()
+            assert not current(restarted).exists() and not list(restarted.rglob("*.so"))
+    finally:
+        if orphan is not None:
+            try:
+                os.killpg(orphan, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    (unrelated / "keep").unlink()
+    unrelated.rmdir()
 
     before_current = work / "direct-before-current"
     before_fault = work / "before-current-fault"

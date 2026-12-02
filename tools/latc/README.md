@@ -720,6 +720,14 @@ its normal temporary directory if the slot is busy, available host memory
 is below 6 GiB, the payload is too large, or ramfs setup fails. This does
 not bound total process memory or disable swap.
 
+`latcd` gives each compiler invocation a private `TMPDIR` below
+`LATCD_COMPILE_TMPDIR` (or its normal temporary root). The daemon reclaims
+that directory after the compiler group exits, including after a forced
+termination, and retries orphan cleanup on startup and while serving.
+Recovery skips directories without a valid local owner, with an active
+lease, or with a still-existing compiler group. It does not remove static
+retry requests or published caches.
+
 For static single-generation jobs with a prepared plan and sufficient
 resources, the compiler's plan coverage check and the daemon's candidate
 inspection and SHA-256 calculation can run in parallel on the same finished

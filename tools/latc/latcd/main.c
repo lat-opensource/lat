@@ -1811,6 +1811,107 @@ static void inspect_compiler_candidate(int socket_fd, const char *path,
     }
 }
 
+#define LATCD_SCRATCH_PREFIX "latcd-job."
+#define LATCD_SCRATCH_OWNER ".latcd-owner"
+
+typedef struct LatcdScratchOwner {
+    dev_t pidns_dev;
+    ino_t pidns_ino;
+    pid_t group;
+} LatcdScratchOwner;
+
+static const char *compiler_scratch_root(void)
+{
+    const char *root = getenv("LATCD_COMPILE_TMPDIR");
+    return root && *root ? root : access("/dev/shm", W_OK | X_OK) == 0 ?
+           "/dev/shm" : "/tmp";
+}
+
+static bool remove_scratch_entries(int dir, dev_t device, bool root)
+{
+    int scan = fcntl(dir, F_DUPFD_CLOEXEC, 3);
+    if (scan < 0) return false;
+    DIR *entries = fdopendir(scan);
+    if (!entries) {
+        close(scan);
+        return false;
+    }
+    bool ok = true;
+    while (ok) {
+        errno = 0;
+        struct dirent *entry = readdir(entries);
+        if (!entry) {
+            ok = !errno;
+            break;
+        }
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..") ||
+            (root && !strcmp(name, LATCD_SCRATCH_OWNER))) continue;
+        struct stat st;
+        if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW)) {
+            ok = false;
+        } else if (S_ISDIR(st.st_mode)) {
+            int child = st.st_dev == device ?
+                openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+            ok = child >= 0 && remove_scratch_entries(child, device, false) &&
+                !unlinkat(dir, name, AT_REMOVEDIR);
+            if (child >= 0) close(child);
+        } else {
+            ok = !unlinkat(dir, name, 0);
+        }
+    }
+    closedir(entries);
+    return ok;
+}
+
+static bool reap_compiler_scratch(const char *path, pid_t group)
+{
+    int dir = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return errno == ENOENT;
+    struct stat st;
+    bool ok = false;
+    if (fstat(dir, &st) || st.st_uid != geteuid() || (st.st_mode & 077) ||
+        flock(dir, LOCK_EX | LOCK_NB)) goto done;
+    if (group < 0) {
+        int marker = openat(dir, LATCD_SCRATCH_OWNER,
+                            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (marker < 0) goto done;
+        LatcdScratchOwner owner;
+        struct stat file, ns;
+        bool valid = !fstat(marker, &file) && S_ISREG(file.st_mode) &&
+            file.st_uid == geteuid() && file.st_size == sizeof(owner) &&
+            pread(marker, &owner, sizeof(owner), 0) == sizeof(owner) &&
+            owner.group > 1 && !stat("/proc/self/ns/pid", &ns) &&
+            ns.st_dev == owner.pidns_dev && ns.st_ino == owner.pidns_ino;
+        close(marker);
+        if (!valid) goto done;
+        group = owner.group;
+    }
+    /* An exec helper may close inherited fds while still using TMPDIR. */
+    if (group > 1 && (!kill(-group, 0) || errno != ESRCH)) goto done;
+    if (!remove_scratch_entries(dir, st.st_dev, true)) goto done;
+    if (unlinkat(dir, LATCD_SCRATCH_OWNER, 0) && errno != ENOENT) goto done;
+    ok = !rmdir(path);
+done:
+    close(dir);
+    return ok;
+}
+
+static void sweep_compiler_scratch(void)
+{
+    const char *root = compiler_scratch_root();
+    GDir *dirs = g_dir_open(root, 0, NULL);
+    if (!dirs) return;
+    const char *name;
+    while ((name = g_dir_read_name(dirs))) {
+        if (!g_str_has_prefix(name, LATCD_SCRATCH_PREFIX) ||
+            strlen(name) != sizeof(LATCD_SCRATCH_PREFIX) - 1 + 6) continue;
+        g_autofree char *path = g_build_filename(root, name, NULL);
+        (void)reap_compiler_scratch(path, -1);
+    }
+    g_dir_close(dirs);
+}
+
 static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
                         uint32_t compiler_threads, bool competing,
                         const char *source, const char *tbset,
@@ -1868,14 +1969,26 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     };
     const char **argv = !source_plan ? arguments :
                         source_plan->directory ? plan_source : enumerate;
+    g_autofree char *root = g_canonicalize_filename(compiler_scratch_root(), NULL);
+    g_autofree char *scratch = g_build_filename(root, LATCD_SCRATCH_PREFIX "XXXXXX", NULL);
+    struct stat pidns;
+    if (stat("/proc/self/ns/pid", &pidns) || !g_mkdtemp(scratch)) {
+        return fail(error, error_size, "cannot create compiler scratch %s: %s",
+                    scratch, strerror(errno));
+    }
+    int directory = open(scratch, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int lease = directory < 0 ? -1 : fcntl(directory, F_DUPFD_CLOEXEC, 16);
+    if (directory >= 0) close(directory);
+    if (lease < 0 || flock(lease, LOCK_EX | LOCK_NB)) {
+        int saved = errno;
+        if (lease >= 0) close(lease);
+        rmdir(scratch);
+        return fail(error, error_size, "cannot lock compiler scratch %s: %s",
+                    scratch, strerror(saved));
+    }
     char *library_path = g_strdup_printf("LD_LIBRARY_PATH=%s",
                                          config->runtime_dir);
-    const char *compile_tmpdir = getenv("LATCD_COMPILE_TMPDIR");
-    if (!compile_tmpdir || !*compile_tmpdir) {
-        compile_tmpdir = access("/dev/shm", W_OK | X_OK) == 0 ?
-                         "/dev/shm" : "/tmp";
-    }
-    char *temporary_path = g_strdup_printf("TMPDIR=%s", compile_tmpdir);
+    char *temporary_path = g_strdup_printf("TMPDIR=%s", scratch);
     char *guest_prefix = config->x86_rootfs ?
         g_strdup_printf("LAT_LD_PREFIX=%s", config->x86_rootfs) : NULL;
     const char *compile_timing = getenv("LATCD_COMPILE_TIMING") ?
@@ -2016,8 +2129,16 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     environment[environment_count] = NULL;
     int64_t compiler_started = g_get_monotonic_time();
     pid_t child = fork();
+    int fork_error = child < 0 ? errno : 0;
     if (child == 0) {
         if (setpgid(0, 0)) {
+            _exit(126);
+        }
+        LatcdScratchOwner owner = { pidns.st_dev, pidns.st_ino, getpid() };
+        int marker = openat(lease, LATCD_SCRATCH_OWNER,
+                            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (marker < 0 || write(marker, &owner, sizeof(owner)) != sizeof(owner) ||
+            close(marker) || fcntl(lease, F_SETFD, 0)) {
             _exit(126);
         }
         if (competing) {
@@ -2034,8 +2155,10 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         _exit(127);
     }
     if (handoff[1] >= 0) close(handoff[1]);
+    close(lease);
     if (child < 0) {
         if (handoff[0] >= 0) close(handoff[0]);
+        (void)reap_compiler_scratch(scratch, 0);
         g_free(library_path);
         g_free(temporary_path);
         g_free(guest_prefix);
@@ -2049,7 +2172,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         g_free(reuse_stage1_environment);
         g_free(stage1_mode_environment);
         return fail(error, error_size, "cannot start compiler: %s",
-                    strerror(errno));
+                    strerror(fork_error));
     }
     setpgid(child, child);
     compiler_process_groups[worker_index] = child;
@@ -2083,13 +2206,21 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
      * when the leader is reaped: terminate any remaining descendants before
      * marking this worker idle.
      */
+    int wait_error = waited < 0 ? errno : 0;
     if (!kill(-child, 0) || errno == EPERM) {
         struct timespec grace = { .tv_nsec = 100 * 1000 * 1000 };
         kill(-child, SIGTERM);
         nanosleep(&grace, NULL);
         kill(-child, SIGKILL);
+        for (unsigned i = 0; i < 25; i++) {
+            if (kill(-child, 0) && errno == ESRCH) break;
+            g_usleep(10000);
+        }
     }
     compiler_process_groups[worker_index] = 0;
+    if (!reap_compiler_scratch(scratch, child)) {
+        fprintf(stderr, "latcd: deferred compiler scratch cleanup: %s\n", scratch);
+    }
     g_free(library_path);
     g_free(temporary_path);
     g_free(guest_prefix);
@@ -2104,7 +2235,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     g_free(stage1_mode_environment);
     if (waited < 0) {
         return fail(error, error_size, "cannot wait for compiler: %s",
-                    strerror(errno));
+                    strerror(wait_error));
     }
     if (compile_timing) {
         bool ok = WIFEXITED(status) && !WEXITSTATUS(status);
@@ -9020,6 +9151,7 @@ static int run_service(const LatcdConfig *config)
     }
     int64_t last_activity = g_get_monotonic_time();
     int64_t last_journal_admission = last_activity;
+    int64_t last_scratch_sweep = last_activity;
     bool journal_admission_error = false;
     struct pollfd channels[LATCD_MAX_CHANNELS + 1] = {
         { .fd = server, .events = POLLIN },
@@ -9027,6 +9159,11 @@ static int run_service(const LatcdConfig *config)
     nfds_t channel_count = 1;
     GPtrArray *pending_flushes = g_ptr_array_new();
     while (!stop_requested) {
+        int64_t now = g_get_monotonic_time();
+        if (now - last_scratch_sweep >= 5 * G_USEC_PER_SEC) {
+            sweep_compiler_scratch();
+            last_scratch_sweep = now;
+        }
         if (offline_pool) offline_reap(&service, false);
         finish_flush_requests(&service, pending_flushes, false);
         if (!service.single_generation) {
@@ -9750,6 +9887,7 @@ int main(int argc, char **argv)
         return 1;
     }
     config.cache_owner = cache_owner;
+    sweep_compiler_scratch();
     int result = serve ? run_service(&config) : run_once(&config);
     close(cache_owner);
     return result;
