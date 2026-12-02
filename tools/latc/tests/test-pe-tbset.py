@@ -10,50 +10,62 @@ import subprocess
 import sys
 import tempfile
 
-from tb_key_set import write_key_set
+from tb_key_set import CODE64, HEADER, MAGIC, PARALLEL, RECORD, VERSION
 
 
-BASE = 0x140000000
 ENTRY = 0x1010
 
 
-def fixture():
+def fixture(pe32):
     data = bytearray(0x800)
+    base = 0x400000 if pe32 else 0x140000000
+    optional_size = 224 if pe32 else 240
     data[:2] = b"MZ"
     struct.pack_into("<I", data, 0x3c, 0x80)
-    struct.pack_into("<4sHHIIIHH", data, 0x80, b"PE\0\0", 0x8664, 2,
-                     0, 0, 0, 240, 2)
+    struct.pack_into("<4sHHIIIHH", data, 0x80, b"PE\0\0",
+                     0x14c if pe32 else 0x8664, 2, 0, 0, 0, optional_size, 2)
     optional = 0x98
-    struct.pack_into("<H", data, optional, 0x20b)
+    struct.pack_into("<H", data, optional, 0x10b if pe32 else 0x20b)
     struct.pack_into("<I", data, optional + 16, ENTRY)
-    struct.pack_into("<QII", data, optional + 24, BASE, 0x1000, 0x200)
+    struct.pack_into("<I" if pe32 else "<Q", data,
+                     optional + (28 if pe32 else 24), base)
+    struct.pack_into("<II", data, optional + 32, 0x1000, 0x200)
     struct.pack_into("<II", data, optional + 56, 0x3000, 0x400)
-    struct.pack_into("<I", data, optional + 108, 16)
-    sections = optional + 240
+    struct.pack_into("<I", data, optional + (92 if pe32 else 108), 16)
+    sections = optional + optional_size
     struct.pack_into("<8sIIII12xI", data, sections, b"renamed", 0x100,
                      0x1000, 0x200, 0x400, 0x60000020)
     struct.pack_into("<8sIIII12xI", data, sections + 40, b".text", 0x300,
                      0x2000, 0x200, 0x600, 0x40000040)
-    data[0x410:0x413] = b"\x31\xc0\xc3"  # xor eax, eax; ret
-    return data
+    # The byte 0x40 is inc eax in 32-bit mode, a REX prefix in 64-bit mode.
+    data[0x410:0x417] = b"\xb8\x01\x00\x00\x00\x40\xc3"
+    return base, data
 
 
-def test(latc, work):
+def write_key(source, output, rva, flags):
+    output.write_bytes(HEADER.pack(MAGIC, VERSION, HEADER.size,
+                                   file_hash(source.read_bytes()), 1, 0) +
+                       RECORD.pack(rva, flags, 0))
+
+
+def run(argv, failure=None, **kwargs):
+    result = subprocess.run(argv, capture_output=True, text=True, **kwargs)
+    if failure:
+        assert result.returncode and failure in result.stderr, result
+    else:
+        assert not result.returncode, result
+    return result.stdout
+
+
+def test(latc, work, pe32):
     pe, keys, bundle = (work / name for name in ("test.exe", "keys", "bundle"))
-    source = fixture()
+    base, source = fixture(pe32)
+    flags = PARALLEL if pe32 else CODE64 | PARALLEL
     pe.write_bytes(source)
-    write_key_set(pe, keys, [(ENTRY, 3)])
+    write_key(pe, keys, ENTRY, flags)
     env = os.environ | {"LATC_TBSET_SELECTION": "exact",
                         "LATC_TRUSTED_SOURCE_BLAKE3_256": "0" * 64}
     cmd = [latc, "compile", pe, "-o", bundle, "--runner", latc, "--tbset", keys]
-
-    def run(argv, failure=None, **kwargs):
-        result = subprocess.run(argv, capture_output=True, text=True, **kwargs)
-        if failure:
-            assert result.returncode and failure in result.stderr, result
-        else:
-            assert not result.returncode, result
-        return result.stdout
 
     run(cmd, env=env)
     info = json.loads(run([latc, "inspect", "--json", bundle]))
@@ -62,15 +74,19 @@ def test(latc, work):
     data = bundle.read_bytes()
     cfg = info["runner_size"] + info["guest_size"]
     assert data[info["runner_size"]:cfg] == source
-    assert struct.unpack_from("<QQ", data, cfg + 56) == (BASE + 0x1000, 0x100)
-    assert struct.unpack_from("<Q", data, cfg + 72)[0] == BASE + ENTRY
+    assert struct.unpack_from("<QQ", data, cfg + 56) == (base + 0x1000, 0x100)
+    assert struct.unpack_from("<Q", data, cfg + 72)[0] == base + ENTRY
+
+    write_key(pe, keys, ENTRY, flags ^ CODE64)
+    run(cmd, "TB key 0 is invalid", env=env)
+    write_key(pe, keys, ENTRY, flags)
 
     run(cmd, "explicit exact TB set", env=env | {"LATC_TBSET_SELECTION": "bounded"})
     run(cmd, "explicit exact TB set", env=env | {"LATC_TBSET_SELECTION": "exact-static"})
     for rva in (0x1100, 0x2000, 0x2200):
-        write_key_set(pe, keys, [(rva, 3)])
+        write_key(pe, keys, rva, flags)
         run(cmd, "outside executable source sections", env=env)
-    write_key_set(pe, keys, [(ENTRY, 3)])
+    write_key(pe, keys, ENTRY, flags)
     source[-1] = 1
     pe.write_bytes(source)
     run(cmd, "TB key set header is invalid", env=env)
@@ -78,7 +94,35 @@ def test(latc, work):
     run(cmd, "invalid PE section bounds", env=env)
 
 
+def test_worker(latc, runner, wine, work, pe32):
+    pe, keys, native, config = (work / name for name in
+                                ("test.exe", "keys", "native", "effective"))
+    base, source = fixture(pe32)
+    pe.write_bytes(source)
+    write_key(pe, keys, ENTRY, PARALLEL if pe32 else CODE64 | PARALLEL)
+    env = os.environ | {"LATX_AOT": "0", "LATX_AOT_V2": "1",
+                        "LATX_AOT_V2_AUTOSTART": "0"}
+    run([runner, "-latc-translation-config-single", "-latc-translation-config-out",
+         config, wine], env=env)
+    env |= {"LATC_TBSET_SELECTION": "exact", "LATC_SINGLE_GEN_CONFIG_VERIFY": str(config)}
+    script = Path(__file__).resolve().parents[1] / "scripts/compile-native-image.sh"
+    run([script, "--module", latc, runner, pe, native, keys], env=env)
+    info = json.loads(run([latc, "inspect-native", "--json", native]))
+    assert info["preferred_guest_base"] == base and info["guest_entry"] == base + ENTRY
+    assert info["guest_size"] == len(source) and info["tbs"] == 1
+    assert info["pc_maps"] == (3 if pe32 else 2), info
+
+
 if __name__ == "__main__":
+    if len(sys.argv) not in (2, 4):
+        sys.exit(f"usage: {sys.argv[0]} LATC [RUNNER WINE_ELF]")
+    latc = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="latc-pe-tbset-") as directory:
-        test(Path(sys.argv[1]).resolve(), Path(directory))
+        for pe32 in (False, True):
+            work = Path(directory) / ("i386" if pe32 else "amd64")
+            work.mkdir()
+            test(latc, work, pe32)
+            if len(sys.argv) == 4:
+                test_worker(latc, *map(lambda path: Path(path).resolve(), sys.argv[2:]),
+                            work, pe32)
     print("test-pe-tbset: PASS")

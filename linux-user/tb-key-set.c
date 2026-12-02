@@ -42,10 +42,11 @@ static int key_compare(const void *left, const void *right)
     return a->flags < b->flags ? -1 : a->flags > b->flags;
 }
 
-static int key_valid(const LatTbKey *key)
+static const uint32_t code64_flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL;
+
+static int key_valid(const LatTbKey *key, uint32_t flags)
 {
-    return !key->reserved &&
-        key->flags == (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL);
+    return !key->reserved && key->flags == flags;
 }
 
 void lat_tb_key_set_destroy(LatTbKeySet *set)
@@ -57,8 +58,8 @@ void lat_tb_key_set_destroy(LatTbKeySet *set)
     memset(set, 0, sizeof(*set));
 }
 
-int lat_tb_key_set_sort_unique(LatTbKeySet *set,
-                               char *error, size_t error_size)
+static int sort_unique(LatTbKeySet *set, uint32_t flags,
+                       char *error, size_t error_size)
 {
     if (!set || (set->count && !set->keys) ||
         set->count > TB_KEY_FILE_RECORDS_MAX) {
@@ -67,7 +68,7 @@ int lat_tb_key_set_sort_unique(LatTbKeySet *set,
     }
     bool ordered = true;
     for (size_t i = 0; i < set->count; i++) {
-        if (!key_valid(&set->keys[i])) {
+        if (!key_valid(&set->keys[i], flags)) {
             errno = EINVAL;
             return fail(error, error_size, "TB key %zu is invalid", i);
         }
@@ -90,6 +91,12 @@ int lat_tb_key_set_sort_unique(LatTbKeySet *set,
     return 0;
 }
 
+int lat_tb_key_set_sort_unique(LatTbKeySet *set,
+                               char *error, size_t error_size)
+{
+    return sort_unique(set, code64_flags, error, error_size);
+}
+
 static int read_all_at(int fd, void *data, size_t size, off_t offset)
 {
     unsigned char *cursor = data;
@@ -105,7 +112,8 @@ static int read_all_at(int fd, void *data, size_t size, off_t offset)
 }
 
 static int read_fd(int fd, size_t max_records, const uint8_t expected_source[32],
-                   const uint8_t expected_sha256[32], LatTbKeySet *set,
+                   const uint8_t expected_sha256[32], uint32_t flags,
+                   LatTbKeySet *set,
                    void *config, size_t capacity, size_t *config_size,
                    char *error, size_t error_size)
 {
@@ -173,7 +181,7 @@ static int read_fd(int fd, size_t max_records, const uint8_t expected_source[32]
     set->sequence = header.sequence;
     set->count = (size_t)header.record_count;
     set->keys = keys;
-    if (lat_tb_key_set_sort_unique(set, error, error_size)) {
+    if (sort_unique(set, flags, error, error_size)) {
         lat_tb_key_set_destroy(set);
         return -1;
     }
@@ -184,7 +192,7 @@ int lat_tb_key_set_read_fd(int fd, const uint8_t expected_source[32],
                            LatTbKeySet *set, char *error, size_t error_size)
 {
     return read_fd(fd, LAT_AOT_V2_TBSET_RECORD_LIMIT, expected_source,
-                   NULL, set, NULL, 0, NULL,
+                   NULL, code64_flags, set, NULL, 0, NULL,
                    error, error_size);
 }
 
@@ -193,8 +201,30 @@ int lat_tb_key_set_read_submission_fd(int fd, const uint8_t expected_source[32],
     char *error, size_t error_size)
 {
     return read_fd(fd, LAT_AOT_V2_TBSET_RECORD_LIMIT, expected_source,
-                   NULL, set, config, capacity,
+                   NULL, code64_flags, set, config, capacity,
                    config_size, error, error_size);
+}
+
+int lat_tb_key_set_read_file_mode(const char *path,
+                                 const uint8_t expected_source[32],
+                                 const uint8_t expected_sha256[32],
+                                 uint32_t flags, LatTbKeySet *set,
+                                 char *error, size_t error_size)
+{
+    if (flags != code64_flags && flags != LAT_AOT_TB_PARALLEL) {
+        errno = EINVAL;
+        return fail(error, error_size, "unsupported TB key mode");
+    }
+    int fd = path ? open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
+    if (fd < 0) {
+        return fail(error, error_size, "cannot open TB key set: %s",
+                    strerror(errno));
+    }
+    int result = read_fd(fd, TB_KEY_FILE_RECORDS_MAX, expected_source,
+                         expected_sha256, flags, set,
+                         NULL, 0, NULL, error, error_size);
+    close(fd);
+    return result;
 }
 
 int lat_tb_key_set_read_file_verified(const char *path,
@@ -203,16 +233,8 @@ int lat_tb_key_set_read_file_verified(const char *path,
                                       LatTbKeySet *set,
                                       char *error, size_t error_size)
 {
-    int fd = path ? open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
-    if (fd < 0) {
-        return fail(error, error_size, "cannot open TB key set: %s",
-                    strerror(errno));
-    }
-    int result = read_fd(fd, TB_KEY_FILE_RECORDS_MAX, expected_source,
-                         expected_sha256, set,
-                         NULL, 0, NULL, error, error_size);
-    close(fd);
-    return result;
+    return lat_tb_key_set_read_file_mode(path, expected_source, expected_sha256,
+                                        code64_flags, set, error, error_size);
 }
 
 int lat_tb_key_set_read_file(const char *path,
@@ -251,7 +273,7 @@ int lat_tb_key_set_write_fd(int fd, const LatTbKeySet *set,
         return fail(error, error_size, "invalid TB key set output");
     }
     for (size_t i = 0; i < set->count; i++) {
-        if (!key_valid(&set->keys[i]) ||
+        if (!key_valid(&set->keys[i], code64_flags) ||
             (i && key_compare(&set->keys[i - 1], &set->keys[i]) >= 0)) {
             errno = EINVAL;
             return fail(error, error_size,

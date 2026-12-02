@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "lat-tb-key-set.h"
 #include "lat-aot-v2.h"
 
@@ -23,8 +25,41 @@ static LatTbKeySet make_set(size_t count, uint64_t first)
     return set;
 }
 
+static void test_key_mode(void)
+{
+    LatTbKeySet input = make_set(2, 0x1000), readback;
+    char error[256];
+    char *path = NULL;
+    int fd = g_file_open_tmp("latc-mode-tbset-XXXXXX", &path, NULL);
+    const uint32_t flags = LAT_AOT_TB_PARALLEL;
+    off_t first_flags = sizeof(LatTbKeyFileHeader) + offsetof(LatTbKey, flags);
+    assert(fd >= 0);
+    assert(!lat_tb_key_set_write_fd(fd, &input, error, sizeof(error)));
+    assert(lat_tb_key_set_read_file_mode(path, input.source_sha256, NULL, flags,
+                                         &readback, error, sizeof(error)) < 0);
+    assert(pwrite(fd, &flags, sizeof(flags), first_flags) == sizeof(flags));
+    assert(lat_tb_key_set_read_file_mode(path, input.source_sha256, NULL, flags,
+                                         &readback, error, sizeof(error)) < 0);
+    assert(pwrite(fd, &flags, sizeof(flags), first_flags + sizeof(LatTbKey)) ==
+           sizeof(flags));
+    assert(!lat_tb_key_set_read_file_mode(path, input.source_sha256, NULL, flags,
+                                          &readback, error, sizeof(error)));
+    assert(readback.count == 2 && readback.keys[0].flags == flags &&
+           readback.keys[1].flags == flags);
+    lat_tb_key_set_destroy(&readback);
+    assert(lat_tb_key_set_read_fd(fd, input.source_sha256, &readback,
+                                  error, sizeof(error)) < 0);
+    assert(lat_tb_key_set_read_file(path, input.source_sha256, &readback,
+                                    error, sizeof(error)) < 0);
+    assert(!close(fd));
+    assert(!unlink(path));
+    g_free(path);
+    lat_tb_key_set_destroy(&input);
+}
+
 int main(void)
 {
+    test_key_mode();
     char error[256] = {0};
     LatTbKeySet ordered = make_set(4, 1);
     LatTbKey *original_keys = ordered.keys;

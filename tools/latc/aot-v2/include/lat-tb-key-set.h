@@ -41,6 +41,12 @@ int lat_tb_key_set_read_file_verified(const char *path,
                                       const uint8_t expected_sha256[32],
                                       LatTbKeySet *set,
                                       char *error, size_t error_size);
+/* Exact compilation binds the key mode to the verified source image. */
+int lat_tb_key_set_read_file_mode(const char *path,
+                                 const uint8_t expected_source[32],
+                                 const uint8_t expected_sha256[32],
+                                 uint32_t flags, LatTbKeySet *set,
+                                 char *error, size_t error_size);
 int lat_tb_key_set_write_fd(int fd, const LatTbKeySet *set,
                             char *error, size_t error_size);
 /* Only runtime PE submissions, not persisted sets, carry a config trailer. */

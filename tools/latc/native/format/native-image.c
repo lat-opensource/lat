@@ -3,6 +3,7 @@
 #endif
 
 #include "lat-file-digest.h"
+#include "lat-aot-v2.h"
 #include "native-image.h"
 #include "lat-translation-config.h"
 #include "../../aot-v2/runtime/pe-image.h"
@@ -140,9 +141,9 @@ static int validate_pe_guest(const LatNativeImageHeaderV2 *header,
                          LAT_NATIVE_IMAGE_C_ABI_STATE_SMOKE |
                          LAT_NATIVE_IMAGE_C_ABI_SMOKE) ||
         header->guest_image_size > G_MAXSSIZE ||
-        (sealed ? lat_pe_image_read_fd_v2(sealed->fd, pe, error, error_size) :
-         lat_pe_image_parse_v2(guest, header->guest_image_size, pe,
-                               error, error_size)) ||
+        (sealed ? lat_pe_image_read_x86_fd_v2(sealed->fd, pe, error, error_size) :
+         lat_pe_image_parse_x86_v2(guest, header->guest_image_size, pe,
+                                   error, error_size)) ||
         pe->preferred_base != header->preferred_guest_base ||
         pe->preferred_base + pe->entry_rva != header->guest_entry) {
         return invalid(error, error_size, "invalid fixed-base PE native guest");
@@ -455,13 +456,15 @@ static int validate_image(const void *data, size_t size, const PrivateGuest *gue
         }
     }
 
+    uint32_t pe_key_flags = LAT_AOT_TB_PARALLEL |
+        ((pe_config && pe.machine == LAT_PE_MACHINE_I386) ? 0 : LAT_AOT_TB_CODE64);
     tbs = (const void *)((const unsigned char *)data +
                          header->tb_table_offset);
     for (uint64_t i = 0; i < header->tb_count; i++) {
         if (replay && tbs[i].flags != 3) {
             return invalid(error, error_size, "native replay requires parallel TB keys");
         }
-        if (pe_config && (tbs[i].flags != 3 ||
+        if (pe_config && (tbs[i].flags != pe_key_flags ||
                           tbs[i].guest_pc < pe.preferred_base ||
                           !lat_pe_image_exec_offset_v2(
                               &pe, tbs[i].guest_pc - pe.preferred_base,

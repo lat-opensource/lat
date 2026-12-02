@@ -213,7 +213,7 @@ static int source_identity(const char *path, uint8_t digest[32],
         if (!g_file_get_contents(path, &contents, &size, NULL)) {
             return fail(error, error_size, "cannot read PE source");
         }
-        if (lat_pe_image_parse_v2(contents, size, pe, error, error_size)) {
+        if (lat_pe_image_parse_x86_v2(contents, size, pe, error, error_size)) {
             return -1;
         }
         LatFileDigest *sum = lat_file_digest_new();
@@ -1010,9 +1010,14 @@ static int tbset_apply(const char *path, const char *source_path,
     LatPeImageV2 pe;
     LatTbKeySet set;
     if (source_identity(source_path, digest, &load_base, &pe,
-                        error, error_size) ||
-        lat_tb_key_set_read_file_verified(path, digest, expected_sha256,
-                                          &set, error, error_size)) {
+                        error, error_size)) {
+        return -1;
+    }
+    bool pe32 = pe.section_count && pe.machine == LAT_PE_MACHINE_I386;
+    uint32_t key_flags = LAT_AOT_TB_PARALLEL |
+                        (pe32 ? 0 : LAT_AOT_TB_CODE64);
+    if (lat_tb_key_set_read_file_mode(path, digest, expected_sha256, key_flags,
+                                     &set, error, error_size)) {
         return -1;
     }
     size_t hit = 0, miss = 0, skip = 0;
@@ -1028,6 +1033,7 @@ static int tbset_apply(const char *path, const char *source_path,
     const char *effective = pe.section_count && static_input ?
                             getenv("LATC_SINGLE_GEN_CONFIG_VERIFY") : NULL;
     if (pe.section_count && (!exact_selection || discovery ||
+                             (pe32 && static_input) ||
                              (static_input && (!effective || !*effective)))) {
         lat_tb_key_set_destroy(&set);
         return fail(error, error_size,

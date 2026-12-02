@@ -23,10 +23,10 @@ static uint64_t align_up(uint64_t value, uint64_t alignment)
     return (value + alignment - 1) & ~(alignment - 1);
 }
 
-static uint32_t native_semantic_flags(uint32_t cflags)
+static uint32_t native_semantic_flags(const aot_tb *tb)
 {
-    return LAT_AOT_TB_CODE64 |
-        ((cflags & CF_PARALLEL) ? LAT_AOT_TB_PARALLEL : 0);
+    return ((tb->bool_flags & IS_CODE64) ? LAT_AOT_TB_CODE64 : 0) |
+        ((tb->cflags & CF_PARALLEL) ? LAT_AOT_TB_PARALLEL : 0);
 }
 
 static gint compare_native_tb(gconstpointer left, gconstpointer right)
@@ -171,7 +171,7 @@ static bool guest_executable_address(const GByteArray *guest, uint64_t pc,
     pc -= load_bias;
     if (guest->len >= 2 && !memcmp(guest->data, "MZ", 2)) {
         LatPeImageV2 image;
-        return !lat_pe_image_parse_v2(guest->data, guest->len, &image, NULL, 0) &&
+        return !lat_pe_image_parse_x86_v2(guest->data, guest->len, &image, NULL, 0) &&
                pc >= image.preferred_base &&
                lat_pe_image_exec_offset_v2(&image, pc - image.preferred_base,
                                            NULL, NULL);
@@ -198,7 +198,7 @@ static bool guest_image_address(const GByteArray *guest, uint64_t pc,
     pc -= load_bias;
     if (guest->len >= 2 && !memcmp(guest->data, "MZ", 2)) {
         LatPeImageV2 image;
-        return !lat_pe_image_parse_v2(guest->data, guest->len, &image, NULL, 0) &&
+        return !lat_pe_image_parse_x86_v2(guest->data, guest->len, &image, NULL, 0) &&
                pc >= image.preferred_base &&
                pc - image.preferred_base < image.image_size;
     }
@@ -390,7 +390,7 @@ static int read_guest(const char *path, GByteArray *guest,
     if (size >= 2 && !memcmp(data, "MZ", 2)) {
         LatPeImageV2 image;
         if (pe_fd < 0 ||
-            lat_pe_image_parse_v2(data, size, &image, NULL, 0)) {
+            lat_pe_image_parse_x86_v2(data, size, &image, NULL, 0)) {
             fprintf(stderr, "latc: invalid original PE native source\n");
             return -1;
         }
@@ -697,7 +697,7 @@ static int append_relocation(GArray *output, RelocationOffsetSet *offsets,
     } else if (direct_tb_target(tb, segment, source->kind, &guest_pc)) {
         relocation.kind = LAT_NATIVE_RELOC_TB_TARGET;
         relocation.addend = guest_pc;
-        relocation.target = native_semantic_flags(tb->cflags);
+        relocation.target = native_semantic_flags(tb);
         relocation.reserved = runtime_symbol(source->kind);
     } else {
         int symbol = runtime_symbol(source->kind);
@@ -747,7 +747,7 @@ static void append_tu_relocations(GArray *output, RelocationOffsetSet *offsets,
             .code_offset = code_offset,
             .addend = guest_pc + tb->lazypc[edge],
             .kind = LAT_NATIVE_RELOC_TB_TARGET,
-            .target = native_semantic_flags(tb->cflags),
+            .target = native_semantic_flags(tb),
             .slots = 1,
             .physical_target_plus_one = 0,
         };
@@ -780,7 +780,7 @@ static void append_jrra_relocation(GArray *output,
         .code_offset = tb_code_offset + tb->return_target_ptr_offset,
         .addend = target_pc - load_bias,
         .kind = LAT_NATIVE_RELOC_JRRA_TARGET,
-        .target = native_semantic_flags(tb->cflags),
+        .target = native_semantic_flags(tb),
         .slots = 4,
         .physical_target_plus_one = 0,
     };
@@ -1433,7 +1433,7 @@ int latc_native_export(const char *path, const char *guest_path,
             .guest_pc = pc - guest_load_bias,
             .code_offset = code_offset,
             .code_size = executable_end - code_offset,
-            .flags = native_semantic_flags(tbs[i].cflags),
+            .flags = native_semantic_flags(&tbs[i]),
             .conditional_exit_offset = native_conditional_exit(
                 &tbs[i], native_code + code_offset),
             .indirect_exit_offset = native_indirect_exit(

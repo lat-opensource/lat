@@ -482,15 +482,21 @@ static int write_pe_worker_view(int src, int dst, const LatPeImageV2 *image)
                       (section->characteristics & LAT_PE_SECTION_EXECUTE ? PF_X : 0);
         ph->p_offset = section->rva;
         ph->p_vaddr = ph->p_paddr = image->preferred_base + section->rva;
-        ph->p_filesz = MIN(section->raw_size, section->virtual_size);
+        uint32_t copy_size = MIN(section->raw_size, section->virtual_size);
+        ph->p_filesz = copy_size;
         ph->p_memsz = section->virtual_size;
         ph->p_align = TARGET_PAGE_SIZE;
-        if (ph->p_filesz && (lseek(dst, ph->p_offset, SEEK_SET) < 0 ||
-            copy_range(src, section->raw_offset, ph->p_filesz, dst))) {
+        /* The ELF loader cannot clear a partial page of a read-only segment.
+         * Supply the PE zero-fill tail from the sparse view instead. */
+        if (copy_size && !(ph->p_flags & PF_W)) {
+            ph->p_filesz = ph->p_memsz;
+        }
+        if (copy_size && (lseek(dst, ph->p_offset, SEEK_SET) < 0 ||
+            copy_range(src, section->raw_offset, copy_size, dst))) {
             if (trace_pe_worker_view()) {
                 fprintf(stderr, "latc: PE worker section copy failed section=%u raw=0x%x rva=0x%x size=0x%llx errno=%d\n",
                         i, section->raw_offset, section->rva,
-                        (unsigned long long)ph->p_filesz, errno);
+                        (unsigned long long)copy_size, errno);
             }
             return -1;
         }
@@ -513,7 +519,8 @@ static int write_pe_worker_view(int src, int dst, const LatPeImageV2 *image)
         .p_memsz = sizeof(eh) + phdr_size,
         .p_align = TARGET_PAGE_SIZE,
     };
-    if (pwrite(dst, &eh, sizeof(eh), 0) != sizeof(eh) ||
+    if (ftruncate(dst, image->image_size) ||
+        pwrite(dst, &eh, sizeof(eh), 0) != sizeof(eh) ||
         pwrite(dst, phdrs, phdr_size, sizeof(eh)) != phdr_size) {
         if (trace_pe_worker_view()) {
             fprintf(stderr, "latc: PE worker header write failed errno=%d\n", errno);
@@ -546,7 +553,7 @@ static int create_pe_worker_view(int src, const LatcDiskFooter *footer,
     if (copy_range(src, footer->guest_offset, footer->guest_size, source) ||
         fcntl(source, F_ADD_SEALS,
               F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) ||
-        lat_pe_image_read_fd_v2(source, &bundle_pe_image, NULL, 0) ||
+        lat_pe_image_read_x86_fd_v2(source, &bundle_pe_image, NULL, 0) ||
         write_pe_worker_view(source, guest, &bundle_pe_image)) {
         if (trace_pe_worker_view()) {
             fprintf(stderr, "latc: PE worker build failed guest=0x%llx size=0x%llx errno=%d\n",
@@ -1430,9 +1437,13 @@ static void prepare_ranges_only_bundle(void)
         }
     }
     bool valid_guest;
+    uint32_t key_flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL;
 #if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
     if (bundle_pe_source_fd >= 0) {
         bundle_ranges_guest_base = bundle_pe_image.preferred_base;
+        if (bundle_pe_image.machine == LAT_PE_MACHINE_I386) {
+            key_flags &= ~LAT_AOT_TB_CODE64;
+        }
         valid_guest = true;
     } else
 #endif
@@ -1450,8 +1461,8 @@ static void prepare_ranges_only_bundle(void)
     }
 
     /* This snapshot is the sole input to metadata sizing and translation. */
-    if (lat_tb_key_set_read_file(path, digest, &bundle_ranges_keys,
-                                 error, sizeof(error))) {
+    if (lat_tb_key_set_read_file_mode(path, digest, NULL, key_flags,
+                                     &bundle_ranges_keys, error, sizeof(error))) {
         fprintf(stderr, "latc: invalid external TB set: %s\n", error);
         exit(EXIT_FAILURE);
     }
@@ -1583,8 +1594,9 @@ void latc_bundle_pretranslate(struct CPUState *cpu, uint64_t guest_entry)
         for (size_t i = 0; i < bundle_ranges_keys.count; i++) {
             const LatTbKey *key = &bundle_ranges_keys.keys[i];
             uint64_t pc = bundle_ranges_guest_base + key->guest_rva + load_bias;
-            aot_compile_key_add(pc, tbset_cflags(cflags, key->flags),
-                                IS_CODE64 | IS_AOT_BOUNDED);
+            uint16_t bool_flags = IS_AOT_BOUNDED;
+            if (key->flags & LAT_AOT_TB_CODE64) bool_flags |= IS_CODE64;
+            aot_compile_key_add(pc, tbset_cflags(cflags, key->flags), bool_flags);
         }
         lat_tb_key_set_destroy(&bundle_ranges_keys);
         pretranslation_complete = true;
@@ -1695,6 +1707,21 @@ void latc_bundle_pretranslate(struct CPUState *cpu, uint64_t guest_entry)
             if (!disk_tb.selected) {
                 continue;
             }
+            uint16_t bool_flags = IS_CODE64;
+#if defined(TARGET_X86_64)
+            if (bundle_pe_source_fd >= 0 &&
+                bundle_pe_image.machine == LAT_PE_MACHINE_I386) {
+                if (disk_tb.semantic_flags !=
+                    (LAT_AOT_TB_PARALLEL | LATC_CFG_TB_BOUNDED) ||
+                    disk_tb.start < bundle_pe_image.preferred_base ||
+                    !lat_pe_image_exec_offset_v2(&bundle_pe_image,
+                        disk_tb.start - bundle_pe_image.preferred_base, NULL, NULL)) {
+                    fprintf(stderr, "latc: invalid embedded PE32 TB key\n");
+                    exit(EXIT_FAILURE);
+                }
+                bool_flags = 0;
+            }
+#endif
             if (replay && !(disk_tb.semantic_flags & LAT_AOT_TB_PARALLEL)) {
                 fprintf(stderr, "latc: native replay requires parallel TB keys\n");
                 exit(EXIT_FAILURE);
@@ -1707,7 +1734,6 @@ void latc_bundle_pretranslate(struct CPUState *cpu, uint64_t guest_entry)
             }
             uint32_t tb_cflags = tbset_cflags(cflags,
                                               disk_tb.semantic_flags);
-            uint16_t bool_flags = IS_CODE64;
             if (disk_tb.semantic_flags & LATC_CFG_TB_BOUNDED) {
                 bool_flags |= IS_AOT_BOUNDED;
             }

@@ -43,7 +43,7 @@ static const void *native_constant_table(int kind, size_t *size)
 static bool guest_image_address(const GByteArray *g, uint64_t pc, uint64_t bias)
 { (void)g; (void)pc; (void)bias; return false; }
 static int runtime_symbol(int k) { (void)k; return LAT_NATIVE_SYMBOL_INVALID; }
-static uint32_t native_semantic_flags(uint32_t f) { (void)f; return 3; }
+static uint32_t native_semantic_flags(const aot_tb *tb) { (void)tb; return 3; }
 static void append_native_relocation(GArray *out, RelocationOffsetSet *set, LatNativeRelocationV1 r)
 { (void)set; g_array_append_val(out, r); }
 '''

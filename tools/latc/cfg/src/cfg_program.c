@@ -929,7 +929,7 @@ int cfg_load_exec_ranges(const char *path, CfgProgram *program,
     bool pe = fd >= 0 && lat_pe_image_has_magic_fd_v2(fd);
     if (pe) {
         LatPeImageV2 image;
-        int rc = lat_pe_image_read_fd_v2(fd, &image, error, error_size);
+        int rc = lat_pe_image_read_x86_fd_v2(fd, &image, error, error_size);
         close(fd);
         if (rc) return rc;
         program->exec_ranges = calloc(image.section_count,
