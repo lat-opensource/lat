@@ -1630,6 +1630,8 @@ void clear_xmm_high64(IR2_OPND opnd);
 void set_high128_xreg_to_zero(IR2_OPND opnd);
 /* Cancel an obsolete pending clear after an overwrite; emit no instructions. */
 void cancel_pending_ymmh_zero(IR2_OPND opnd);
+/* Record a physical zero without cancelling pending. */
+void record_ymmh_zero(IR2_OPND opnd);
 /* Emit a pending register clear and consume its pending bit. */
 void flush_pending_ymmh_zero(IR2_OPND opnd);
 /* Emit pending clears without changing pending state (e.g. separate exits). */

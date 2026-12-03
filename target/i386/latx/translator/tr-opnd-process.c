@@ -1743,6 +1743,16 @@ static int mapped_ymm_index(IR2_OPND opnd)
     return -1;
 }
 
+void record_ymmh_zero(IR2_OPND opnd)
+{
+    TRANSLATION_DATA *t = lsenv->tr_data;
+    int index = mapped_ymm_index(opnd);
+
+    if (option_enable_lasx && t->ymmh_zero_linear && index >= 0) {
+        t->ymmh_zero_known |= UINT16_C(1) << index;
+    }
+}
+
 /* Instruction emitters do not update the translation-time pending mask. */
 static void emit_high128_clear(IR2_OPND opnd)
 {
@@ -1767,7 +1777,11 @@ void flush_pending_ymmh_zero(IR2_OPND opnd)
     }
     mask = UINT16_C(1) << index;
     if (lsenv->tr_data->ymmh_zero_pending & mask) {
-        emit_high128_clear(opnd);
+        if (!lsenv->tr_data->ymmh_zero_linear ||
+            !(lsenv->tr_data->ymmh_zero_known & mask)) {
+            emit_high128_clear(opnd);
+            record_ymmh_zero(opnd);
+        }
         lsenv->tr_data->ymmh_zero_pending &= ~mask;
     }
 }
@@ -1815,6 +1829,10 @@ void emit_ymmh_zeros(void)
 {
     uint16_t pending = lsenv->tr_data->ymmh_zero_pending;
 
+    if (lsenv->tr_data->ymmh_zero_linear) {
+        pending &= ~lsenv->tr_data->ymmh_zero_known;
+    }
+
     /* Keep pending state for independently generated conditional exits. */
     if (!option_enable_lasx || !pending) {
         return;
@@ -1845,6 +1863,7 @@ void set_high128_xreg_to_zero(IR2_OPND opnd)
 
     index = mapped_ymm_index(opnd);
     if (index >= 0) {
+        /* Keep pending: later emitter writes may invalidate the physical zero. */
         lsenv->tr_data->ymmh_zero_pending |= UINT16_C(1) << index;
         return;
     }

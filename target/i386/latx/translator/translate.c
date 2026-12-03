@@ -108,6 +108,8 @@ void tr_init(void *tb)
     t->curr_tb = tb;
     t->curr_ir1_inst = NULL;
     t->ymmh_zero_pending = 0;
+    t->ymmh_zero_known = 0;
+    t->ymmh_zero_linear = false;
 
     /* Each TB must establish its own native SSE rounding mode. */
     t->sse_rounding_prepared = false;
@@ -2095,6 +2097,16 @@ static inline void tr_init_for_each_ir1_in_tb(IR1_INST *pir1, int nr, int index)
  {
     lsenv->tr_data->curr_ir1_inst = pir1;
     lsenv->tr_data->curr_ir1_count = index;
+    /* IR1 bodies join here; branches within an IR1 stop acquiring new facts. */
+    lsenv->tr_data->ymmh_zero_linear = option_enable_lasx;
+    lsenv->tr_data->ymmh_zero_temp_known = 0;
+#ifdef CONFIG_LATX_INSTS_PATTERN
+    if (pir1->instptn.opc != INSTPTN_OPC_NONE) {
+        /* Fused bodies can cross IR1 boundaries: retain the original protocol. */
+        lsenv->tr_data->ymmh_zero_known = 0;
+        lsenv->tr_data->ymmh_zero_linear = false;
+    }
+#endif
 
     /* TODO: this addr only stored low 32 bits */
 #ifdef CONFIG_LATX_INSTS_PATTERN

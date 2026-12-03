@@ -4589,7 +4589,8 @@ bool translate_vpalignr(IR1_INST * pir1) {
 
         /* fast path */
         if (imm >= 32) {
-            la_vxor_v(dest, dest, dest);
+            /* VEX.128 also clears the upper half of the YMM register. */
+            la_xvxor_v(dest, dest, dest);
         } else if (imm >= 16 && imm < 32) {
             la_vbsrl_v(dest, src1, imm - 16);
             set_high128_xreg_to_zero(dest);
