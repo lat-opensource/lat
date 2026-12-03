@@ -5956,6 +5956,25 @@ static bool collect_live_pe_exec_ranges_locked(
     return true;
 }
 
+static bool pe_retry_current_missing(const uint8_t digest[32])
+{
+    const char *cache = lat_aot_cache_path();
+    if (!cache || !*cache ||
+        !(lat_aot_read_only() || lat_aot_single_generation_cold()) ||
+        find_runtime_module(digest)) {
+        return false;
+    }
+
+    int dir = open(cache, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir < 0) {
+        return errno == ENOENT;
+    }
+    LatSingleCurrent current;
+    int result = lat_single_current_read(dir, digest, &current);
+    close(dir);
+    return result == 1;
+}
+
 static int retry_register_pe_source_for_pc(uint64_t guest_pc, uint32_t cflags)
 {
     bool mmap_held = have_mmap_lock();
@@ -5983,6 +6002,12 @@ static int retry_register_pe_source_for_pc(uint64_t guest_pc, uint32_t cflags)
          */
         if (pe_source_has_active_instance_locked(source)) {
             break;
+        }
+        /* A different PE can be absent from a sparse cache. Check publication
+         * before comparing every mapped byte on each new dispatch miss.
+         */
+        if (pe_retry_current_missing(source->info.source_sha256)) {
+            continue;
         }
         if (!mapped_pe_bytes_match(source)) {
             continue;
