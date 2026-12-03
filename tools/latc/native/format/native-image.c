@@ -487,7 +487,12 @@ static int validate_image(const void *data, size_t size, const PrivateGuest *gue
                            "native TB %llu has an invalid TU",
                            (unsigned long long)i);
         }
-        if (tbs[i].optimization_flags & ~LAT_NATIVE_TB_ENTRY_FLAGS_DEAD) {
+        uint32_t tb_optimization_flags = LAT_NATIVE_TB_ENTRY_FLAGS_DEAD;
+        if (pe_config && pe.machine == LAT_PE_MACHINE_I386 &&
+            (header->flags & LAT_NATIVE_IMAGE_PIE) && pe.relocation_size) {
+            tb_optimization_flags |= LAT_NATIVE_TB_PE32_REBASE_SAFE;
+        }
+        if (tbs[i].optimization_flags & ~tb_optimization_flags) {
             return invalid(error, error_size, "invalid native TB optimization flags");
         }
         if (tbs[i].indirect_exit_offset) {

@@ -3996,8 +3996,6 @@ static void note_pe_image(int fd, uint64_t guest_start,
                 }
             }
             if (covers_exec &&
-                (info.machine != LAT_PE_MACHINE_I386 ||
-                 info.guest_base == info.preferred_base) &&
                 !getenv("LATX_AOT_V2_DISABLE_PE_LOAD")) {
                 register_pe_source_with_pipeline(
                     source, thread_cpu ? thread_cpu->tcg_cflags : 0, &pipeline);
@@ -6103,10 +6101,6 @@ static int retry_register_pe_source_for_pc(uint64_t guest_pc, uint32_t cflags)
         if (!contains_pc) {
             continue;
         }
-        if (source->info.machine == LAT_PE_MACHINE_I386 &&
-            source->info.guest_base != source->info.preferred_base) {
-            continue;
-        }
         /* A missing TB should remain a cheap JIT fallback. Mapping changes
          * invalidate the active instance before another full byte check.
          */
@@ -6119,7 +6113,19 @@ static int retry_register_pe_source_for_pc(uint64_t guest_pc, uint32_t cflags)
         if (pe_retry_current_missing(source->info.source_sha256)) {
             continue;
         }
-        if (!mapped_pe_bytes_match(source)) {
+        bool rebased_pe32 = source->info.machine == LAT_PE_MACHINE_I386 &&
+                            source->info.guest_base != source->info.preferred_base;
+        if (rebased_pe32) {
+            LatAotV2RuntimeModule *module =
+                find_runtime_module(source->info.source_sha256);
+            if (module && !(module->loaded.descriptor->module_flags &
+                            LAT_AOT_MODULE_PE32_REBASE_SAFE)) {
+                continue;
+            }
+            /* Registration verifies the full relocated view before publishing
+             * an instance; do not rescan it here just to retry registration.
+             */
+        } else if (!mapped_pe_bytes_match(source)) {
             continue;
         }
         result = register_pe_source_locked(source, cflags);
@@ -6423,8 +6429,9 @@ static int register_pe_source_with_pipeline(LatAotV2PeSourceMapping *source,
     if (pe32 != !!(module_flags & LAT_AOT_MODULE_PE32)) {
         return reject_pe_registration(source, "source-mode-mismatch");
     }
-    if ((pe32 || !(module_flags & LAT_AOT_MODULE_RELOCATABLE_GUEST)) &&
-        info->guest_base != info->preferred_base) {
+    bool rebase_safe = module_flags & (pe32 ? LAT_AOT_MODULE_PE32_REBASE_SAFE :
+                                           LAT_AOT_MODULE_RELOCATABLE_GUEST);
+    if (!rebase_safe && info->guest_base != info->preferred_base) {
         return reject_pe_registration(source, "fixed-base-mismatch");
     }
     if (pe_source_has_active_instance_locked(source)) {

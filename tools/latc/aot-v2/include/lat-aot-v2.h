@@ -51,8 +51,10 @@ enum LatAotModuleFlagV2 {
     LAT_AOT_MODULE_COMPACT_PC_MAP = 1u << 7,
     /* Host records followed by the same number of uint32_t guest RVAs. */
     LAT_AOT_MODULE_SPLIT_PC_MAP = 1u << 8,
-    /* Fixed-base PE32 with i386 translation blocks. */
+    /* PE32 with i386 translation blocks. */
     LAT_AOT_MODULE_PE32 = 1u << 9,
+    /* Every emitted PE32 TB can use the instance load bias. */
+    LAT_AOT_MODULE_PE32_REBASE_SAFE = 1u << 10,
 };
 
 #define LAT_AOT_MODULE_SYNTHETIC_FIXTURE (UINT64_C(1) << 63)

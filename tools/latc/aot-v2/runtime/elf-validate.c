@@ -217,6 +217,12 @@ static int validate_note(const unsigned char *file, size_t file_size,
     if ((selected.module_flags & LAT_AOT_MODULE_READONLY_TEXT) == 0) {
         return reject(error, error_size, "AOT module does not require read-only text");
     }
+    uint64_t pe32_rebase_flags = LAT_AOT_MODULE_PE32 |
+                                LAT_AOT_MODULE_RELOCATABLE_GUEST;
+    if ((selected.module_flags & LAT_AOT_MODULE_PE32_REBASE_SAFE) &&
+        (selected.module_flags & pe32_rebase_flags) != pe32_rebase_flags) {
+        return reject(error, error_size, "invalid AOT PE32 rebase flags");
+    }
     if ((selected.module_flags & (LAT_AOT_MODULE_SYNTHETIC_FIXTURE |
                                   LAT_AOT_MODULE_M1_TEST_ONLY)) == 0 &&
         (selected.module_flags & LAT_AOT_MODULE_PRECISE_PC_MAP) == 0) {

@@ -336,6 +336,8 @@ typedef struct LatNativeTbV1 {
 
 enum LatNativeTbOptimizationFlags {
     LAT_NATIVE_TB_ENTRY_FLAGS_DEAD = 1u << 0,
+    /* The entire PE32 guest TB was outside the source image's fixups. */
+    LAT_NATIVE_TB_PE32_REBASE_SAFE = 1u << 1,
 };
 
 typedef struct LatNativeRelocationV1 {

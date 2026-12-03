@@ -14,6 +14,7 @@ from tb_key_set import CODE64, HEADER, MAGIC, PARALLEL, RECORD, VERSION
 
 
 ENTRY = 0x1010
+PE32_REBASE_SAFE = 1 << 10
 
 
 def fixture(pe32):
@@ -94,10 +95,14 @@ def test(latc, work, pe32):
     run(cmd, "invalid PE section bounds", env=env)
 
 
-def test_worker(latc, runner, wine, work, pe32):
+def test_worker(latc, runner, wine, work, pe32, fixup=None):
     pe, keys, native, config = (work / name for name in
                                 ("test.exe", "keys", "native", "effective"))
     base, source = fixture(pe32)
+    if fixup is not None:
+        struct.pack_into("<II", source, 0x98 + 96 + 5 * 8, 0x2000, 12)
+        struct.pack_into("<IIHH", source, 0x600, 0x1000, 12,
+                         0x3000 | (fixup & 0xfff), 0)
     pe.write_bytes(source)
     flags = PARALLEL if pe32 else CODE64 | PARALLEL
     write_key(pe, keys, ENTRY, flags)
@@ -117,6 +122,9 @@ def test_worker(latc, runner, wine, work, pe32):
     module = work / "module.so"
     run([scripts / "link-aot-v2-module.sh", latc, native,
          runner.parent.parent / "lib", module], env=env)
+    module_info = json.loads(run([latc, "inspect-module", "--json", module]))
+    assert bool(module_info["module_flags"] & PE32_REBASE_SAFE) == (
+        pe32 and fixup is not None and fixup != ENTRY + 1), module_info
     run([latc, "validate-module-tbset", module, keys])
     exported = work / "exported"
     run([latc, "emit-module-tbset", module, "-o", exported])
@@ -142,4 +150,10 @@ if __name__ == "__main__":
             if len(sys.argv) == 4:
                 test_worker(latc, *map(lambda path: Path(path).resolve(), sys.argv[2:]),
                             work, pe32)
+        if len(sys.argv) == 4:
+            runner, wine = (Path(path).resolve() for path in sys.argv[2:])
+            for fixup in (ENTRY - 4, ENTRY + 1, ENTRY + 7):
+                work = Path(directory) / f"i386-fixup-{fixup:x}"
+                work.mkdir()
+                test_worker(latc, runner, wine, work, True, fixup)
     print("test-pe-tbset: PASS")

@@ -1961,6 +1961,24 @@ static void print_bytes(FILE *file, const uint8_t bytes[32])
     }
 }
 
+static bool pe32_module_rebase_safe(const ModulePack *pack)
+{
+    if (!(pack->header->flags & LAT_NATIVE_IMAGE_PIE)) {
+        return false;
+    }
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        if (!(pack->tbs[i].optimization_flags & LAT_NATIVE_TB_PE32_REBASE_SAFE)) {
+            return false;
+        }
+    }
+    for (uint64_t i = 0; i < pack->header->relocation_count; i++) {
+        if (pack->relocations[i].kind == LAT_NATIVE_RELOC_GUEST_ABSOLUTE) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static int emit_metadata(const char *path, const ModulePack *pack,
                          const uint8_t *pe_config,
                          char *error, size_t error_size)
@@ -1984,8 +2002,10 @@ static int emit_metadata(const char *path, const ModulePack *pack,
     const char *compact_tb_flag = pack->compact_tb_table ?
         "LAT_AOT_MODULE_COMPACT_TB_TABLE|" : "";
     /* PE native validation has already bound every TB to the source machine. */
-    const char *pe32_flag = pe_config && pack->tbs[0].flags == LAT_AOT_TB_PARALLEL ?
-        "LAT_AOT_MODULE_PE32|" : "";
+    bool pe32 = pe_config && pack->tbs[0].flags == LAT_AOT_TB_PARALLEL;
+    const char *pe32_flag = !pe32 ? "" : pe32_module_rebase_safe(pack) ?
+        "LAT_AOT_MODULE_PE32|LAT_AOT_MODULE_PE32_REBASE_SAFE|" :
+        "LAT_AOT_MODULE_PE32|";
     fprintf(file,
         "#include \"lat-aot-v2.h\"\n#include <elf.h>\n"
         "#define MAGIC { 'L','A','T','A','O','T','2',0 }\n"

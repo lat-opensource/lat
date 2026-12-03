@@ -162,6 +162,56 @@ static bool native_tb_target_exists(const GArray *tbs, uint64_t guest_pc,
         g_array_index(tbs, LatNativeTbV1, left + 1).guest_pc != guest_pc;
 }
 
+static GArray *pe32_highlow_rvas(const GByteArray *guest, LatPeImageV2 *pe)
+{
+    uint64_t offset;
+    if (guest->len < 2 || memcmp(guest->data, "MZ", 2) ||
+        lat_pe_image_parse_x86_v2(guest->data, guest->len, pe, NULL, 0) ||
+        pe->machine != LAT_PE_MACHINE_I386 ||
+        !lat_pe_image_data_offset_v2(pe, pe->relocation_rva,
+                                     pe->relocation_size, &offset) ||
+        offset > guest->len || pe->relocation_size > guest->len - offset) {
+        return NULL;
+    }
+    LatPeHighlowCursorV2 cursor;
+    if (!lat_pe_highlow_begin_v2(&cursor, pe, guest->data + offset,
+                                 pe->relocation_size)) {
+        return NULL;
+    }
+    g_autoptr(GArray) fixups = g_array_new(FALSE, FALSE, sizeof(uint32_t));
+    uint32_t rva;
+    int state;
+    while ((state = lat_pe_highlow_next_v2(&cursor, &rva)) > 0) {
+        g_array_append_val(fixups, rva);
+    }
+    return state == 0 ? g_steal_pointer(&fixups) : NULL;
+}
+
+static bool pe32_tb_rebase_safe(const GArray *fixups, const LatPeImageV2 *pe,
+                                 uint64_t pc, uint32_t size)
+{
+    size_t available;
+    if (!fixups || !size || pc < pe->preferred_base) {
+        return false;
+    }
+    uint64_t rva = pc - pe->preferred_base;
+    if (!lat_pe_image_exec_offset_v2(pe, rva, NULL, &available) ||
+        size > available) {
+        return false;
+    }
+    guint first = 0, last = fixups->len;
+    while (first < last) {
+        guint mid = first + (last - first) / 2;
+        if ((uint64_t)g_array_index(fixups, uint32_t, mid) + 4 <= rva) {
+            first = mid + 1;
+        } else {
+            last = mid;
+        }
+    }
+    return first == fixups->len ||
+           g_array_index(fixups, uint32_t, first) >= rva + size;
+}
+
 static bool guest_executable_address(const GByteArray *guest, uint64_t pc,
                                      uint64_t load_bias)
 {
@@ -1304,6 +1354,8 @@ int latc_native_export(const char *path, const char *guest_path,
     uint64_t guest_load_bias = 0;
     uint8_t guest_digest[32];
     g_autoptr(GBytes) pe_config = NULL;
+    g_autoptr(GArray) pe_fixups = NULL;
+    LatPeImageV2 pe_image;
     int result = -1;
 
     if (!path || !*path || !guest_path || !header || !segments || !tbs ||
@@ -1323,6 +1375,7 @@ int latc_native_export(const char *path, const char *guest_path,
         fprintf(stderr, "latc: cannot determine native guest load bias\n");
         goto out;
     }
+    pe_fixups = pe32_highlow_rvas(guest, &pe_image);
     native_tbs = g_array_new(FALSE, FALSE, sizeof(LatNativeTbV1));
     native_relocations = g_array_new(FALSE, FALSE,
                                      sizeof(LatNativeRelocationV1));
@@ -1503,6 +1556,10 @@ int latc_native_export(const char *path, const char *guest_path,
 #endif
         }
 #endif
+        if (pe32_tb_rebase_safe(pe_fixups, &pe_image, native_tb.guest_pc,
+                                tbs[i].size)) {
+            native_tb.optimization_flags |= LAT_NATIVE_TB_PE32_REBASE_SAFE;
+        }
         g_array_append_val(native_tbs, native_tb);
 
         if (tbs[i].rel_start_index == -1) {
