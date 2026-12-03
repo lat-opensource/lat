@@ -16,13 +16,12 @@ bool translate_vpslldq(IR1_INST * pir1) {
     }
 
     IR1_OPND * opnd0 = ir1_get_opnd(pir1, 0);
-    IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
     IR1_OPND * opnd2 = ir1_get_opnd(pir1, 2);
-    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(opnd1)) ||
-        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
+    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(ir1_get_opnd(pir1, 1))) ||
+        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(ir1_get_opnd(pir1, 1))));
     lsassert(ir1_opnd_is_imm(opnd2));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src = load_freg256_from_ir1(opnd1);
+    IR2_OPND src = load_avx_source(pir1, 1);
     uint8_t imm = ir1_opnd_uimm(opnd2);
     if (imm > 15) {
         la_xvandi_b(dest, src, 0);
@@ -41,12 +40,11 @@ bool translate_vpsllx(IR1_INST * pir1) {
     }
 
     IR1_OPND * opnd0 = ir1_get_opnd(pir1, 0);
-    IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
     IR1_OPND * opnd2 = ir1_get_opnd(pir1, 2);
-    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(opnd1)) ||
-        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
+    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(ir1_get_opnd(pir1, 1))) ||
+        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(ir1_get_opnd(pir1, 1))));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src = load_freg256_from_ir1(opnd1);
+    IR2_OPND src = load_avx_source(pir1, 1);
     IR2_INST * ( * rep_inst)(IR2_OPND, IR2_OPND);
     IR2_INST * ( * tr_inst_i)(IR2_OPND, IR2_OPND, int);
     IR2_INST * ( * tr_inst_r)(IR2_OPND, IR2_OPND, IR2_OPND);
@@ -86,7 +84,7 @@ bool translate_vpsllx(IR1_INST * pir1) {
             tr_inst_i(dest, src, imm);
         }
     } else {
-        IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+        IR2_OPND src2 = load_avx_source(pir1, 2);
         IR2_OPND mask = ra_alloc_ftemp();
         IR2_OPND temp = ra_alloc_ftemp();
         if (max_count == 63) {
@@ -113,13 +111,12 @@ bool translate_vpsrldq(IR1_INST * pir1) {
     }
 
     IR1_OPND * opnd0 = ir1_get_opnd(pir1, 0);
-    IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
     IR1_OPND * opnd2 = ir1_get_opnd(pir1, 2);
-    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(opnd1)) ||
-        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
+    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(ir1_get_opnd(pir1, 1))) ||
+        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(ir1_get_opnd(pir1, 1))));
     lsassert(ir1_opnd_is_imm(opnd2));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src = load_freg256_from_ir1(opnd1);
+    IR2_OPND src = load_avx_source(pir1, 1);
     uint8_t imm = ir1_opnd_uimm(opnd2);
     if (imm > 15) {
         la_xvxor_v(dest, dest, dest);
@@ -141,12 +138,11 @@ bool translate_vpsrlx(IR1_INST * pir1) {
         return translate_vpsrlx_lsx(pir1);
     }
     IR1_OPND * opnd0 = ir1_get_opnd(pir1, 0);
-    IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
     IR1_OPND * opnd2 = ir1_get_opnd(pir1, 2);
-    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(opnd1)) ||
-        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
+    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(ir1_get_opnd(pir1, 1))) ||
+        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(ir1_get_opnd(pir1, 1))));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src = load_freg256_from_ir1(opnd1);
+    IR2_OPND src = load_avx_source(pir1, 1);
     IR2_INST * ( * rep_inst)(IR2_OPND, IR2_OPND);
     IR2_INST * ( * tr_inst_i)(IR2_OPND, IR2_OPND, int);
     IR2_INST * ( * tr_inst_r)(IR2_OPND, IR2_OPND, IR2_OPND);
@@ -186,7 +182,7 @@ bool translate_vpsrlx(IR1_INST * pir1) {
             tr_inst_i(dest, src, imm);
         }
     } else {
-        IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+        IR2_OPND src2 = load_avx_source(pir1, 2);
         IR2_OPND mask = ra_alloc_ftemp();
         IR2_OPND temp = ra_alloc_ftemp();
 

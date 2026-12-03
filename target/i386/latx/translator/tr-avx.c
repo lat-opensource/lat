@@ -762,8 +762,8 @@ bool translate_vandnpd(IR1_INST * pir1) {
 
     if (ir1_opnd_is_ymm(opnd0)) {
         IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-        IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-        IR2_OPND src2 = load_freg256_from_ir1(ir1_get_opnd(pir1, 2));
+        IR2_OPND src1 = load_avx_source(pir1, 1);
+        IR2_OPND src2 = load_avx_source(pir1, 2);
 
         la_xvandn_v(dest, src1, src2);
     } else {
@@ -870,8 +870,8 @@ bool translate_vxorps(IR1_INST * pir1) {
 
     if (ir1_opnd_is_ymm(opnd0)) {
         IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-        IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-        IR2_OPND src2 = load_freg256_from_ir1(ir1_get_opnd(pir1, 2));
+        IR2_OPND src1 = load_avx_source(pir1, 1);
+        IR2_OPND src2 = load_avx_source(pir1, 2);
 
         la_xvxor_v(dest, src1, src2);
     } else {
@@ -1088,7 +1088,7 @@ bool translate_vblendvpd(IR1_INST * pir1) {
         IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
         IR2_OPND src1 = load_freg256_from_ir1(opnd1);
         IR2_OPND src2 = load_freg256_from_ir1(opnd2);
-        IR2_OPND src3 = load_freg256_from_ir1(opnd3);
+        IR2_OPND src3 = load_avx_source(pir1, 3);
         IR2_OPND temp = ra_alloc_ftemp();
         la_xvslti_d(temp, src3, 0);
         la_xvbitsel_v(dest, src1, src2, temp);
@@ -1117,8 +1117,8 @@ bool translate_vblendpd(IR1_INST * pir1) {
         (ir1_opnd_is_ymm(ir1_get_opnd(pir1, 0)) &&
             ir1_opnd_is_ymm(ir1_get_opnd(pir1, 1))));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(ir1_get_opnd(pir1, 0)));
-    IR2_OPND src1 = load_freg256_from_ir1(ir1_get_opnd(pir1, 1));
-    IR2_OPND src2 = load_freg256_from_ir1(ir1_get_opnd(pir1, 2));
+    IR2_OPND src1 = load_avx_source(pir1, 1);
+    IR2_OPND src2 = load_avx_source(pir1, 2);
     uint8 imm = ir1_opnd_uimm(ir1_get_opnd(pir1, 3));
     uint8 lane_mask = ir1_opnd_is_ymm(ir1_get_opnd(pir1, 0)) ?
                       0xf : 0x3;
@@ -1205,8 +1205,8 @@ bool translate_vblendps(IR1_INST * pir1) {
     lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(opnd1)) ||
         (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-    IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+    IR2_OPND src1 = load_avx_source(pir1, 1);
+    IR2_OPND src2 = load_avx_source(pir1, 2);
     uint8 imm = ir1_opnd_uimm(ir1_get_opnd(pir1, 3));
     int lane_count = ir1_opnd_is_ymm(opnd0) ? 8 : 4;
     uint8_t all_lanes_mask = (1u << lane_count) - 1;
@@ -1267,17 +1267,16 @@ bool translate_vblendvps(IR1_INST * pir1) {
     IR1_OPND * opnd0 = ir1_get_opnd(pir1, 0);
     IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
     IR1_OPND * opnd2 = ir1_get_opnd(pir1, 2);
-    IR1_OPND * opnd3 = ir1_get_opnd(pir1, 3);
     lsassert((ir1_opnd_is_xmm(opnd0) &&
             ir1_opnd_is_xmm(opnd1) &&
-            ir1_opnd_is_xmm(opnd3)) ||
+            ir1_opnd_is_xmm(ir1_get_opnd(pir1, 3))) ||
         (ir1_opnd_is_ymm(opnd0) &&
             ir1_opnd_is_ymm(opnd1) &&
-            ir1_opnd_is_ymm(opnd3)));
+            ir1_opnd_is_ymm(ir1_get_opnd(pir1, 3))));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
     IR2_OPND src1 = load_freg256_from_ir1(opnd1);
     IR2_OPND src2 = load_freg256_from_ir1(opnd2);
-    IR2_OPND src3 = load_freg256_from_ir1(opnd3);
+    IR2_OPND src3 = load_avx_source(pir1, 3);
     IR2_OPND temp = ra_alloc_ftemp();
     la_xvslti_w(temp, src3, 0);
     la_xvbitsel_v(dest, src1, src2, temp);
@@ -1379,8 +1378,8 @@ bool translate_vextractf128(IR1_INST * pir1) {
         ir1_opnd_is_mem(ir1_get_opnd(pir1, 0)));
     lsassert(ir1_opnd_is_ymm(ir1_get_opnd(pir1, 1)) &&
         ir1_opnd_is_imm(ir1_get_opnd(pir1, 2)));
-    IR2_OPND src = load_freg256_from_ir1(ir1_get_opnd(pir1, 1));
     uint8 imm = ir1_opnd_uimm(ir1_get_opnd(pir1, 2)) & 0x1;
+    IR2_OPND src = load_avx_source(pir1, 1);
     if (ir1_opnd_is_xmm(ir1_get_opnd(pir1, 0))) {
         IR2_OPND dest = load_freg128_from_ir1(ir1_get_opnd(pir1, 0));
         if (!imm) {
@@ -1525,9 +1524,7 @@ bool translate_vinserti128(IR1_INST * pir1) {
         ir1_opnd_is_imm(ir1_get_opnd(pir1, 3)));
     uint8 imm = ir1_opnd_uimm(ir1_get_opnd(pir1, 3)) & 0x1;
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(ir1_get_opnd(pir1, 0)));
-    IR2_OPND src1 = imm ?
-        ra_alloc_xmm(ir1_opnd_base_reg_num(ir1_get_opnd(pir1, 1))) :
-        load_freg256_from_ir1(ir1_get_opnd(pir1, 1));
+    IR2_OPND src1 = load_avx_source(pir1, 1);
     IR2_OPND src2 = load_freg128_from_ir1(ir1_get_opnd(pir1, 2));
     bool dest_is_src1 = ir1_opnd_base_reg_num(ir1_get_opnd(pir1, 0)) ==
                         ir1_opnd_base_reg_num(ir1_get_opnd(pir1, 1));
@@ -2008,13 +2005,11 @@ bool translate_vpandn(IR1_INST * pir1) {
     }
 
     IR1_OPND * opnd0 = ir1_get_opnd(pir1, 0);
-    IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
-    IR1_OPND * opnd2 = ir1_get_opnd(pir1, 2);
-    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(opnd1)) ||
-        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
+    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(ir1_get_opnd(pir1, 1))) ||
+        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(ir1_get_opnd(pir1, 1))));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-    IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+    IR2_OPND src1 = load_avx_source(pir1, 1);
+    IR2_OPND src2 = load_avx_source(pir1, 2);
 
     if (ir1_opnd_is_ymm(opnd0)) {
         la_xvandn_v(dest, src1, src2);
@@ -2038,8 +2033,8 @@ bool translate_vpblendd(IR1_INST * pir1) {
     lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(opnd1)) ||
         (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-    IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+    IR2_OPND src1 = load_avx_source(pir1, 1);
+    IR2_OPND src2 = load_avx_source(pir1, 2);
     uint8_t imm = ir1_opnd_uimm(opnd3);
 
     if (ir1_opnd_is_xmm(opnd0)) {
@@ -2103,7 +2098,7 @@ bool translate_vpblendvb(IR1_INST * pir1) {
     IR1_OPND * opnd0 = ir1_get_opnd(pir1, 0);
     IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
     IR1_OPND * opnd2 = ir1_get_opnd(pir1, 2);
-    IR1_OPND * opnd3 = ir1_get_opnd(pir1, 3);
+
     lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(opnd1)) ||
         (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
     IR2_OPND dest, src1, src2, src3;
@@ -2111,7 +2106,7 @@ bool translate_vpblendvb(IR1_INST * pir1) {
     dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
     src1 = load_freg256_from_ir1(opnd1);
     src2 = load_freg256_from_ir1(opnd2);
-    src3 = load_freg256_from_ir1(opnd3);
+    src3 = load_avx_source(pir1, 3);
     la_xvslti_b(temp, src3, 0);
     la_xvbitsel_v(dest, src1, src2, temp);
     if (ir1_opnd_is_xmm(opnd0)) {
@@ -2133,8 +2128,8 @@ bool translate_vpblendw(IR1_INST * pir1) {
     lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(opnd1)) ||
         (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-    IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+    IR2_OPND src1 = load_avx_source(pir1, 1);
+    IR2_OPND src2 = load_avx_source(pir1, 2);
     uint8_t imm = ir1_opnd_uimm(opnd3);
     if (imm == 0xff) {
         la_xvand_v(dest, src2, src2);
@@ -2220,20 +2215,23 @@ bool translate_vperm2i128(IR1_INST * pir1) {
 
     lsassert(ir1_opnd_num(pir1) == 4);
     IR1_OPND * opnd0 = ir1_get_opnd(pir1, 0);
-    IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
     IR1_OPND * opnd2 = ir1_get_opnd(pir1, 2);
     IR1_OPND * opnd3 = ir1_get_opnd(pir1, 3);
-    lsassert((ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
+    lsassert(ir1_opnd_is_ymm(opnd0) &&
+             ir1_opnd_is_ymm(ir1_get_opnd(pir1, 1)));
     lsassert(ir1_opnd_is_imm(opnd3));
-    IR2_OPND dest = load_freg256_from_ir1(opnd0);
     uint8 imm = ir1_opnd_uimm(opnd3) & 0xff;
     bool zero_l = (imm >> 3) & 0x1, zero_h = (imm >> 7) & 0x1;
+    /* The all-zero memory form needs a separate fault-semantics fix. */
+    IR2_OPND dest = zero_l && zero_h && ir1_opnd_is_mem(opnd2) ?
+        load_freg256_from_ir1(opnd0) :
+        ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
     if (zero_l && zero_h) {
         la_xvandi_b(dest, dest, 0);
         return true;
     }
-    IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-    IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+    IR2_OPND src1 = load_avx_source(pir1, 1);
+    IR2_OPND src2 = load_avx_source(pir1, 2);
     IR2_OPND result = dest;
 
     if (ir2_opnd_cmp(&src1, &src2) && (imm & 0xbb) == 0) {
@@ -2280,7 +2278,7 @@ bool translate_vpermq(IR1_INST * pir1) {
     lsassert(ir1_opnd_is_ymm(ir1_get_opnd(pir1, 0)) &&
         ir1_opnd_is_imm(ir1_get_opnd(pir1, 2)));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(ir1_get_opnd(pir1, 0)));
-    IR2_OPND src = load_freg256_from_ir1(ir1_get_opnd(pir1, 1));
+    IR2_OPND src = load_avx_source(pir1, 1);
     uint8 imm = ir1_opnd_uimm(ir1_get_opnd(pir1, 2)) & 0xff;
     la_xvpermi_d(dest, src, imm);
     return true;
@@ -2545,15 +2543,13 @@ bool translate_vpsubx(IR1_INST * pir1) {
     }
 
     IR1_OPND * opnd0 = ir1_get_opnd(pir1, 0);
-    IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
-    IR1_OPND * opnd2 = ir1_get_opnd(pir1, 2);
-    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(opnd1)) ||
-        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
+    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(ir1_get_opnd(pir1, 1))) ||
+        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(ir1_get_opnd(pir1, 1))));
     IR2_INST * ( * tr_inst)(IR2_OPND, IR2_OPND, IR2_OPND);
     IR1_OPCODE op = ir1_opcode(pir1);
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-    IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+    IR2_OPND src1 = load_avx_source(pir1, 1);
+    IR2_OPND src2 = load_avx_source(pir1, 2);
     switch (op) {
         case dt_X86_INS_VPSUBB:
             tr_inst = la_xvsub_b;
@@ -2726,13 +2722,11 @@ bool translate_vpxor(IR1_INST * pir1) {
     }
 
     IR1_OPND * opnd0 = ir1_get_opnd(pir1, 0);
-    IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
-    IR1_OPND * opnd2 = ir1_get_opnd(pir1, 2);
-    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(opnd1)) ||
-        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
+    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(ir1_get_opnd(pir1, 1))) ||
+        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(ir1_get_opnd(pir1, 1))));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-    IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+    IR2_OPND src1 = load_avx_source(pir1, 1);
+    IR2_OPND src2 = load_avx_source(pir1, 2);
     la_xvxor_v(dest, src1, src2);
     if (ir1_opnd_is_xmm(opnd0)) {
         set_high128_xreg_to_zero(dest);
@@ -4440,11 +4434,10 @@ bool translate_vpermpx(IR1_INST * pir1) {
     }
 
     IR1_OPND * opnd0 = ir1_get_opnd(pir1, 0);
-    IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
     IR1_OPND * opnd2 = ir1_get_opnd(pir1, 2);
 
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src1 = load_freg256_from_ir1(opnd1);
+    IR2_OPND src1 = load_avx_source(pir1, 1);
     IR2_OPND src2;
     uint8_t imm;
     IR1_OPCODE op = ir1_opcode(pir1);
@@ -4455,7 +4448,7 @@ bool translate_vpermpx(IR1_INST * pir1) {
             break;
 
         case dt_X86_INS_VPERMPS:
-            src2 = load_freg256_from_ir1(opnd2);
+            src2 = load_avx_source(pir1, 2);
             la_xvperm_w(dest, src2, src1);
             break;
         default:
@@ -4615,8 +4608,8 @@ bool translate_vpalignr(IR1_INST * pir1) {
         }
     } else {
         IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-        IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-        IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+        IR2_OPND src1 = load_avx_source(pir1, 1);
+        IR2_OPND src2 = load_avx_source(pir1, 2);
 
         /* fast path */
         if (imm >= 32) {
@@ -5058,13 +5051,11 @@ bool translate_vdpps(IR1_INST *pir1)
     }
 
     IR1_OPND *opnd0 = ir1_get_opnd(pir1, 0);
-    IR1_OPND *opnd1 = ir1_get_opnd(pir1, 1);
-    IR1_OPND *opnd2 = ir1_get_opnd(pir1, 2);
     IR1_OPND *opnd3 = ir1_get_opnd(pir1, 3);
     lsassert(ir1_opnd_is_xmm(opnd0) || ir1_opnd_is_ymm(opnd0));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-    IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+    IR2_OPND src1 = load_avx_source(pir1, 1);
+    IR2_OPND src2 = load_avx_source(pir1, 2);
     IR2_OPND temp1 = ra_alloc_ftemp();
     IR2_OPND temp2 = ra_alloc_ftemp();
     uint8_t imm = ir1_opnd_uimm(opnd3);
@@ -5264,13 +5255,11 @@ bool translate_vpsadbw(IR1_INST *pir1)
     }
 
     IR1_OPND *opnd0 = ir1_get_opnd(pir1, 0);
-    IR1_OPND *opnd1 = ir1_get_opnd(pir1, 1);
-    IR1_OPND *opnd2 = ir1_get_opnd(pir1, 2);
-    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(opnd1)) ||
-        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
+    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(ir1_get_opnd(pir1, 1))) ||
+        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(ir1_get_opnd(pir1, 1))));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-    IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+    IR2_OPND src1 = load_avx_source(pir1, 1);
+    IR2_OPND src2 = load_avx_source(pir1, 2);
     la_xvabsd_bu(dest, src1, src2);
     la_xvhaddw_hu_bu(dest, dest, dest);
     la_xvhaddw_wu_hu(dest, dest, dest);
@@ -6377,8 +6366,8 @@ bool translate_vpsrlvd(IR1_INST * pir1) {
         set_high128_xreg_to_zero(dest);
     } else if (ir1_opnd_is_ymm(opnd0)) {
         IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-        IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-        IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+        IR2_OPND src1 = load_avx_source(pir1, 1);
+        IR2_OPND src2 = load_avx_source(pir1, 2);
         IR2_OPND temp = ra_alloc_ftemp();
 
         la_xvslei_wu(temp, src2, 31);
@@ -6410,8 +6399,8 @@ bool translate_vpsrlvq(IR1_INST * pir1) {
         set_high128_xreg_to_zero(dest);
     } else if (ir1_opnd_is_ymm(opnd0)) {
         IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-        IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-        IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+        IR2_OPND src1 = load_avx_source(pir1, 1);
+        IR2_OPND src2 = load_avx_source(pir1, 2);
         IR2_OPND temp = ra_alloc_ftemp();
 
         la_xvldi(temp,0b0110000111111);

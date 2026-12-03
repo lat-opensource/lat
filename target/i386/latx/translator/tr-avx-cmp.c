@@ -108,13 +108,11 @@ bool translate_vpcmpeqx(IR1_INST * pir1) {
     }
 
     IR1_OPND * opnd0 = ir1_get_opnd(pir1, 0);
-    IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
-    IR1_OPND * opnd2 = ir1_get_opnd(pir1, 2);
-    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(opnd1)) ||
-        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
+    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(ir1_get_opnd(pir1, 1))) ||
+        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(ir1_get_opnd(pir1, 1))));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-    IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+    IR2_OPND src1 = load_avx_source(pir1, 1);
+    IR2_OPND src2 = load_avx_source(pir1, 2);
     IR1_OPCODE op = ir1_opcode(pir1);
     IR2_INST * ( * tr_inst)(IR2_OPND, IR2_OPND, IR2_OPND);
     switch (op) {
@@ -147,13 +145,11 @@ bool translate_vpcmpgtx(IR1_INST * pir1) {
     }
 
     IR1_OPND * opnd0 = ir1_get_opnd(pir1, 0);
-    IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
-    IR1_OPND * opnd2 = ir1_get_opnd(pir1, 2);
-    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(opnd1)) ||
-        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(opnd1)));
+    lsassert((ir1_opnd_is_xmm(opnd0) && ir1_opnd_is_xmm(ir1_get_opnd(pir1, 1))) ||
+        (ir1_opnd_is_ymm(opnd0) && ir1_opnd_is_ymm(ir1_get_opnd(pir1, 1))));
     IR2_OPND dest = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0));
-    IR2_OPND src1 = load_freg256_from_ir1(opnd1);
-    IR2_OPND src2 = load_freg256_from_ir1(opnd2);
+    IR2_OPND src1 = load_avx_source(pir1, 1);
+    IR2_OPND src2 = load_avx_source(pir1, 2);
     IR1_OPCODE op = ir1_opcode(pir1);
     IR2_INST * ( * tr_inst)(IR2_OPND, IR2_OPND, IR2_OPND);
     switch (op) {
