@@ -263,6 +263,60 @@ bool lat_pe_image_data_offset_v2(const LatPeImageV2 *image, uint64_t rva,
     return false;
 }
 
+bool lat_pe_highlow_begin_v2(LatPeHighlowCursorV2 *cursor,
+                             const LatPeImageV2 *image,
+                             const uint8_t *bytes, size_t size)
+{
+    if (!cursor || !image || image->machine != LAT_PE_MACHINE_I386 ||
+        !bytes || size < 8 || size != image->relocation_size) {
+        return false;
+    }
+    *cursor = (LatPeHighlowCursorV2) {
+        .bytes = bytes,
+        .size = size,
+        .image_size = image->image_size,
+    };
+    return true;
+}
+
+int lat_pe_highlow_next_v2(LatPeHighlowCursorV2 *cursor, uint32_t *rva)
+{
+    while (cursor->offset < cursor->size) {
+        if (cursor->offset == cursor->block_end) {
+            if (cursor->size - cursor->offset < 8) {
+                return -1;
+            }
+            const uint8_t *block = cursor->bytes + cursor->offset;
+            uint32_t page = le32(block);
+            uint32_t size = le32(block + 4);
+            if ((page & 0xfff) || size < 8 || (size & 3) ||
+                size > cursor->size - cursor->offset) {
+                return -1;
+            }
+            cursor->page_rva = page;
+            cursor->block_end = cursor->offset + size;
+            cursor->offset += 8;
+            continue;
+        }
+        uint16_t entry = le16(cursor->bytes + cursor->offset);
+        unsigned int type = entry >> 12;
+        cursor->offset += 2;
+        if (!type) {
+            continue;
+        }
+        uint64_t target = (uint64_t)cursor->page_rva + (entry & 0xfff);
+        uint64_t end = target + sizeof(uint32_t);
+        if (type != 3 || target < cursor->previous_end ||
+            end > cursor->image_size) {
+            return -1;
+        }
+        cursor->previous_end = end;
+        *rva = target;
+        return 1;
+    }
+    return 0;
+}
+
 bool lat_pe_runtime_jump_v2(const uint8_t *bytes, size_t size,
                             uint64_t *target)
 {

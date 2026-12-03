@@ -35,6 +35,48 @@ static void store(int fd, const uint8_t *data, size_t size)
     assert(pwrite(fd, data, size, 0) == (ssize_t)size);
 }
 
+static void highlow_relocations(void)
+{
+    uint8_t table[24] = {0};
+    LatPeImageV2 image = {
+        .machine = LAT_PE_MACHINE_I386,
+        .image_size = 0x4000,
+        .relocation_size = sizeof(table),
+    };
+    LatPeHighlowCursorV2 cursor;
+    uint32_t rva;
+    write32(table, 0x1000);
+    write32(table + 4, 12);
+    write16(table + 8, 0x3fff);
+    write32(table + 12, 0x2000);
+    write32(table + 16, 12);
+    write16(table + 20, 0x3003);
+    assert(lat_pe_highlow_begin_v2(&cursor, &image, table, sizeof(table)));
+    assert(lat_pe_highlow_next_v2(&cursor, &rva) == 1 && rva == 0x1fff);
+    assert(lat_pe_highlow_next_v2(&cursor, &rva) == 1 && rva == 0x2003);
+    assert(!lat_pe_highlow_next_v2(&cursor, &rva));
+
+    assert(!lat_pe_highlow_begin_v2(&cursor, &image, table, sizeof(table) - 1));
+    image.machine = LAT_PE_MACHINE_AMD64;
+    assert(!lat_pe_highlow_begin_v2(&cursor, &image, table, sizeof(table)));
+    image.machine = LAT_PE_MACHINE_I386;
+    write16(table + 20, 0x3002);
+    assert(lat_pe_highlow_begin_v2(&cursor, &image, table, sizeof(table)));
+    assert(lat_pe_highlow_next_v2(&cursor, &rva) == 1);
+    assert(lat_pe_highlow_next_v2(&cursor, &rva) == -1);
+    write16(table + 8, 0xa020);
+    assert(lat_pe_highlow_begin_v2(&cursor, &image, table, sizeof(table)));
+    assert(lat_pe_highlow_next_v2(&cursor, &rva) == -1);
+    write16(table + 8, 0x3ffe);
+    write32(table, 0x3000);
+    assert(lat_pe_highlow_begin_v2(&cursor, &image, table, sizeof(table)));
+    assert(lat_pe_highlow_next_v2(&cursor, &rva) == -1);
+    write32(table, 0x1000);
+    write32(table + 4, 28);
+    assert(lat_pe_highlow_begin_v2(&cursor, &image, table, sizeof(table)));
+    assert(lat_pe_highlow_next_v2(&cursor, &rva) == -1);
+}
+
 static void image_parser(int fd, uint8_t data[FIXTURE_SIZE])
 {
     LatPeImageV2 memory, file;
@@ -133,10 +175,22 @@ static void image_parser_pe32(int fd)
     assert(lat_guest_pe_tracker_lookup_v2(tracker, 0x402020, &source));
     assert(source.machine == LAT_PE_MACHINE_I386 && source.rva == 0x2020);
     lat_guest_pe_tracker_free_v2(tracker);
+    assert(!lat_guest_pe_inspect_image_v2(fd, 0x410000, 0x5000, &mapped, &st,
+                                          NULL, 0));
+    assert(mapped.guest_base == 0x410000 && mapped.preferred_base == 0x400000);
+    assert(!lat_guest_pe_inspect_mapping_v2(fd, 0x412000, 0x200, 0x400,
+                                            &mapped, &st, NULL, 0));
+    assert(mapped.guest_base == 0x410000 && mapped.exec_ranges[0].begin == 0x412000);
+    assert(lat_guest_pe_inspect_image_v2(fd, 0xffffc000, 0x5000, &mapped, &st,
+                                         NULL, 0) == -1);
+    assert(lat_guest_pe_inspect_mapping_v2(fd, UINT64_C(0x100002000), 0x200,
+                                           0x400, &mapped, &st, NULL, 0) == -1);
+    write32(optional + DIRECTORIES + 5 * 8 + 4, 0);
+    store(fd, data, sizeof(data));
     assert(lat_guest_pe_inspect_image_v2(fd, 0x410000, 0x5000, &mapped, &st,
                                          NULL, 0) == -1);
-    assert(lat_guest_pe_inspect_mapping_v2(fd, 0x412000, 0x200, 0x400,
-                                           &mapped, &st, NULL, 0) == -1);
+    write32(optional + DIRECTORIES + 5 * 8 + 4, 12);
+    store(fd, data, sizeof(data));
     assert(lat_pe_image_exec_offset_v2(&image, 0x2020, &offset, &available));
     assert(offset == 0x420 && available == 0x160);
     assert(!lat_pe_image_exec_offset_v2(&image, 0x3000, NULL, NULL));
@@ -477,6 +531,7 @@ static void tracker_overlapping_replacements(void)
 
 int main(void)
 {
+    highlow_relocations();
     uint8_t data[FIXTURE_SIZE];
     int fd = temporary_fd();
     build_pe_fixture(data);

@@ -123,6 +123,13 @@ static int consider_image_range(uint64_t file_offset, uint64_t mapping_size,
     return 1;
 }
 
+static bool pe32_mapped_base_valid(const LatPeImageV2 *image, uint64_t base)
+{
+    return base < (UINT64_C(1) << 32) &&
+           image->image_size <= (UINT64_C(1) << 32) - base &&
+           (base == image->preferred_base || image->relocation_size);
+}
+
 int lat_guest_pe_inspect_mapping_v2(int fd, uint64_t guest_start,
                                     uint64_t mapping_size, uint64_t file_offset,
                                     LatGuestPeInfoV2 *info, struct stat *file_stat,
@@ -172,8 +179,8 @@ int lat_guest_pe_inspect_mapping_v2(int fd, uint64_t guest_start,
         return invalid(error, error_size, "mapping is outside PE image data");
     }
     if (image.machine == LAT_PE_MACHINE_I386 &&
-        output.guest_base != image.preferred_base) {
-        return invalid(error, error_size, "PE32 mapping is not at its preferred base");
+        !pe32_mapped_base_valid(&image, output.guest_base)) {
+        return invalid(error, error_size, "invalid PE32 mapped base");
     }
     for (uint16_t i = 0; i < image.section_count; i++) {
         const LatPeSectionV2 *section = &image.sections[i];
@@ -223,8 +230,9 @@ int lat_guest_pe_inspect_image_v2(int fd, uint64_t guest_base,
     if (mapping_size < image.image_size) {
         return invalid(error, error_size, "mapped PE image is truncated");
     }
-    if (image.machine == LAT_PE_MACHINE_I386 && guest_base != image.preferred_base) {
-        return invalid(error, error_size, "PE32 image is not at its preferred base");
+    if (image.machine == LAT_PE_MACHINE_I386 &&
+        !pe32_mapped_base_valid(&image, guest_base)) {
+        return invalid(error, error_size, "invalid PE32 mapped base");
     }
     LatGuestPeInfoV2 output = {
         .nt_offset = image.nt_offset,

@@ -3815,9 +3815,8 @@ static bool mapped_pe_header_matches(const LatGuestPeInfoV2 *info)
     uint8_t dos[64], nt[84];
     bool pe32 = info->machine == LAT_PE_MACHINE_I386;
 
-    /* The section-to-file mapping gives a candidate base. Confirm a live
-     * image at that base, not a raw section mapped at an unrelated address.
-     * Do not compare ImageBase: Wine can rewrite it during relocation.
+    /* Confirm a live image, not a raw section at an unrelated address.
+     * Wine can rewrite ImageBase to the actual load address.
      */
     return read_mapped_guest_bytes(info->guest_base, dos, sizeof(dos)) &&
            !memcmp(dos, "MZ", 2) && ldl_le_p(dos + 0x3c) == info->nt_offset &&
@@ -3825,7 +3824,8 @@ static bool mapped_pe_header_matches(const LatGuestPeInfoV2 *info)
                                    sizeof(nt)) &&
            !memcmp(nt, "PE\0\0", 4) && lduw_le_p(nt + 4) == info->machine &&
            lduw_le_p(nt + 24) == (pe32 ? 0x10b : 0x20b) &&
-           (!pe32 || ldl_le_p(nt + 52) == info->preferred_base) &&
+           (!pe32 || ldl_le_p(nt + 52) == info->preferred_base ||
+                     ldl_le_p(nt + 52) == info->guest_base) &&
            ldl_le_p(nt + 40) == info->entry_rva &&
            ldl_le_p(nt + 80) == info->image_size;
 }
@@ -3885,6 +3885,13 @@ static void note_pe_image(int fd, uint64_t guest_start,
         lat_guest_pe_inspect_mapping_v2(fd, guest_start, mapping_size,
                                        file_offset, &info, &file_stat,
                                        error, sizeof(error));
+    if (!inspected && !image_view && info.machine == LAT_PE_MACHINE_I386 &&
+        info.guest_base != info.preferred_base) {
+        /* Wine may still be applying fixups. Promote the header when this
+         * image is first used and the full executable view can be checked.
+         */
+        return;
+    }
     if (!inspected && !mapped_pe_header_matches(&info)) {
         atomic_fetch_add_explicit(&pe_source_header_rejects, 1,
                                   memory_order_relaxed);
@@ -3989,6 +3996,8 @@ static void note_pe_image(int fd, uint64_t guest_start,
                 }
             }
             if (covers_exec &&
+                (info.machine != LAT_PE_MACHINE_I386 ||
+                 info.guest_base == info.preferred_base) &&
                 !getenv("LATX_AOT_V2_DISABLE_PE_LOAD")) {
                 register_pe_source_with_pipeline(
                     source, thread_cpu ? thread_cpu->tcg_cflags : 0, &pipeline);
@@ -4032,16 +4041,16 @@ static void note_pe32_header(int fd, uint64_t base, uint64_t size)
     }
     LatPeImageV2 image;
     if (lat_pe_image_read_x86_fd_v2(fd, &image, NULL, 0) ||
-        image.machine != LAT_PE_MACHINE_I386 || image.preferred_base != base ||
+        image.machine != LAT_PE_MACHINE_I386 ||
         size < image.header_size) {
         return;
     }
-    bool copied_code = false;
+    bool needs_promotion = image.preferred_base != base;
     for (uint16_t i = 0; i < image.section_count; i++) {
         const LatPeSectionV2 *section = &image.sections[i];
         if (lat_pe_section_exec_size_v2(section) &&
             ((section->rva ^ section->raw_offset) & ~TARGET_PAGE_MASK)) {
-            copied_code = true;
+            needs_promotion = true;
             break;
         }
     }
@@ -4049,7 +4058,7 @@ static void note_pe32_header(int fd, uint64_t base, uint64_t size)
         .guest_start = base, .mapping_size = image.image_size,
         .header_end = base + size, .image_view = true,
     };
-    if (!copied_code || lat_guest_pe_inspect_image_v2(fd, base, image.image_size,
+    if (!needs_promotion || lat_guest_pe_inspect_image_v2(fd, base, image.image_size,
             &candidate.info, &candidate.file_stat, NULL, 0) ||
         !mapped_pe_header_matches(&candidate.info)) {
         return;
@@ -4083,12 +4092,23 @@ static void promote_pe32_header(uint64_t pc)
             const LatGuestPeRangeV2 *range = &source->info.exec_ranges[i];
             contains |= pc >= range->begin && pc < range->end;
         }
-        if (contains && mapped_pe_bytes_match(source)) {
-            *link = source->next;
+        if (!contains) {
+            link = &source->next;
+            continue;
+        }
+        bool matches = mapped_pe_bytes_match(source);
+        if (!matches && source->info.guest_base == source->info.preferred_base) {
+            link = &source->next;
+            continue;
+        }
+        *link = source->next;
+        if (matches) {
             ready = source;
             break;
         }
-        link = &source->next;
+        /* A rejected rebased view stays JIT-only until a new header map. */
+        close(source->fd);
+        g_free(source);
     }
     atomic_store_explicit(&pe32_headers_pending, pe32_header_mappings != NULL,
                           memory_order_release);
@@ -5725,6 +5745,52 @@ static bool apply_pe_base_relocations(const LatAotV2PeSourceMapping *source,
     return true;
 }
 
+typedef struct LatPeHighlowCheck {
+    LatPeHighlowCursorV2 cursor;
+    uint32_t next_rva;
+    int state;
+} LatPeHighlowCheck;
+
+static bool match_pe32_relocated_chunk(int fd, const LatPeImageV2 *image,
+                                      LatPeHighlowCheck *check, uint32_t delta,
+                                      uint64_t rva, size_t count,
+                                      const uint8_t *file, const uint8_t *live,
+                                      uint8_t *expected)
+{
+    const uint64_t end = rva + count;
+    while (check->state > 0 && (uint64_t)check->next_rva + 4 <= rva) {
+        check->state = lat_pe_highlow_next_v2(&check->cursor, &check->next_rva);
+    }
+    if (check->state <= 0 || check->next_rva >= end) {
+        return check->state >= 0 && !memcmp(file, live, count);
+    }
+    memcpy(expected, file, count);
+    while (check->state > 0 && check->next_rva < end) {
+        uint64_t start = check->next_rva;
+        uint64_t fixup_end = start + sizeof(uint32_t);
+        if (start >= rva && fixup_end <= end) {
+            size_t offset = start - rva;
+            stl_le_p(expected + offset, ldl_le_p(file + offset) + delta);
+        } else {
+            uint8_t raw[sizeof(uint32_t)];
+            uint64_t offset;
+            if (!lat_pe_image_data_offset_v2(image, start, sizeof(raw), &offset) ||
+                pread(fd, raw, sizeof(raw), offset) != sizeof(raw)) {
+                return false;
+            }
+            stl_le_p(raw, ldl_le_p(raw) + delta);
+            uint64_t first = MAX(rva, start);
+            uint64_t last = MIN(end, fixup_end);
+            memcpy(expected + (first - rva), raw + (first - start), last - first);
+        }
+        if (fixup_end > end) {
+            break;
+        }
+        check->state = lat_pe_highlow_next_v2(&check->cursor, &check->next_rva);
+    }
+    return check->state >= 0 && !memcmp(expected, live, count);
+}
+
 static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source)
 {
     uint8_t file_bytes[16 * 1024], guest_bytes[16 * 1024];
@@ -5732,6 +5798,10 @@ static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source)
     const LatGuestPeInfoV2 *info = &source->info;
     LatPeImageV2 image;
     bool image_loaded = false;
+    bool rebased_pe32 = info->machine == LAT_PE_MACHINE_I386 &&
+                        info->guest_base != info->preferred_base;
+    g_autofree uint8_t *relocations = NULL;
+    LatPeHighlowCheck highlow = {0};
 
     assert(have_mmap_lock());
     if (!pe_file_unchanged(source)) {
@@ -5746,7 +5816,7 @@ static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source)
         }
         return false;
     }
-    if (source->image_view) {
+    if (source->image_view || rebased_pe32) {
         if (lat_pe_image_read_x86_fd_v2(source->fd, &image, NULL, 0)) {
             if (getenv("LATX_AOT_V2_TRACE_PE_REGISTER")) {
                 fprintf(stderr,
@@ -5756,9 +5826,26 @@ static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source)
         }
         image_loaded = true;
     }
+    if (rebased_pe32) {
+        uint64_t offset;
+        if (image.relocation_size < 8 ||
+            !lat_pe_image_data_offset_v2(&image, image.relocation_rva,
+                                         image.relocation_size, &offset) ||
+            !(relocations = g_try_malloc(image.relocation_size)) ||
+            pread(source->fd, relocations, image.relocation_size, offset) !=
+                image.relocation_size ||
+            !lat_pe_highlow_begin_v2(&highlow.cursor, &image, relocations,
+                                     image.relocation_size)) {
+            return false;
+        }
+        highlow.state = lat_pe_highlow_next_v2(&highlow.cursor, &highlow.next_rva);
+    }
     for (uint16_t i = 0; i < info->exec_range_count; i++) {
         uint64_t begin = info->exec_ranges[i].begin;
         uint64_t end = info->exec_ranges[i].end;
+        if (rebased_pe32 && i && begin < info->exec_ranges[i - 1].end) {
+            return false;
+        }
         if (begin < source->guest_start ||
             end > source->guest_start + source->mapping_size) {
             if (getenv("LATX_AOT_V2_TRACE_PE_REGISTER")) {
@@ -5811,6 +5898,22 @@ static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source)
                     (ssize_t)count ||
                 !read_mapped_guest_bytes(guest, guest_bytes, count)) {
                 return false;
+            }
+            if (rebased_pe32) {
+                if (!match_pe32_relocated_chunk(source->fd, &image, &highlow,
+                        info->guest_base - info->preferred_base,
+                        guest - info->guest_base, count,
+                        file_bytes, guest_bytes, expected_bytes)) {
+                    if (getenv("LATX_AOT_V2_TRACE_PE_REGISTER")) {
+                        fprintf(stderr, "latx: PE mapping validation failed "
+                            "reason=pe32-relocated-bytes pid=%d rva=0x%llx\n",
+                            getpid(), (unsigned long long)(guest - info->guest_base));
+                    }
+                    return false;
+                }
+                guest += count;
+                file_cursor += count;
+                continue;
             }
             if (!memcmp(file_bytes, guest_bytes, count)) {
                 guest += count;
@@ -5885,7 +5988,10 @@ static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source)
             file_cursor += count;
         }
     }
-    return pe_file_unchanged(source);
+    while (highlow.state > 0) {
+        highlow.state = lat_pe_highlow_next_v2(&highlow.cursor, &highlow.next_rva);
+    }
+    return highlow.state >= 0 && pe_file_unchanged(source);
 }
 
 static gint compare_guest_ranges(gconstpointer left, gconstpointer right)
@@ -5995,6 +6101,10 @@ static int retry_register_pe_source_for_pc(uint64_t guest_pc, uint32_t cflags)
             }
         }
         if (!contains_pc) {
+            continue;
+        }
+        if (source->info.machine == LAT_PE_MACHINE_I386 &&
+            source->info.guest_base != source->info.preferred_base) {
             continue;
         }
         /* A missing TB should remain a cheap JIT fallback. Mapping changes

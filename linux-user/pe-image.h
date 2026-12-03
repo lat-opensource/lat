@@ -37,6 +37,16 @@ typedef struct LatPeImageV2 {
     LatPeSectionV2 sections[LAT_PE_MAX_SECTIONS];
 } LatPeImageV2;
 
+typedef struct LatPeHighlowCursorV2 {
+    const uint8_t *bytes;
+    size_t size;
+    size_t offset;
+    size_t block_end;
+    uint32_t page_rva;
+    uint32_t image_size;
+    uint32_t previous_end;
+} LatPeHighlowCursorV2;
+
 static inline uint32_t lat_pe_section_exec_size_v2(const LatPeSectionV2 *section)
 {
     if (!(section->characteristics & LAT_PE_SECTION_EXECUTE)) return 0;
@@ -60,6 +70,14 @@ bool lat_pe_image_exec_offset_v2(const LatPeImageV2 *image, uint64_t rva,
                                  uint64_t *offset, size_t *available);
 bool lat_pe_image_data_offset_v2(const LatPeImageV2 *image, uint64_t rva,
                                  size_t size, uint64_t *offset);
+/* First-stage PE32 support accepts only ordered, non-overlapping HIGHLOW
+ * fixups and ABSOLUTE padding. The caller supplies the raw directory bytes.
+ */
+bool lat_pe_highlow_begin_v2(LatPeHighlowCursorV2 *cursor,
+                             const LatPeImageV2 *image,
+                             const uint8_t *bytes, size_t size);
+/* 1: next fixup; 0: end; -1: malformed or unsupported directory. */
+int lat_pe_highlow_next_v2(LatPeHighlowCursorV2 *cursor, uint32_t *rva);
 /* Decode the fixed Wine/Chrome movabs-jump hotpatch form. */
 bool lat_pe_runtime_jump_v2(const uint8_t *bytes, size_t size,
                             uint64_t *target);
