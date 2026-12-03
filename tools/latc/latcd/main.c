@@ -2140,9 +2140,13 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
         environment[environment_count++] = "LATC_SHARD_SCHEDULE=ordered";
     } else if (shard_schedule == LATCD_SHARDS_OVERLAP) {
         environment[environment_count++] = "LATC_SHARD_SCHEDULE=overlap";
-        if (config->flush_only && prepared_plan && single_static_requests &&
-            !g_strcmp0(getenv("LATCD_OFFLINE_SHARD_WORKER_PREFETCH"), "1")) {
-            environment[environment_count++] = "LATC_SHARD_WORKER_PREFETCH=1";
+        if (config->flush_only && prepared_plan && single_static_requests) {
+            if (!g_strcmp0(getenv("LATCD_OFFLINE_SHARD_WORKER_PREFETCH"), "1")) {
+                environment[environment_count++] = "LATC_SHARD_WORKER_PREFETCH=1";
+            }
+            if (!g_strcmp0(getenv("LATCD_OFFLINE_STAGE1_OVERLAP"), "1")) {
+                environment[environment_count++] = "LATC_OFFLINE_STAGE1_OVERLAP=1";
+            }
         }
     }
     if (plan_environment) environment[environment_count++] = plan_environment;

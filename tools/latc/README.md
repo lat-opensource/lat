@@ -1132,6 +1132,12 @@ link object rather than taking the shared memory slot. Set
 memory-backed shard to fill free translation permits before export starts.
 It preserves the four-worker budget and existing ordered export gate.
 
+Set `LATCD_OFFLINE_STAGE1_OVERLAP=1` on the daemon to prepare and verify
+the sealed Stage1 guest while validating an existing offline plan for a
+job with a reserved shard-export slot. Shard translation waits for both
+checks. If either preparation or plan reuse fails, the compiler retains
+the serial path. The option is off by default.
+
 With `LATX_AOT_V2_REPORT=1`, the runner also reports `AOT v2 coverage`
 snapshots. For a complete process tree, take the last `sequence` for each
 `(pid, image)`, not the sum of all lines. A failed `exec` leaves the same

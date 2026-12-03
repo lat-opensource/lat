@@ -2,6 +2,7 @@
 """Exercise product split parsing and recursive compilation failure handling."""
 
 from file_digest import file_hash
+import json
 import os
 from pathlib import Path
 import struct
@@ -60,12 +61,27 @@ def main():
 
         fake = work / 'latc'
         fake.write_text(r'''#!/usr/bin/env python3
-import json, os, pathlib, struct, subprocess, sys
+import json, os, pathlib, shutil, struct, subprocess, sys, time
 a = sys.argv
 command = a[1]
-with open(os.environ['CALLS'], 'a') as log:
+calls = pathlib.Path(os.environ['CALLS'])
+stage_mode = os.environ.get('STAGE1_TEST')
+if stage_mode:
+    state = pathlib.Path(os.environ['STAGE1_STATE'])
+    started = state / 'started'
+    checked = state / 'checked'
+
+with calls.open('a') as log:
     log.write(command + '\n')
 if command == 'plan-tbset':
+    if stage_mode == 'rejected':
+        assert not list(pathlib.Path(os.environ['TMPDIR']).glob('latc-native.*/sealed.sock'))
+        try:
+            os.kill(int(started.read_text()), 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError('replanning before the Stage1 supervisor exited')
     directory = pathlib.Path(a[4])
     directory.mkdir()
     data = pathlib.Path(a[3]).read_bytes()
@@ -78,8 +94,18 @@ if command == 'plan-tbset':
     else:
         (directory/'required-00000000.tbset').write_bytes(data)
     sys.exit(0)
-elif command == 'list-tbplan':
-    for path in sorted(pathlib.Path(a[3]).glob('*.tbset')):
+elif command in ('list-tbplan', 'list-offline-tbplan'):
+    if stage_mode:
+        if command == 'list-offline-tbplan' and stage_mode not in ('disabled', 'build-failed'):
+            deadline = time.monotonic() + 5
+            while not started.exists():
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+            if stage_mode == 'rejected':
+                sys.exit(1)
+        checked.touch()
+    directory = pathlib.Path(a[4] if command == 'list-offline-tbplan' else a[3])
+    for path in sorted(directory.glob('*.tbset')):
         print('exact ' + path.name)
     sys.exit(0)
 elif command == 'split-tbset':
@@ -100,6 +126,16 @@ elif command == 'missing-module-tbset':
 if command == 'emit-static-tbset':
     pathlib.Path(a[4]).write_bytes(pathlib.Path(os.environ['INPUT']).read_bytes())
 elif command == 'compile':
+    out = pathlib.Path(a[a.index('-o') + 1])
+    if stage_mode:
+        n = calls.read_text().splitlines().count('compile')
+        assert not out.exists()
+        if stage_mode == 'build-failed' and n == 1:
+            out.write_text('partial')
+            sys.exit(1)
+        shutil.copyfile(os.environ['STAGE1_STUB'], out)
+        out.chmod(0o700)
+        sys.exit(0)
     if os.environ.get('EXPECT_EXACT_STATIC'):
         assert os.environ['LATC_TBSET_SELECTION'] == 'exact-static'
         assert os.environ['LATC_NATIVE_STATIC_CHECK'] == '1'
@@ -123,7 +159,6 @@ elif command == 'compile':
     code += 'status=' + str(failure) + ' or (75 if len(keys)>2 else 0)\n'
     code += 'p=pathlib.Path(os.environ["LATC_NATIVE_IMAGE_OUT"])\n'
     code += 'p.write_text(json.dumps(keys))\nsys.exit(status)\n'
-    out = pathlib.Path(a[a.index('-o') + 1])
     out.write_text(code)
     out.chmod(0o700)
 elif command == 'merge-native':
@@ -152,7 +187,6 @@ else:
             if mode == 'multi-plan': run_env['MULTI_PLAN'] = '1'
             paired = mode.startswith('paired-')
             if paired:
-                import json
                 covered = [key[0] for key in keys if mode == 'paired-empty' or
                            key[0] != keys[4][0]]
                 base = work/'base.native'
@@ -184,7 +218,6 @@ else:
             calls = (work / 'calls').read_text().splitlines()
             if mode in ('success', 'deferred', 'static', 'exact-static', 'multi-plan',
                         'paired-mixed', 'paired-empty'):
-                import json
                 assert result.returncode == 0, result.stderr
                 assert json.loads(output.read_text()) == [key[0] for key in keys]
                 assert calls.count('inspect-native') == (0 if mode == 'deferred' else 1)
@@ -214,6 +247,69 @@ else:
                     assert calls == ['compile'], calls
             assert not list(work.glob('latc-native.*'))
             assert not list(work.glob('latc-aot.*'))
+
+        stub = work / 'sealed-stub'
+        stub.write_text(r'''#!/usr/bin/env python3
+import os, pathlib, signal, sys, time
+state = pathlib.Path(os.environ['STAGE1_STATE'])
+socket = pathlib.Path(sys.argv[2]) / 'sealed.sock'
+count = pathlib.Path(os.environ['CALLS']).read_text().splitlines().count('compile')
+pid = int(sys.argv[3])
+if sys.argv[1] == '--latc-sealed-stage1-supervise':
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    with socket.open('x') as stream:
+        stream.write(str(os.getpid()))
+    pending = state / 'started.tmp'
+    pending.write_text(str(os.getpid()))
+    pending.replace(state / 'started')
+    if os.environ['STAGE1_TEST'] == 'seal-failed' and count == 1:
+        sys.exit(1)
+    while True:
+        time.sleep(.02)
+assert sys.argv[1] == '--latc-sealed-stage1-request'
+assert (state / 'checked').exists(), 'Stage1 requested before plan validation'
+if len(sys.argv) > 4 and sys.argv[4] == 'ready' and os.environ['STAGE1_TEST'] == 'seal-failed':
+    sys.exit(1)
+deadline = time.monotonic() + 5
+while not socket.exists() or socket.read_text() != str(pid):
+    assert time.monotonic() < deadline
+    time.sleep(.01)
+if len(sys.argv) == 4:
+    os.kill(pid, signal.SIGTERM)
+elif sys.argv[4] == 'emit-module-sources':
+    pathlib.Path(sys.argv[6]).mkdir()
+elif sys.argv[4] != 'ready':
+    assert sys.argv[4] == 'compile-shards'
+''')
+        prepared = work / 'prepared'
+        prepared.mkdir()
+        (prepared / 'required-00000000.tbset').write_bytes(source.read_bytes())
+        config = work / 'effective.bin'
+        config.touch()
+        for mode in ('verified', 'build-failed', 'seal-failed', 'rejected', 'disabled'):
+            state = work / mode
+            state.mkdir()
+            (work / 'calls').write_text('')
+            run_env = dict(env, STAGE1_TEST=mode, STAGE1_STATE=str(state),
+                           STAGE1_STUB=str(stub), LATC_DIRECT_PACK_SOURCES=str(state / 'packed'),
+                           LATC_TRUSTED_SOURCE_SHA256=digest.hex(),
+                           LATC_OFFLINE_PREPARED_PLAN=str(prepared),
+                           LATC_SINGLE_GEN_CONFIG_VERIFY=str(config),
+                           LATC_SINGLE_GEN_STATIC_REQUESTS='1', LATC_WRITE_PLAN_CFG='1',
+                           LATC_SHARD_SCHEDULE='overlap', LATC_AOT_THREADS='4',
+                           LATC_OFFLINE_STAGE1_OVERLAP='0' if mode == 'disabled' else '1')
+            result = subprocess.run([script, '--module', fake, work / 'runner',
+                                     guest, output, source], env=run_env,
+                                    capture_output=True, timeout=15)
+            assert result.returncode == 0, result.stderr
+            assert (state / 'packed').is_dir()
+            marker = b'sealed Stage1 overlapped offline plan validation'
+            assert (marker in result.stderr) == (mode == 'verified')
+            calls = (work / 'calls').read_text().splitlines()
+            retries = mode in ('build-failed', 'seal-failed', 'rejected')
+            assert calls.count('compile') == (2 if retries else 1), calls
+            assert ('plan-tbset' in calls) == (mode == 'rejected')
+            assert not list(work.glob('latc-native.*'))
     print('test-native-batching: PASS')
 
 

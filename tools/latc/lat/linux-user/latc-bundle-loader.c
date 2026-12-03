@@ -1418,7 +1418,9 @@ static int sealed_supervise(int *argc, char **argv, pid_t owner)
                 fields[count++] = cursor;
                 cursor = next + 1;
             }
-            if (cursor == end && count >= 3) {
+            if (cursor == end && count == 1 && !strcmp(fields[0], "ready")) {
+                status = EXIT_SUCCESS;
+            } else if (cursor == end && count >= 3) {
                 if (count == 3 && !strcmp(fields[0], "compile-shards") &&
                     (!strcmp(fields[2], "direct") || !strcmp(fields[2], "serial")) &&
                     g_strcmp0(getenv("LATC_STAGE1_PRIVATE_NATIVE"), "1") == 0 &&
@@ -1494,7 +1496,8 @@ int latc_bundle_sealed_dispatch(int *argc, char **argv)
     if (!supervise && strcmp(argv[1], "--latc-sealed-stage1-request")) {
         return -1;
     }
-    if (*argc != 4 && (supervise || *argc < 7 || *argc > 9)) {
+    bool readiness = !supervise && *argc == 5 && !strcmp(argv[4], "ready");
+    if (*argc != 4 && !readiness && (supervise || *argc < 7 || *argc > 9)) {
         return EXIT_FAILURE;
     }
     char *end;

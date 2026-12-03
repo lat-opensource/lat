@@ -59,14 +59,25 @@ case "$output" in
 esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/latc-native.XXXXXX")
 sealed_pid=
+validator_pid=
 private_guest=0
 direct_pack=0
-cleanup()
+cancel_supervisor()
 {
     if [ -n "$sealed_pid" ]; then
         kill "$sealed_pid" 2>/dev/null || :
         wait "$sealed_pid" || :
+        sealed_pid=
+        rm -f -- "$work/sealed.sock"
     fi
+}
+cleanup()
+{
+    if [ -n "$validator_pid" ]; then
+        kill "$validator_pid" 2>/dev/null || :
+        wait "$validator_pid" || :
+    fi
+    cancel_supervisor
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -211,11 +222,50 @@ if [ "$planned" -eq 1 ]; then
     esac
     if [ -n "${LATC_OFFLINE_PREPARED_PLAN:-}" ] && [ "$static_tbset" -eq 0 ] &&
        [ "${LATC_SINGLE_GEN_STATIC_REQUESTS:-0}" = 1 ] &&
-       [ "${LATC_WRITE_PLAN_CFG:-0}" = 1 ] &&
-       "$latc" list-offline-tbplan "$guest" "$tbset" "$LATC_OFFLINE_PREPARED_PLAN" \
-           "$plan_config" >"$work/parts"; then
+       [ "${LATC_WRITE_PLAN_CFG:-0}" = 1 ]; then
+        if [ "${LATC_OFFLINE_STAGE1_OVERLAP:-0}" = 1 ] &&
+           [ "${LATC_SHARD_SCHEDULE:-}" = overlap ] &&
+           [ "${LATC_REUSE_STAGE1_BUNDLE:-1}" = 1 ] &&
+           [ "${LATC_STAGE1_CFG_MODE:-ranges}" = ranges ] &&
+           [ "${LATC_EXPERIMENT_SEALED_STAGE1:-1}" = 1 ] &&
+           [ -n "${LATC_TRUSTED_SOURCE_SHA256:-}" ] &&
+           [ -n "${LATC_SINGLE_GEN_CONFIG_VERIFY:-}" ] &&
+           [ -n "${LATC_DIRECT_PACK_SOURCES:-}" ] &&
+           [ -z "${LATC_NATIVE_BASE_MODULE:-}" ]; then
+            # No shard starts until both the full plan and sealed guest are verified.
+            (
+                exec "$latc" list-offline-tbplan "$guest" "$tbset" \
+                    "$LATC_OFFLINE_PREPARED_PLAN" "$plan_config"
+            ) >"$work/parts" &
+            validator_pid=$!
+            shared_stage1=$work/stage1.la64
+            if "$latc" compile "$guest" -o "$shared_stage1" --runner "$runner" \
+                    --ranges-only >/dev/null; then
+                LATC_STAGE1_PRIVATE_NATIVE=1 LATC_STAGE1_PACK_COMPILER="$latc" \
+                    LATC_STAGE1_PACK_GUEST="$guest" LATC_STAGE1_PACK_TBSET="$tbset" \
+                    LATC_STAGE1_PACK_PLAN="$LATC_OFFLINE_PREPARED_PLAN" \
+                    "$shared_stage1" --latc-sealed-stage1-supervise "$work" "$$" \
+                    </dev/null >/dev/null &
+                sealed_pid=$!
+            else
+                rm -f -- "$shared_stage1"
+            fi
+            if wait "$validator_pid"; then plan_prepared=1; fi
+            validator_pid=
+            if [ "$plan_prepared" -eq 0 ] || { [ -n "$sealed_pid" ] &&
+                 ! "$shared_stage1" --latc-sealed-stage1-request "$work" "$sealed_pid" ready >/dev/null; }; then
+                cancel_supervisor
+                rm -f -- "$shared_stage1"
+            elif [ -n "$sealed_pid" ]; then
+                echo "latc: sealed Stage1 overlapped offline plan validation source=$timing_source" >&2
+            fi
+        elif "$latc" list-offline-tbplan "$guest" "$tbset" "$LATC_OFFLINE_PREPARED_PLAN" \
+                "$plan_config" >"$work/parts"; then
+            plan_prepared=1
+        fi
+    fi
+    if [ "$plan_prepared" -eq 1 ]; then
         : >"$plan.prepared"
-        plan_prepared=1
         plan=$LATC_OFFLINE_PREPARED_PLAN
         echo "latc: using offline plan source=$timing_source" >&2
     else
@@ -246,8 +296,10 @@ if [ "$planned" -eq 1 ]; then
             if [ "$timing" -eq 1 ]; then
                 echo "latc: shared Stage1 source=$timing_source mode=${LATC_STAGE1_CFG_MODE:-ranges} pid=$$" >&2
             fi
-            "$latc" compile "$guest" -o "$shared_stage1" --runner "$runner" \
-                "$@" >/dev/null
+            if [ -z "$sealed_pid" ]; then
+                "$latc" compile "$guest" -o "$shared_stage1" --runner "$runner" \
+                    "$@" >/dev/null
+            fi
             report_timing stage1_bundle
             export LATC_SHARED_STAGE1_BUNDLE=$shared_stage1
             if [ "${LATC_EXPERIMENT_SEALED_STAGE1:-1}" = 1 ] &&
@@ -267,10 +319,12 @@ if [ "$planned" -eq 1 ]; then
                         export LATC_STAGE1_PACK_PLAN="$plan"
                     fi
                 fi
-                LATC_STAGE1_PRIVATE_NATIVE=$private_guest \
-                    "$shared_stage1" --latc-sealed-stage1-supervise "$work" "$$" \
-                    </dev/null >/dev/null &
-                sealed_pid=$!
+                if [ -z "$sealed_pid" ]; then
+                    LATC_STAGE1_PRIVATE_NATIVE=$private_guest \
+                        "$shared_stage1" --latc-sealed-stage1-supervise "$work" "$$" \
+                        </dev/null >/dev/null &
+                    sealed_pid=$!
+                fi
             fi
             ;;
         *)
