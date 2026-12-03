@@ -623,6 +623,17 @@ get_sigframe(struct target_sigaction *ka, CPUX86State *env, size_t fxsave_offset
     }
 }
 
+static void prepare_signal_handler_flags(CPUX86State *env)
+{
+    /*
+     * Linux enters signal handlers with DF and TF clear.  The interrupted
+     * values remain in the signal frame for sigreturn.  Keep QEMU's internal
+     * sign representation of DF in sync with the guest-visible EFLAGS bit.
+     */
+    env->eflags &= ~(TF_MASK | DF_MASK);
+    env->df = 1;
+}
+
 #ifndef TARGET_X86_64
 static void install_sigtramp(void *tramp)
 {
@@ -681,7 +692,7 @@ void setup_frame(int sig, struct target_sigaction *ka,
     cpu_x86_load_seg(env, R_ES, __USER_DS);
     cpu_x86_load_seg(env, R_SS, __USER_DS);
     cpu_x86_load_seg(env, R_CS, __USER_CS);
-    env->eflags &= ~TF_MASK;
+    prepare_signal_handler_flags(env);
 
     unlock_user_struct(frame, frame_addr, 1);
 
@@ -784,7 +795,7 @@ void setup_rt_frame(int sig, struct target_sigaction *ka,
 #endif
 
     cpu_x86_load_seg(env, R_CS, __USER_CS);
-    env->eflags &= ~TF_MASK;
+    prepare_signal_handler_flags(env);
 
     unlock_user_struct(frame, frame_addr, 1);
 
