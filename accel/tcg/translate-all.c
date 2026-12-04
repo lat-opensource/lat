@@ -2440,7 +2440,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         return existing_tb;
     }
 #ifdef CONFIG_LATX
-    latc_bundle_note_tb_generated(tb->pc, tb_cflags(tb));
+    latc_bundle_note_tb_generated(tb->pc, tb_cflags(tb), tb->size);
 #endif
 #ifdef CONFIG_LATX_AOT
     aot_mark_dynamic_tb(tb);

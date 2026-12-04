@@ -11,6 +11,9 @@
 #include "lsenv.h"
 #include "translate.h"
 #include "larchintrin.h"
+#if defined(CONFIG_LATX_AOT) && defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64)
+#include "latc-bundle-loader.h"
+#endif
 
 int have_scq(void)
 {
@@ -150,9 +153,18 @@ void load_ireg_from_guest_addr(IR2_OPND opnd2, uint64 value)
 
     int32 hi32 = value >> 32;
     int32 lo32 = value & 0xffffffff;
+    bool wide_slot = hi32 || (lo32 & 0x80000000);
+#if defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64)
+    /* Large PE32 modules can require a third level of guest-address slots. */
+    const TranslationBlock *tb = lsenv->tr_data->curr_tb;
+    if (latc_bundle_pe_source_fd() >= 0 &&
+        !(tb->flags & HF_CS64_MASK)) {
+        wide_slot = true;
+    }
+#endif
     la_lu12i_w(opnd2, lo32 >> 12);
     la_ori(opnd2, opnd2, lo32 & 0xfff);
-    if (hi32 || (lo32 & 0x80000000)) {
+    if (wide_slot) {
         la_lu32i_d(opnd2, hi32 & 0xfffff);
     }
     return;

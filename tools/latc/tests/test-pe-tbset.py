@@ -15,6 +15,9 @@ from tb_key_set import CODE64, HEADER, MAGIC, PARALLEL, RECORD, VERSION
 
 ENTRY = 0x1010
 PE32_REBASE_SAFE = 1 << 10
+# LatNativeImageHeaderV2 and LatNativeRelocationV1 on the native little-endian ABI.
+NATIVE_RELOCATION_FIELDS = struct.Struct("<QqIIIII4xQQII")
+NATIVE_GUEST_ADDRESS = 3
 
 
 def fixture(pe32):
@@ -95,10 +98,14 @@ def test(latc, work, pe32):
     run(cmd, "invalid PE section bounds", env=env)
 
 
-def test_worker(latc, runner, wine, work, pe32, fixup=None):
+def test_worker(latc, runner, wine, work, pe32, fixup=None, direct_call=False):
     pe, keys, native, config = (work / name for name in
                                 ("test.exe", "keys", "native", "effective"))
     base, source = fixture(pe32)
+    if direct_call:
+        # A normal call to RVA 0x1020 materializes RVA 0x1015 as its return PC.
+        source[0x410:0x417] = b"\xe8\x0b\x00\x00\x00\x90\xc3"
+        source[0x420] = 0xc3
     if fixup is not None:
         struct.pack_into("<II", source, 0x98 + 96 + 5 * 8, 0x2000, 12)
         struct.pack_into("<IIHH", source, 0x600, 0x1000, 12,
@@ -117,7 +124,16 @@ def test_worker(latc, runner, wine, work, pe32, fixup=None):
     info = json.loads(run([latc, "inspect-native", "--json", native]))
     assert info["preferred_guest_base"] == base and info["guest_entry"] == base + ENTRY
     assert info["guest_size"] == len(source) and info["tbs"] == 1
-    assert info["pc_maps"] == (3 if pe32 else 2), info
+    if direct_call:
+        data = native.read_bytes()
+        offset, count = struct.unpack_from("<QQ", data, 88)
+        relocations = NATIVE_RELOCATION_FIELDS.iter_unpack(
+            data[offset:offset + count * NATIVE_RELOCATION_FIELDS.size])
+        slots = [words for _, target, kind, _, words, *_ in relocations
+                 if kind == NATIVE_GUEST_ADDRESS and target == base + ENTRY + 5]
+        assert slots == [3], slots
+    else:
+        assert info["pc_maps"] == (3 if pe32 else 2), info
 
     module = work / "module.so"
     run([scripts / "link-aot-v2-module.sh", latc, native,
@@ -156,4 +172,7 @@ if __name__ == "__main__":
                 work = Path(directory) / f"i386-fixup-{fixup:x}"
                 work.mkdir()
                 test_worker(latc, runner, wine, work, True, fixup)
+            work = Path(directory) / "i386-call-return"
+            work.mkdir()
+            test_worker(latc, runner, wine, work, True, direct_call=True)
     print("test-pe-tbset: PASS")

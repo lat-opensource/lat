@@ -2394,7 +2394,8 @@ bool latc_aot_v2_is_file_pc(target_ulong guest_pc)
     return module_stats_for_pc(guest_pc) || pe_source_for_pc(guest_pc, NULL);
 }
 
-void latc_aot_v2_trace_jit_generated(target_ulong guest_pc, uint32_t cflags)
+void latc_aot_v2_trace_jit_generated(target_ulong guest_pc, uint32_t cflags,
+                                   uint32_t guest_size)
 {
     if (!cached_trace_jit_generated) {
         return;
@@ -2428,12 +2429,12 @@ void latc_aot_v2_trace_jit_generated(target_ulong guest_pc, uint32_t cflags)
     char line[256];
     int len = snprintf(line, sizeof(line),
                        "latx: AOT v2 JIT generated pid=%d pc=0x%llx "
-                       "flags=0x%x kind=%s source=%s rva=0x%llx\n",
+                       "flags=0x%x kind=%s source=%s rva=0x%llx guest_size=%u\n",
                        getpid(), (unsigned long long)guest_pc,
                        (thread_cpu && !(((CPUX86State *)thread_cpu->env_ptr)->hflags &
                            HF_CS64_MASK)) ? LAT_AOT_TB_PARALLEL :
                            aot_v2_semantic_flags(cflags), kind, source,
-                       (unsigned long long)rva);
+                       (unsigned long long)rva, guest_size);
     assert(len > 0 && len < sizeof(line));
     ssize_t written = write(STDERR_FILENO, line, len);
     (void)written;

@@ -132,10 +132,12 @@ void latc_aot_v2_note_jit_key(target_ulong guest_pc, uint32_t cflags)
     (void)cflags;
 }
 
-void latc_aot_v2_trace_jit_generated(target_ulong guest_pc, uint32_t cflags)
+void latc_aot_v2_trace_jit_generated(target_ulong guest_pc, uint32_t cflags,
+                                   uint32_t guest_size)
 {
     (void)guest_pc;
     (void)cflags;
+    (void)guest_size;
 }
 
 void latc_aot_v2_key_scope_enter(CPUState *cpu, uint32_t cflags, bool atomic_step)

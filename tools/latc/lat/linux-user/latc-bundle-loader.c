@@ -283,9 +283,10 @@ void latc_bundle_note_tb_attempt(uint64_t guest_pc, uint32_t cflags)
     write_stats();
 }
 
-void latc_bundle_note_tb_generated(uint64_t guest_pc, uint32_t cflags)
+void latc_bundle_note_tb_generated(uint64_t guest_pc, uint32_t cflags,
+                                  uint32_t guest_size)
 {
-    latc_aot_v2_trace_jit_generated(guest_pc, cflags);
+    latc_aot_v2_trace_jit_generated(guest_pc, cflags, guest_size);
     /* Read-only warm runs cannot submit keys from the generated TB. */
     if (lat_aot_read_only() && !generated_tb_diagnostics &&
         !strict_aot && !strict_program_aot && !strict_file_aot &&
