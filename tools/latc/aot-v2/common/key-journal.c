@@ -3,6 +3,7 @@
 #endif
 
 #include "lat-key-journal.h"
+#include "lat-aot-v2.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -589,27 +590,40 @@ uint64_t lat_key_bitmap_size(uint64_t span)
 }
 
 static bool valid_bitmap_fd(int fd, uint64_t span,
-                           const LatKeyJournalIdentity *identity)
+                           const LatKeyJournalIdentity *identity,
+                           uint32_t *flags)
 {
     uint64_t size = lat_key_bitmap_size(span);
     struct stat st;
     JournalHeader header;
-    return size && valid_identity(identity) && !fstat(fd, &st) &&
+    bool valid = size && valid_identity(identity) && !fstat(fd, &st) &&
         S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
         (st.st_mode & 0777) == 0600 && st.st_nlink == 1 &&
         st.st_size == (off_t)size && full_io(fd, &header, sizeof(header), 0, false) &&
         !memcmp(header.magic, "LATKBMP", 8) && header.version == 1 &&
         header.header_size == sizeof(header) && header.slot_size == sizeof(uint64_t) &&
-        header.capacity == span && !header.flags &&
+        header.capacity == span && (!header.flags || header.flags == LAT_AOT_TB_PARALLEL) &&
         !nonzero(header.reserved, sizeof(header.reserved)) &&
         !memcmp(&header.identity, identity, sizeof(*identity));
+    if (valid && flags) {
+        *flags = header.flags ? header.flags : LAT_AOT_TB_PARALLEL | LAT_AOT_TB_CODE64;
+    }
+    return valid;
 }
 
 int lat_key_bitmap_create_at(int directory_fd, const char *name, uint64_t span,
     const LatKeyJournalIdentity *identity, char *error, size_t error_size)
 {
+    return lat_key_bitmap_create_mode_at(directory_fd, name, span, identity,
+        LAT_AOT_TB_PARALLEL | LAT_AOT_TB_CODE64, error, error_size);
+}
+
+int lat_key_bitmap_create_mode_at(int directory_fd, const char *name, uint64_t span,
+    const LatKeyJournalIdentity *identity, uint32_t flags, char *error, size_t error_size)
+{
     uint64_t size = lat_key_bitmap_size(span);
-    if (!size || !valid_identity(identity) || !valid_name(name) ||
+    if ((flags != LAT_AOT_TB_PARALLEL && flags != (LAT_AOT_TB_PARALLEL | LAT_AOT_TB_CODE64)) ||
+        !size || !valid_identity(identity) || !valid_name(name) ||
         !private_directory(directory_fd)) {
         return fail(EINVAL, error, error_size, "invalid bitmap arguments");
     }
@@ -619,6 +633,7 @@ int lat_key_bitmap_create_at(int directory_fd, const char *name, uint64_t span,
     int allocation = posix_fallocate(fd, 0, size);
     JournalHeader header = {
         .magic = "LATKBMP", .version = 1, .header_size = sizeof(header),
+        .flags = flags == LAT_AOT_TB_PARALLEL ? flags : 0,
         .capacity = span, .slot_size = sizeof(uint64_t), .identity = *identity,
     };
     if (allocation || fchmod(fd, 0600) ||
@@ -641,7 +656,7 @@ int lat_key_bitmap_open_at(int directory_fd, const char *name, uint64_t span,
     int fd = openat(directory_fd, name, (writable ? O_RDWR : O_RDONLY) |
                     O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return fail(errno, error, error_size, "cannot open journal bitmap");
-    if (!valid_bitmap_fd(fd, span, identity)) {
+    if (!valid_bitmap_fd(fd, span, identity, NULL)) {
         close(fd);
         return fail(EINVAL, error, error_size, "invalid journal bitmap format/owner/identity");
     }
@@ -657,8 +672,9 @@ int lat_key_bitmap_map(int fd, uint64_t span, const LatKeyJournalIdentity *ident
     LatKeyBitmap *bitmap, char *error, size_t error_size)
 {
     int mode = fcntl(fd, F_GETFL);
+    uint32_t flags;
     if (!bitmap || mode < 0 || (mode & O_ACCMODE) != O_RDWR ||
-        !valid_bitmap_fd(fd, span, identity)) {
+        !valid_bitmap_fd(fd, span, identity, &flags)) {
         return fail(EINVAL, error, error_size, "invalid journal bitmap mapping");
     }
     if (flock(fd, LOCK_SH | LOCK_NB)) {
@@ -669,7 +685,7 @@ int lat_key_bitmap_map(int fd, uint64_t span, const LatKeyJournalIdentity *ident
     if (mapping == MAP_FAILED) {
         return fail(errno, error, error_size, "cannot map journal bitmap");
     }
-    *bitmap = (LatKeyBitmap){ .mapping = mapping, .span = span };
+    *bitmap = (LatKeyBitmap){ .mapping = mapping, .span = span, .flags = flags };
     return 0;
 }
 
@@ -683,7 +699,8 @@ void lat_key_bitmap_close(LatKeyBitmap *bitmap)
 
 int lat_key_bitmap_commit(const LatKeyBitmap *bitmap, const LatTbKey *key)
 {
-    if (!bitmap || !bitmap->mapping || !valid_key(key) || key->guest_rva >= bitmap->span) {
+    if (!bitmap || !bitmap->mapping || !key || key->flags != bitmap->flags ||
+        key->reserved || key->guest_rva >= bitmap->span) {
         return fail(EINVAL, NULL, 0, "invalid journal bitmap commit");
     }
     uint64_t *words = (uint64_t *)((char *)bitmap->mapping + sizeof(JournalHeader));
@@ -696,7 +713,8 @@ int lat_key_bitmap_commit(const LatKeyBitmap *bitmap, const LatTbKey *key)
 static int bitmap_visit(int fd, uint64_t span, const LatKeyJournalIdentity *identity,
     LatKeyBitmapVisitor visit, void *opaque, char *error, size_t error_size)
 {
-    if (!visit || !valid_bitmap_fd(fd, span, identity)) {
+    uint32_t flags;
+    if (!visit || !valid_bitmap_fd(fd, span, identity, &flags)) {
         return fail(EINVAL, error, error_size, "invalid journal bitmap collection");
     }
     uint64_t words[512];
@@ -712,7 +730,7 @@ static int bitmap_visit(int fd, uint64_t span, const LatKeyJournalIdentity *iden
             uint64_t word = words[i];
             while (word) {
                 LatTbKey key = { .guest_rva = (first + i) * 64 + __builtin_ctzll(word),
-                                 .flags = 3 };
+                                 .flags = flags };
                 if (key.guest_rva >= span) {
                     return fail(EINVAL, error, error_size, "journal bitmap has out-of-range bits");
                 }
@@ -722,7 +740,8 @@ static int bitmap_visit(int fd, uint64_t span, const LatKeyJournalIdentity *iden
         }
         first += count;
     }
-    if (!valid_bitmap_fd(fd, span, identity)) {
+    uint32_t final_flags;
+    if (!valid_bitmap_fd(fd, span, identity, &final_flags) || final_flags != flags) {
         return fail(EIO, error, error_size, "journal bitmap changed during collection");
     }
     return 0;

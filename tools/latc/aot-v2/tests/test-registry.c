@@ -31,8 +31,52 @@ static void *lookup_unchanged_instance(void *opaque)
     return NULL;
 }
 
+static bool test_pe32_rebase_gate(void)
+{
+    static const uint8_t text[8];
+    static const uint8_t rebase[] = { 0, 1 };
+    static const LatAotTbV2 tbs[] = {
+        { 0x10, 0, 4, LAT_AOT_TB_PARALLEL },
+        { 0x20, 4, 4, LAT_AOT_TB_PARALLEL },
+    };
+    static const LatAotModuleV2 descriptor = {
+        .module_flags = LAT_AOT_MODULE_PE32 | LAT_AOT_MODULE_PE32_PARTIAL_REBASE,
+        .text_begin = text, .text_end = text + sizeof(text),
+        .tb_begin = tbs, .tb_end = tbs + 2,
+    };
+    static const LatAotLoadedModuleV2 module = {
+        .descriptor = &descriptor, .pe32_rebase_tbs = rebase,
+    };
+    LatAotModuleInstanceV2 preferred = {
+        .module = &module, .guest_load_bias = 0x400000,
+        .guest_begin = 0x400000, .guest_end = 0x401000,
+    };
+    LatAotModuleInstanceV2 rebased = {
+        .module = &module, .guest_load_bias = 0x800000, .pe32_rebased = true,
+        .guest_begin = 0x800000, .guest_end = 0x801000,
+    };
+    LatAotRegistryV2 registry;
+    if (lat_aot_v2_registry_init(&registry)) return false;
+    bool ok = !lat_aot_v2_registry_register(&registry, &preferred) &&
+        !lat_aot_v2_registry_register(&registry, &rebased);
+    const uint64_t pcs[] = { 0x400010, 0x400020, 0x800010, 0x800020 };
+    for (size_t i = 0; ok && i < sizeof(pcs) / sizeof(pcs[0]); i++) {
+        LatAotTargetV2 target;
+        bool found = !lat_aot_v2_registry_lookup(&registry, pcs[i],
+                                                 LAT_AOT_TB_PARALLEL, &target);
+        ok = found == (i != 2);
+        if (found) lat_aot_v2_registry_target_release(&target);
+    }
+    lat_aot_v2_registry_destroy(&registry);
+    return ok;
+}
+
 int main(void)
 {
+    if (!test_pe32_rebase_gate()) {
+        fprintf(stderr, "PE32 rebase entry filter failed\n");
+        return 1;
+    }
     static const unsigned char text[32];
     static const LatAotTbV2 tbs[] = {
         { .guest_rva = 0x1000, .host_offset = 4, .host_size = 4,

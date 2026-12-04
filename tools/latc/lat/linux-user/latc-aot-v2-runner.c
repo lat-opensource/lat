@@ -68,6 +68,8 @@ typedef struct LatAotV2RuntimeModule {
 static uint8_t single_config_digest[32];
 static bool single_config_ready;
 static GBytes *single_cold_config;
+static LatTranslationConfig single_cold_live_config;
+static bool single_cold_live_config_valid;
 
 static const LatAotPeConfigV2 *prepare_pe_config(
     LatAotV2RuntimeModule *module)
@@ -93,6 +95,13 @@ void latc_aot_v2_set_single_config(const uint8_t digest[32], GBytes *encoded)
     latx_translation_config_seal_startup();
     memcpy(single_config_digest, digest, sizeof(single_config_digest));
     single_cold_config = encoded ? g_bytes_ref(encoded) : NULL;
+    if (encoded) {
+        /* The caller just captured and encoded this process's configuration. */
+        gsize size;
+        const void *bytes = g_bytes_get_data(encoded, &size);
+        single_cold_live_config_valid = !lat_translation_config_decode(
+            bytes, size, NULL, &single_cold_live_config, NULL, 0);
+    }
     single_config_ready = true;
 }
 
@@ -161,6 +170,8 @@ typedef struct LatAotV2ModuleStats {
     LatGuestElfRangeV2 key_exec_ranges[LAT_GUEST_ELF_MAX_EXEC_RANGES];
     char journal_epoch[33];
     uint64_t journal_id;
+    uint64_t pe32_image_size;
+    _Atomic bool cold_pe32_bitmap_failed;
     _Atomic(LatKeyBitmap *) key_bitmap;
     struct LatAotV2ModuleStats *next;
 } LatAotV2ModuleStats;
@@ -314,6 +325,7 @@ static int register_pe_source_locked(LatAotV2PeSourceMapping *source,
 static bool pe_source_has_active_instance_locked(
     const LatAotV2PeSourceMapping *source);
 static void sync_pe_manifest(uint64_t guest_pc, bool filter_pc);
+static void promote_pe32_header(uint64_t pc);
 static void drain_cold_pe_sources(void);
 static void drain_cold_path_marks(void);
 static bool mapped_pe_bytes_match(const LatAotV2PeSourceMapping *source);
@@ -940,6 +952,8 @@ bool latc_aot_v2_fd_is_protected(int host_fd)
 
 typedef struct LatAotV2KeyRetry {
     CPUState *cpu;
+    LatAotV2ModuleStats *pe32_stats;
+    LatTbKey pe32_key;
     target_ulong pc;
     target_ulong outer_pc;
     target_ulong resume_pc;
@@ -2234,6 +2248,7 @@ static LatAotV2ModuleStats *add_pe_module_stats(
     stats->source_fd = fcntl(source->fd, F_DUPFD_CLOEXEC, 3);
     stats->pe_image = true;
     stats->pe32 = info->machine == LAT_PE_MACHINE_I386;
+    stats->pe32_image_size = stats->pe32 ? info->image_size : 0;
     stats->key_exec_range_count = info->exec_range_count;
     for (uint16_t i = 0; i < info->exec_range_count; i++) {
         stats->key_exec_ranges[i].begin = info->exec_ranges[i].begin -
@@ -2939,6 +2954,81 @@ static void sync_lookup_pe_manifest(target_ulong guest_pc)
     }
     mmap_lock();
     sync_pe_manifest(guest_pc, true);
+    mmap_unlock();
+}
+
+static bool pe32_compat_mode(const CPUX86State *env)
+{
+    const uint32_t required = HF_LMA_MASK | HF_PE_MASK | HF_CS32_MASK | HF_SS32_MASK;
+    const uint32_t mode = required | HF_CS64_MASK | HF_VM_MASK | HF_ADDSEG_MASK;
+
+    return (env->hflags & mode) == required &&
+        !(env->segs[R_CS].base | env->segs[R_SS].base |
+          env->segs[R_DS].base | env->segs[R_ES].base);
+}
+
+typedef struct LatColdPe32Seen {
+    uint32_t pc;
+    uint64_t epoch;
+} LatColdPe32Seen;
+
+static GPrivate cold_pe32_seen = G_PRIVATE_INIT(g_free);
+static _Atomic uint64_t cold_pe32_mapping_epoch = 1;
+#define LAT_COLD_PE32_SEEN_SIZE 1024
+
+static void note_cold_pe32_dispatch(CPUState *cpu, uint64_t pc, uint32_t cflags)
+{
+    CPUX86State *env = cpu ? cpu->env_ptr : NULL;
+    const uint32_t unsupported = CF_COUNT_MASK | CF_LAST_IO | CF_MEMI_ONLY |
+                                 CF_USE_ICOUNT | CF_INVALID;
+
+    if (!env || pc > UINT32_MAX || !pe32_compat_mode(env) ||
+        !(cflags & CF_PARALLEL) || (cflags & unsupported) ||
+        !single_cold_live_config_valid) {
+        return;
+    }
+    unsigned index = (pc ^ (pc >> 12)) & (LAT_COLD_PE32_SEEN_SIZE - 1);
+    LatColdPe32Seen *seen = g_private_get(&cold_pe32_seen);
+    uint64_t epoch = atomic_load_explicit(&cold_pe32_mapping_epoch,
+                                          memory_order_acquire);
+    if (seen && seen[index].pc == pc && seen[index].epoch == epoch) {
+        return;
+    }
+    if (!latx_translation_config_matches_live(
+            env, cflags, &single_cold_live_config, true)) {
+        return;
+    }
+    mmap_lock();
+    epoch = atomic_load_explicit(&cold_pe32_mapping_epoch, memory_order_relaxed);
+    promote_pe32_header(pc);
+    LatGuestPeSourceV2 pe;
+    if (pe_source_for_pc(pc, &pe) && pe.machine == LAT_PE_MACHINE_I386) {
+        LatAotV2ModuleStats *stats = pe_stats_for_pc(pc, false);
+        if (stats && stats->pe32 && stats->source_fd >= 0) {
+            LatTbKey key = { .guest_rva = pe.rva, .flags = LAT_AOT_TB_PARALLEL };
+            LatKeyBitmap *bitmap = atomic_load_explicit(&stats->key_bitmap,
+                                                        memory_order_acquire);
+            if (bitmap) {
+                commit_bitmap_key(bitmap, &key);
+                if (!seen) {
+                    seen = g_new0(LatColdPe32Seen, LAT_COLD_PE32_SEEN_SIZE);
+                    g_private_set(&cold_pe32_seen, seen);
+                }
+                seen[index] = (LatColdPe32Seen){ .pc = pc, .epoch = epoch };
+            } else if (key_retry.scope_active && key_retry.cpu == cpu &&
+                       !key_retry.pending && !atomic_load_explicit(
+                           &stats->cold_pe32_bitmap_failed, memory_order_acquire)) {
+                /* Attach outside the CPU and mmap critical sections. */
+                mmap_unlock();
+                key_retry.pc = pc;
+                key_retry.pe32_stats = stats;
+                key_retry.pe32_key = key;
+                key_retry.pending = true;
+                cpu->exception_index = LATC_AOT_V2_KEY_RETRY;
+                cpu_loop_exit(cpu);
+            }
+        }
+    }
     mmap_unlock();
 }
 
@@ -3901,10 +3991,8 @@ static void note_pe_image(int fd, uint64_t guest_start,
         errno = ENOEXEC;
         inspected = -1;
     }
-    if (!inspected && cold_path_marks) {
-        if (info.machine != LAT_PE_MACHINE_I386) {
-            mark_cold_path(fd);
-        }
+    if (!inspected && cold_path_marks && info.machine != LAT_PE_MACHINE_I386) {
+        mark_cold_path(fd);
         return;
     }
     if (!inspected) {
@@ -3916,7 +4004,7 @@ static void note_pe_image(int fd, uint64_t guest_start,
             file_stat.st_uid == geteuid() && file_stat.st_nlink == 1 &&
             !(file_stat.st_mode & 0222) &&
             trusted_pe_digest(lat_aot_cache_path(), &file_stat, digest);
-        if (!reused && !identity_hit && info.exec_range_count &&
+        if (!cold_path_marks && !reused && !identity_hit && info.exec_range_count &&
             !getenv("LATX_AOT_V2_DISABLE_PE_LOAD")) {
             start_pe_pipeline(&file_stat, &pipeline);
         }
@@ -3997,7 +4085,7 @@ static void note_pe_image(int fd, uint64_t guest_start,
                             mapped_pe_bytes_match(source));
                 }
             }
-            if (covers_exec &&
+            if (!cold_path_marks && covers_exec &&
                 !getenv("LATX_AOT_V2_DISABLE_PE_LOAD")) {
                 register_pe_source_with_pipeline(
                     source, thread_cpu ? thread_cpu->tcg_cflags : 0, &pipeline);
@@ -4036,7 +4124,7 @@ static void note_pe_image(int fd, uint64_t guest_start,
  * original file-backed header; the copied code is not trusted until lookup. */
 static void note_pe32_header(int fd, uint64_t base, uint64_t size)
 {
-    if (cold_path_marks || !base || base > UINT32_MAX || size > UINT64_MAX - base) {
+    if (!base || base > UINT32_MAX || size > UINT64_MAX - base) {
         return;
     }
     LatPeImageV2 image;
@@ -4448,6 +4536,10 @@ bool latc_aot_v2_invalidate_range(CPUState *cpu, uint64_t guest_start,
     }
     if (reason != LATC_AOT_V2_INVALIDATE_CODE_WRITE &&
         reason != LATC_AOT_V2_INVALIDATE_PROTECTION) {
+        if (cold_path_marks && guest_start <= UINT32_MAX) {
+            atomic_fetch_add_explicit(&cold_pe32_mapping_epoch, 1,
+                                      memory_order_release);
+        }
         remove_source_mappings_locked(guest_start, guest_end);
         for (LatAotV2ModuleStats *stats = atomic_load_explicit(
                  &module_stats, memory_order_acquire); stats; stats = stats->next) {
@@ -5002,6 +5094,8 @@ static int register_module_instance(LatAotV2RuntimeModule *module,
     }
     runtime_instance->runtime_module = module;
     runtime_instance->instance.module = &module->loaded;
+    runtime_instance->instance.pe32_rebased = module->loaded.pe32_rebase_tbs &&
+        module->pe_config && load_bias != module->pe_config->preferred_base;
     runtime_instance->instance.guest_load_bias = load_bias;
     runtime_instance->instance.guest_begin = guest_begin;
     runtime_instance->instance.guest_end = guest_end;
@@ -6132,7 +6226,7 @@ static int retry_register_pe_source_for_pc(uint64_t guest_pc, uint32_t cflags)
             LatAotV2RuntimeModule *module =
                 find_runtime_module(source->info.source_sha256);
             if (module && !(module->loaded.descriptor->module_flags &
-                            LAT_AOT_MODULE_PE32_REBASE_SAFE)) {
+                            LAT_AOT_MODULE_PE32_REBASE_SAFE) && !module->loaded.pe32_rebase_tbs) {
                 continue;
             }
             /* Registration verifies the full relocated view before publishing
@@ -6442,8 +6536,9 @@ static int register_pe_source_with_pipeline(LatAotV2PeSourceMapping *source,
     if (pe32 != !!(module_flags & LAT_AOT_MODULE_PE32)) {
         return reject_pe_registration(source, "source-mode-mismatch");
     }
-    bool rebase_safe = module_flags & (pe32 ? LAT_AOT_MODULE_PE32_REBASE_SAFE :
-                                           LAT_AOT_MODULE_RELOCATABLE_GUEST);
+    bool rebase_safe = pe32 ? module->loaded.pe32_rebase_tbs ||
+        (module_flags & LAT_AOT_MODULE_PE32_REBASE_SAFE) :
+        (module_flags & LAT_AOT_MODULE_RELOCATABLE_GUEST);
     if (!rebase_safe && info->guest_base != info->preferred_base) {
         return reject_pe_registration(source, "fixed-base-mismatch");
     }
@@ -6913,8 +7008,8 @@ static void *attach_key_bitmap(void *opaque)
         build[i] = (hi << 4) | lo;
     }
     digest_bytes(build_id, 64, codegen);
-    uint64_t span = 0;
-    for (unsigned i = 0; i < stats->key_exec_range_count; i++) {
+    uint64_t span = stats->pe32_image_size;
+    for (unsigned i = 0; !stats->pe32 && i < stats->key_exec_range_count; i++) {
         span = MAX(span, stats->key_exec_ranges[i].end);
     }
     int config = sealed_config_fd("latc-bitmap-config", single_cold_config,
@@ -6925,7 +7020,7 @@ static void *attach_key_bitmap(void *opaque)
     int fd = -1;
     int result = latcd_journal_register_bitmap_source(lat_aot_cache_path(),
         stats->source_fd, stats->source_sha256, build, codegen, config, span,
-        LATCD_JOURNAL_DEFAULT_BYTES, &identity, epoch, &fd,
+        LATCD_JOURNAL_DEFAULT_BYTES, stats->pe32, &identity, epoch, &fd,
         attach->error, sizeof(attach->error));
     close(config);
     if (result) return NULL;
@@ -6935,19 +7030,22 @@ static void *attach_key_bitmap(void *opaque)
         g_strlcpy(attach->error, "cannot bind or protect journal bitmap", sizeof(attach->error));
     } else if (!lat_key_bitmap_map(fd, span, &identity, bitmap,
                                    attach->error, sizeof(attach->error))) {
-        attach->bitmap = bitmap;
+        uint32_t flags = LAT_AOT_TB_PARALLEL | (stats->pe32 ? 0 : LAT_AOT_TB_CODE64);
+        if (bitmap->flags == flags) {
+            attach->bitmap = bitmap;
+        } else {
+            lat_key_bitmap_close(bitmap);
+            g_strlcpy(attach->error, "wrong journal bitmap mode", sizeof(attach->error));
+        }
     }
     close(fd);
     if (!attach->bitmap) g_free(bitmap);
     return NULL;
 }
 
-static void service_bitmap_retry(void)
+static LatKeyBitmap *ensure_key_bitmap(LatAotV2ModuleStats *stats,
+                                       char *message, size_t size)
 {
-    LatTbKey key;
-    LatAotV2ModuleStats *stats = bitmap_candidate(key_retry.pc, key_retry.cflags, &key);
-    if (!stats) return;
-
     /* Pin the tracked source fd across the worker's private-table copy. */
     pthread_mutex_lock(&submission_lock);
     LatKeyBitmap *bitmap = atomic_load_explicit(&stats->key_bitmap, memory_order_acquire);
@@ -6967,17 +7065,33 @@ static void service_bitmap_retry(void)
         }
         if (!error) error = pthread_join(worker, NULL);
         bitmap = attach.bitmap;
-        if (error || !bitmap) {
-            char source[65];
-            digest_hex(stats->source_sha256, source);
-            fprintf(stderr, "latx: local journal attachment failed at pc=0x%llx source=%s: %s\n",
-                    (unsigned long long)key_retry.pc, source,
-                    error ? strerror(error) : attach.error);
-            _exit(125);
+        if (error) bitmap = NULL;
+        if (bitmap) {
+            atomic_store_explicit(&stats->key_bitmap, bitmap, memory_order_release);
+        } else {
+            g_strlcpy(message, error ? strerror(error) : attach.error, size);
+            if (stats->pe32) {
+                atomic_store_explicit(&stats->cold_pe32_bitmap_failed, true,
+                                      memory_order_release);
+            }
         }
-        atomic_store_explicit(&stats->key_bitmap, bitmap, memory_order_release);
     }
     pthread_mutex_unlock(&submission_lock);
+    return bitmap;
+}
+
+static void service_bitmap_retry(void)
+{
+    LatTbKey key;
+    LatAotV2ModuleStats *stats = bitmap_candidate(key_retry.pc, key_retry.cflags, &key);
+    if (!stats) return;
+    char error[256];
+    LatKeyBitmap *bitmap = ensure_key_bitmap(stats, error, sizeof(error));
+    if (!bitmap) {
+        fprintf(stderr, "latx: local journal attachment failed at pc=0x%llx: %s\n",
+                (unsigned long long)key_retry.pc, error);
+        _exit(125);
+    }
     commit_bitmap_key(bitmap, &key);
 }
 
@@ -6985,6 +7099,25 @@ bool latc_aot_v2_key_retry_service(CPUState *cpu)
 {
     if (!key_retry.pending) return false;
     g_assert(!have_mmap_lock() && !cpu->running && !cpu_in_exclusive_context(cpu));
+    if (key_retry.pe32_stats) {
+        LatAotV2ModuleStats *stats = key_retry.pe32_stats;
+        char error[256] = {0};
+        LatKeyBitmap *bitmap = ensure_key_bitmap(stats, error, sizeof(error));
+        if (bitmap) {
+            commit_bitmap_key(bitmap, &key_retry.pe32_key);
+        } else {
+            char source[65];
+            digest_hex(stats->source_sha256, source);
+            fprintf(stderr, "latx: cold PE32 journal attachment failed for %s: %s\n",
+                    source, error);
+            atomic_fetch_add_explicit(&compiler_submission_failures, 1,
+                                      memory_order_relaxed);
+        }
+        key_retry.pe32_stats = NULL;
+        key_retry.pending = false;
+        cpu->cflags_next_tb = key_retry.outer_cflags;
+        return true;
+    }
     drain_mappings();
     if (key_bitmap_enabled) {
         sync_lookup_pe_manifest(key_retry.pc);
@@ -7323,7 +7456,12 @@ bool latc_aot_v2_note_cached_miss(const LatcAotV2Target *target)
 bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
                              uint32_t cflags, LatcAotV2Target *result)
 {
-    if (cached_disable_exec || cold_path_marks ||
+    if (cold_path_marks) {
+        /* Unlike TB generation, this path does not see speculative targets. */
+        note_cold_pe32_dispatch(cpu, guest_pc, cflags);
+        return false;
+    }
+    if (cached_disable_exec ||
         !latc_aot_v2_mapping_enabled()) {
         return false;
     }
@@ -7731,11 +7869,7 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
     bool is_pe = module && module->pe_config;
     bool pe32 = module && (module->loaded.descriptor->module_flags & LAT_AOT_MODULE_PE32);
     if (pe32) {
-        const uint32_t required = HF_LMA_MASK | HF_PE_MASK | HF_CS32_MASK | HF_SS32_MASK;
-        const uint32_t mode = required | HF_CS64_MASK | HF_VM_MASK | HF_ADDSEG_MASK;
-        if (!is_pe || (env->hflags & mode) != required ||
-            (env->segs[R_CS].base | env->segs[R_SS].base |
-             env->segs[R_DS].base | env->segs[R_ES].base)) {
+        if (!is_pe || !pe32_compat_mode(env)) {
             goto reject;
         }
     } else if (!(env->hflags & HF_CS64_MASK)) {

@@ -15,6 +15,7 @@ from tb_key_set import CODE64, HEADER, MAGIC, PARALLEL, RECORD, VERSION
 
 ENTRY = 0x1010
 PE32_REBASE_SAFE = 1 << 10
+PE32_PARTIAL_REBASE = 1 << 11
 # LatNativeImageHeaderV2 and LatNativeRelocationV1 on the native little-endian ABI.
 NATIVE_RELOCATION_FIELDS = struct.Struct("<QqIIIII4xQQII")
 NATIVE_GUEST_ADDRESS = 3
@@ -98,10 +99,14 @@ def test(latc, work, pe32):
     run(cmd, "invalid PE section bounds", env=env)
 
 
-def test_worker(latc, runner, wine, work, pe32, fixup=None, direct_call=False):
+def test_worker(latc, runner, wine, work, pe32, fixup=None, direct_call=False,
+                mixed_rebase=False):
     pe, keys, native, config = (work / name for name in
                                 ("test.exe", "keys", "native", "effective"))
     base, source = fixture(pe32)
+    if mixed_rebase:
+        # The rebased entry jumps to the preferred-base-only entry.
+        source[0x420:0x422] = b"\xeb\xee"
     if direct_call:
         # A normal call to RVA 0x1020 materializes RVA 0x1015 as its return PC.
         source[0x410:0x417] = b"\xe8\x0b\x00\x00\x00\x90\xc3"
@@ -112,7 +117,13 @@ def test_worker(latc, runner, wine, work, pe32, fixup=None, direct_call=False):
                          0x3000 | (fixup & 0xfff), 0)
     pe.write_bytes(source)
     flags = PARALLEL if pe32 else CODE64 | PARALLEL
-    write_key(pe, keys, ENTRY, flags)
+    if mixed_rebase:
+        keys.write_bytes(HEADER.pack(MAGIC, VERSION, HEADER.size,
+                                     file_hash(source), 2, 0) +
+                         RECORD.pack(ENTRY, flags, 0) +
+                         RECORD.pack(0x1020, flags, 0))
+    else:
+        write_key(pe, keys, ENTRY, flags)
     env = os.environ | {"LATX_AOT": "0", "LATX_AOT_V2": "1",
                         "LATX_AOT_V2_AUTOSTART": "0"}
     run([runner, "-latc-translation-config-single", "-latc-translation-config-out",
@@ -123,7 +134,7 @@ def test_worker(latc, runner, wine, work, pe32, fixup=None, direct_call=False):
          pe, native, keys], env=env)
     info = json.loads(run([latc, "inspect-native", "--json", native]))
     assert info["preferred_guest_base"] == base and info["guest_entry"] == base + ENTRY
-    assert info["guest_size"] == len(source) and info["tbs"] == 1
+    assert info["guest_size"] == len(source) and info["tbs"] == 1 + mixed_rebase
     if direct_call:
         data = native.read_bytes()
         offset, count = struct.unpack_from("<QQ", data, 88)
@@ -132,13 +143,14 @@ def test_worker(latc, runner, wine, work, pe32, fixup=None, direct_call=False):
         slots = [words for _, target, kind, _, words, *_ in relocations
                  if kind == NATIVE_GUEST_ADDRESS and target == base + ENTRY + 5]
         assert slots == [3], slots
-    else:
+    elif not mixed_rebase:
         assert info["pc_maps"] == (3 if pe32 else 2), info
 
     module = work / "module.so"
     run([scripts / "link-aot-v2-module.sh", latc, native,
          runner.parent.parent / "lib", module], env=env)
     module_info = json.loads(run([latc, "inspect-module", "--json", module]))
+    assert bool(module_info["module_flags"] & PE32_PARTIAL_REBASE) == mixed_rebase, module_info
     assert bool(module_info["module_flags"] & PE32_REBASE_SAFE) == (
         pe32 and fixup is not None and fixup != ENTRY + 1), module_info
     run([latc, "validate-module-tbset", module, keys])
@@ -175,4 +187,7 @@ if __name__ == "__main__":
             work = Path(directory) / "i386-call-return"
             work.mkdir()
             test_worker(latc, runner, wine, work, True, direct_call=True)
+            work = Path(directory) / "i386-mixed-rebase"
+            work.mkdir()
+            test_worker(latc, runner, wine, work, True, ENTRY + 1, mixed_rebase=True)
     print("test-pe-tbset: PASS")

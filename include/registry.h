@@ -5,6 +5,7 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -19,6 +20,7 @@ typedef struct LatAotLoadedModuleV2 {
     void *dl_handle;
     int backing_fd;
     const LatAotModuleV2 *descriptor;
+    const uint8_t *pe32_rebase_tbs;
     LatAotNoteV2 note;
     /* One range proof per block of the validated immutable tables. */
     LatAotRvaBoundsV2 tb_rvas[LAT_AOT_RVA_BOUND_BLOCKS];
@@ -37,6 +39,7 @@ typedef struct LatAotModuleInstanceV2 {
     uint64_t guest_load_bias;
     uint64_t guest_begin;
     uint64_t guest_end;
+    bool pe32_rebased;
     uint32_t exec_range_count;
     LatAotGuestRangeV2 exec_ranges[LAT_AOT_V2_MAX_EXEC_RANGES];
     _Atomic uint64_t generation;

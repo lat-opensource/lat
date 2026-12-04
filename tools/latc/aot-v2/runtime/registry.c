@@ -109,7 +109,9 @@ static bool instance_find_tb(const LatAotModuleInstanceV2 *instance,
     if (left < count) {
         LatAotTbV2 tb;
         module_tb_at(module, left, &tb);
-        if (tb.guest_rva == guest_rva && tb.flags == flags) {
+        const uint8_t *rebase = instance->module->pe32_rebase_tbs;
+        if (tb.guest_rva == guest_rva && tb.flags == flags &&
+            (!instance->pe32_rebased || (rebase && rebase[left]))) {
             *result = tb;
             return true;
         }

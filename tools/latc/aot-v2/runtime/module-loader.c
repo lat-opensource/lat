@@ -480,6 +480,10 @@ LatAotModuleGuestCoverageV2 lat_aot_v2_module_check_guest_ranges(
     return LAT_AOT_GUEST_RANGES_COVERED;
 }
 
+static const void *read_only_module_object(void *handle,
+    const LatAotModuleV2 *descriptor, const char *name, size_t size,
+    size_t alignment);
+
 int lat_aot_v2_module_open_verified_tb_fd(
     int fd, const LatAotExpectedV2 *expected,
     const LatAotVerifiedTbRangeV2 *verified_tb, LatAotLoadedModuleV2 *module,
@@ -527,6 +531,26 @@ int lat_aot_v2_module_open_verified_tb_fd(
         close(fd);
         return -1;
     }
+    if (note.module_flags & LAT_AOT_MODULE_PE32_PARTIAL_REBASE) {
+        size_t entry_size = note.module_flags & LAT_AOT_MODULE_COMPACT_TB_TABLE ?
+            sizeof(LatAotTbCompactV1) : sizeof(LatAotTbV2);
+        size_t count = ((uintptr_t)descriptor->tb_end -
+                        (uintptr_t)descriptor->tb_begin) / entry_size;
+        const uint8_t *mask = read_only_module_object(handle, descriptor,
+            LAT_AOT_V2_PE32_REBASE_SYMBOL, count, 1);
+        bool any = false;
+        bool valid = mask != NULL;
+        for (size_t i = 0; valid && i < count; i++) {
+            valid = mask[i] <= 1;
+            any |= mask[i] == 1;
+        }
+        if (!valid || !any) {
+            dlclose(handle);
+            close(fd);
+            return fail(error, error_size, "invalid read-only PE32 rebase table");
+        }
+        module->pe32_rebase_tbs = mask;
+    }
     module->dl_handle = handle;
     module->backing_fd = fd;
     module->descriptor = descriptor;
@@ -542,23 +566,21 @@ int lat_aot_v2_module_open_fd(int fd, const LatAotExpectedV2 *expected,
                                                 error, error_size);
 }
 
-const LatAotPeConfigV2 *lat_aot_v2_module_pe_config(
-    const LatAotLoadedModuleV2 *module)
+static const void *read_only_module_object(void *handle,
+    const LatAotModuleV2 *descriptor, const char *name, size_t size,
+    size_t alignment)
 {
-    const LatAotPeConfigV2 *config = dlsym(module->dl_handle,
-                                          LAT_AOT_V2_PE_CONFIG_SYMBOL);
+    const void *object = dlsym(handle, name);
     Dl_info symbol_info, module_info;
     void *extra = NULL;
-    if (!config || (uintptr_t)config % _Alignof(LatAotPeConfigV2) ||
-        !dladdr1(config, &symbol_info, &extra, RTLD_DL_SYMENT) || !extra ||
-        !dladdr(module->descriptor, &module_info) ||
-        symbol_info.dli_saddr != (const void *)config ||
+    if (!object || !size || (uintptr_t)object % alignment ||
+        !dladdr1(object, &symbol_info, &extra, RTLD_DL_SYMENT) || !extra ||
+        !dladdr(descriptor, &module_info) || symbol_info.dli_saddr != object ||
         symbol_info.dli_fbase != module_info.dli_fbase) {
         return NULL;
     }
     const Elf64_Sym *symbol = extra;
-    if (ELF64_ST_TYPE(symbol->st_info) != STT_OBJECT ||
-        symbol->st_size != sizeof(*config)) {
+    if (ELF64_ST_TYPE(symbol->st_info) != STT_OBJECT || symbol->st_size != size) {
         return NULL;
     }
 
@@ -566,7 +588,7 @@ const LatAotPeConfigV2 *lat_aot_v2_module_pe_config(
     const unsigned char *base = module_info.dli_fbase;
     const Elf64_Ehdr *header = (const void *)base;
     const Elf64_Phdr *phdrs = (const void *)(base + header->e_phoff);
-    uintptr_t address = (uintptr_t)config;
+    uintptr_t address = (uintptr_t)object;
     for (size_t i = 0; i < header->e_phnum; i++) {
         const Elf64_Phdr *phdr = &phdrs[i];
         if (phdr->p_type != PT_LOAD ||
@@ -575,12 +597,19 @@ const LatAotPeConfigV2 *lat_aot_v2_module_pe_config(
             continue;
         }
         uintptr_t begin = (uintptr_t)base + phdr->p_vaddr;
-        if (address >= begin && phdr->p_filesz >= sizeof(*config) &&
-            address - begin <= phdr->p_filesz - sizeof(*config)) {
-            return config;
+        if (address >= begin && phdr->p_filesz >= size &&
+            address - begin <= phdr->p_filesz - size) {
+            return object;
         }
     }
     return NULL;
+}
+
+const LatAotPeConfigV2 *lat_aot_v2_module_pe_config(
+    const LatAotLoadedModuleV2 *module)
+{
+    return read_only_module_object(module->dl_handle, module->descriptor,
+        LAT_AOT_V2_PE_CONFIG_SYMBOL, sizeof(LatAotPeConfigV2), _Alignof(LatAotPeConfigV2));
 }
 
 int lat_aot_v2_module_open(const char *path,

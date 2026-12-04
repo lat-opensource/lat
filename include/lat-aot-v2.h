@@ -9,6 +9,7 @@
 #define LAT_AOT_V2_NOTE_NAME "LAT"
 #define LAT_AOT_V2_DESCRIPTOR_SYMBOL "lat_aot_module_v2"
 #define LAT_AOT_V2_PE_CONFIG_SYMBOL "lat_aot_pe_config_v2"
+#define LAT_AOT_V2_PE32_REBASE_SYMBOL "lat_aot_pe32_rebase_v2"
 #define LAT_AOT_V2_PE_CONFIG_MAGIC "LATPEV2"
 #define LAT_AOT_V2_PE_CONFIG_VERSION 1u
 #define LAT_AOT_V2_PE_CONFIG_CAPACITY 1024u
@@ -55,6 +56,8 @@ enum LatAotModuleFlagV2 {
     LAT_AOT_MODULE_PE32 = 1u << 9,
     /* Every emitted PE32 TB can use the instance load bias. */
     LAT_AOT_MODULE_PE32_REBASE_SAFE = 1u << 10,
+    /* Read-only byte table marking rebased entries in TB-table order. */
+    LAT_AOT_MODULE_PE32_PARTIAL_REBASE = 1u << 11,
 };
 
 #define LAT_AOT_MODULE_SYNTHETIC_FIXTURE (UINT64_C(1) << 63)

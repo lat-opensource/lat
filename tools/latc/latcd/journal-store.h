@@ -37,7 +37,7 @@ int latcd_journal_register_bitmap(const char *cache, const char *snapshot,
  */
 int latcd_journal_register_bitmap_source(const char *cache, int source_fd,
     const uint8_t source_sha[32], const uint8_t build[32], const uint8_t codegen[32],
-    int config_fd, uint64_t span, uint64_t max_bytes, LatKeyJournalIdentity *identity,
+    int config_fd, uint64_t span, uint64_t max_bytes, bool pe32, LatKeyJournalIdentity *identity,
     char stream[33], int *bitmap_fd, char *error, size_t error_size);
 int latcd_journal_prepare_root(const char *cache);
 int latcd_journal_recover(const char *cache, const uint8_t build[32],

@@ -219,8 +219,11 @@ static int validate_note(const unsigned char *file, size_t file_size,
     }
     uint64_t pe32_rebase_flags = LAT_AOT_MODULE_PE32 |
                                 LAT_AOT_MODULE_RELOCATABLE_GUEST;
-    if ((selected.module_flags & LAT_AOT_MODULE_PE32_REBASE_SAFE) &&
-        (selected.module_flags & pe32_rebase_flags) != pe32_rebase_flags) {
+    uint64_t rebase_kinds = LAT_AOT_MODULE_PE32_REBASE_SAFE |
+                           LAT_AOT_MODULE_PE32_PARTIAL_REBASE;
+    uint64_t rebase = selected.module_flags & rebase_kinds;
+    if (rebase == rebase_kinds || (rebase &&
+        (selected.module_flags & pe32_rebase_flags) != pe32_rebase_flags)) {
         return reject(error, error_size, "invalid AOT PE32 rebase flags");
     }
     if ((selected.module_flags & (LAT_AOT_MODULE_SYNTHETIC_FIXTURE |
@@ -354,6 +357,7 @@ static int validate_dynamic(const unsigned char *file, size_t file_size,
 static int validate_dynamic_symbols(const unsigned char *file,
                                     size_t file_size,
                                     const Elf64_Ehdr *header,
+                                    int partial_rebase,
                                     char *error, size_t error_size)
 {
     if (!header->e_shoff || header->e_shentsize != sizeof(Elf64_Shdr) ||
@@ -393,6 +397,7 @@ static int validate_dynamic_symbols(const unsigned char *file,
     int descriptor_exports = 0;
     int runtime_abi_imports = 0;
     int pe_config_exports = 0;
+    int rebase_exports = 0;
     for (size_t i = 1; i < count; i++) {
         unsigned bind = ELF64_ST_BIND(table[i].st_info);
         unsigned visibility = ELF64_ST_VISIBILITY(table[i].st_other);
@@ -426,6 +431,17 @@ static int validate_dynamic_symbols(const unsigned char *file,
                 return reject(error, error_size,
                               "invalid AOT PE configuration export");
             }
+        } else if (!strcmp(name, LAT_AOT_V2_PE32_REBASE_SYMBOL)) {
+            size_t section = table[i].st_shndx;
+            if (!partial_rebase || ++rebase_exports > 1 || section == SHN_UNDEF ||
+                section >= header->e_shnum ||
+                ELF64_ST_TYPE(table[i].st_info) != STT_OBJECT ||
+                !table[i].st_size || table[i].st_size > LAT_AOT_V2_TBSET_RECORD_LIMIT ||
+                (sections[section].sh_flags &
+                    (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR)) != SHF_ALLOC) {
+                return reject(error, error_size,
+                              "invalid AOT PE32 rebase export");
+            }
         } else if (table[i].st_shndx == SHN_ABS &&
                    !strcmp(name, LAT_AOT_V2_MODULE_VERSION)) {
             continue;
@@ -437,6 +453,10 @@ static int validate_dynamic_symbols(const unsigned char *file,
     if (descriptor_exports != 1 || runtime_abi_imports != 1) {
         return reject(error, error_size,
                       "AOT descriptor export or runtime import is missing");
+    }
+    if (partial_rebase && (rebase_exports != 1 || pe_config_exports != 1)) {
+        return reject(error, error_size,
+                      "AOT PE32 partial rebase metadata is missing");
     }
     return 0;
 }
@@ -599,16 +619,19 @@ int lat_aot_v2_elf_validate_memory(const void *data, size_t file_size,
             }
         }
     }
+    LatAotNoteV2 validated_note;
     if (validate_note(file, file_size, phdrs, header->e_phnum, expected,
-                      note, error, error_size) ||
+                      &validated_note, error, error_size) ||
         validate_dynamic(file, file_size, phdrs, header->e_phnum,
                          error, error_size) ||
         validate_dynamic_symbols(file, file_size, header,
+                                 !!(validated_note.module_flags & LAT_AOT_MODULE_PE32_PARTIAL_REBASE),
                                  error, error_size) ||
         validate_relocations(file, file_size, header, phdrs,
                              header->e_phnum, error, error_size)) {
         return -1;
     }
+    if (note) *note = validated_note;
     result = 0;
     return result;
 }

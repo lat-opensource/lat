@@ -51,6 +51,8 @@ typedef struct ModulePack {
     size_t tb_hash_mask;
     unsigned char *code;
     unsigned char *supported;
+    uint8_t *pe32_rebase;
+    bool partial_rebase;
     bool profiled_layout;
     bool dense_profile;
     bool compact_layout;
@@ -1034,6 +1036,13 @@ static int patch_runtime_target(uint32_t *instructions, uint32_t slots,
 static int patch_noreturn_target(uint32_t *instructions, uint32_t slots,
                                  uint64_t patch, uint64_t target);
 
+static bool crosses_pe32_rebase_boundary(const ModulePack *pack,
+                                          int owner, int target)
+{
+    return pack->pe32_rebase && owner >= 0 && target >= 0 &&
+        pack->pe32_rebase[owner] && !pack->pe32_rebase[target];
+}
+
 static void configure_local_dispatch(ModulePack *pack)
 {
     uint64_t first = UINT64_MAX, last = 0;
@@ -1261,7 +1270,8 @@ static void select_supported_tbs(ModulePack *pack)
                 target = supported_primary(pack, target);
                 pack->relocation_targets[i] = target;
             }
-            if (target >= 0 && !pack->supported[target]) {
+            bool crosses_rebase = crosses_pe32_rebase_boundary(pack, owner, target);
+            if (target >= 0 && (!pack->supported[target] || crosses_rebase)) {
                 uint64_t stub = pack->fallback_relocations[i];
                 if (!stub) {
                     stub = fallback_stub_for_relocation(pack, relocation);
@@ -1273,6 +1283,9 @@ static void select_supported_tbs(ModulePack *pack)
                     !patch_runtime_target(instructions, relocation->slots,
                                           relocation->code_offset, stub)) {
                     pack->fallback_relocations[i] = stub;
+                } else if (crosses_rebase && pack->supported[target]) {
+                    pack->pe32_rebase[owner] = 0;
+                    changed = 1;
                 } else {
                     pack->supported[owner] = 0;
                     changed = 1;
@@ -1404,10 +1417,15 @@ static void select_supported_tbs(ModulePack *pack)
             memcpy(&last_instruction,
                    pack->code + end - sizeof(last_instruction),
                    sizeof(last_instruction));
-            if (next && instruction_falls_through(last_instruction) &&
-                !pack->supported[next - pack->tbs]) {
-                pack->supported[owner_index] = 0;
-                changed = 1;
+            if (next && instruction_falls_through(last_instruction)) {
+                int target = next - pack->tbs;
+                if (!pack->supported[target]) {
+                    pack->supported[owner_index] = 0;
+                    changed = 1;
+                } else if (crosses_pe32_rebase_boundary(pack, owner_index, target)) {
+                    pack->pe32_rebase[owner_index] = 0;
+                    changed = 1;
+                }
             }
         }
         TRACE_SUPPORT("fallthrough");
@@ -1909,7 +1927,8 @@ static int patch_relocations(ModulePack *pack, char *error, size_t error_size)
                                      relocation->code_offset, target);
         } else if (relocation->kind == LAT_NATIVE_RELOC_TB_TARGET) {
             int target = pack->relocation_patch_targets[i];
-            if (target >= 0 && pack->supported[target]) {
+            if (target >= 0 && pack->supported[target] &&
+                !crosses_pe32_rebase_boundary(pack, owner, target)) {
                 result = relocation->slots == 2 ?
                     patch_tb_target_pair(
                         instructions, relocation->code_offset,
@@ -1936,7 +1955,8 @@ static int patch_relocations(ModulePack *pack, char *error, size_t error_size)
             }
         } else if (relocation->kind == LAT_NATIVE_RELOC_JRRA_TARGET) {
             int target = pack->relocation_targets[i];
-            int enabled = target >= 0 && pack->supported[target];
+            int enabled = target >= 0 && pack->supported[target] &&
+                !crosses_pe32_rebase_boundary(pack, owner, target);
             result = patch_jrra_target(
                 instructions, relocation->slots, relocation->code_offset,
                 enabled ? pack->tbs[target].code_offset : 0, enabled);
@@ -1958,6 +1978,46 @@ static void print_bytes(FILE *file, const uint8_t bytes[32])
 {
     for (size_t i = 0; i < 32; i++) {
         fprintf(file, "%s0x%02x", i ? ", " : "", bytes[i]);
+    }
+}
+
+static void prepare_pe32_rebase(ModulePack *pack, const uint8_t *pe_config)
+{
+    if (!pe_config || !(pack->header->flags & LAT_NATIVE_IMAGE_PIE) ||
+        pack->tbs[0].flags != LAT_AOT_TB_PARALLEL) {
+        return;
+    }
+    /* Multi-TB native TUs can contain internal edges not represented by
+     * a module relocation. A standalone TU has no such cross-TB entry. */
+    g_autofree uint8_t *tu_seen = g_new0(uint8_t, pack->header->tu_count);
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        if (pack->tb_primary_index[i] != (int)i) {
+            return;
+        }
+        if (pack->header->tu_count) {
+            uint32_t tu = pack->tbs[i].tu_index;
+            if (tu >= pack->header->tu_count || tu_seen[tu]) return;
+            tu_seen[tu] = 1;
+        }
+    }
+    for (uint64_t i = 0; i < pack->header->relocation_count; i++) {
+        uint32_t kind = pack->relocations[i].kind;
+        if (pack->relocation_owners[i] < 0 &&
+            (kind == LAT_NATIVE_RELOC_GUEST_ABSOLUTE ||
+             kind == LAT_NATIVE_RELOC_TB_TARGET || kind == LAT_NATIVE_RELOC_JRRA_TARGET)) {
+            return;
+        }
+    }
+    pack->pe32_rebase = g_new0(uint8_t, pack->header->tb_count);
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        pack->pe32_rebase[i] = !!(pack->tbs[i].optimization_flags &
+                                  LAT_NATIVE_TB_PE32_REBASE_SAFE);
+    }
+    for (uint64_t i = 0; i < pack->header->relocation_count; i++) {
+        int owner = pack->relocation_owners[i];
+        if (owner >= 0 && pack->relocations[i].kind == LAT_NATIVE_RELOC_GUEST_ABSOLUTE) {
+            pack->pe32_rebase[owner] = 0;
+        }
     }
 }
 
@@ -2005,6 +2065,7 @@ static int emit_metadata(const char *path, const ModulePack *pack,
     bool pe32 = pe_config && pack->tbs[0].flags == LAT_AOT_TB_PARALLEL;
     const char *pe32_flag = !pe32 ? "" : pe32_module_rebase_safe(pack) ?
         "LAT_AOT_MODULE_PE32|LAT_AOT_MODULE_PE32_REBASE_SAFE|" :
+        pack->partial_rebase ? "LAT_AOT_MODULE_PE32|LAT_AOT_MODULE_PE32_PARTIAL_REBASE|" :
         "LAT_AOT_MODULE_PE32|";
     fprintf(file,
         "#include \"lat-aot-v2.h\"\n#include <elf.h>\n"
@@ -2086,6 +2147,8 @@ static int emit_tables(const char *directory, ModulePack *pack,
     GArray *map_order = g_array_sized_new(
         FALSE, FALSE, sizeof(const LatNativePcMapV2 *),
         selected_pc_map_count(pack));
+    g_autoptr(GByteArray) rebase = pack->pe32_rebase ? g_byte_array_new() : NULL;
+    size_t rebase_count = 0;
     int result = 0;
     if (!tb_file || !map_file || !slot_file) {
         result = fail(error, error_size, "cannot create binary module tables");
@@ -2106,6 +2169,10 @@ static int emit_tables(const char *directory, ModulePack *pack,
         if (!pack->supported[i] ||
             pack->tb_primary_index[i] != (int)i) {
             continue;
+        }
+        if (rebase) {
+            g_byte_array_append(rebase, &pack->pe32_rebase[i], 1);
+            rebase_count += pack->pe32_rebase[i];
         }
         if (pack->compact_tb_table) {
             LatAotTbCompactV1 tb = {
@@ -2134,6 +2201,14 @@ static int emit_tables(const char *directory, ModulePack *pack,
                 goto out;
             }
         }
+    }
+    if (rebase_count && !pe32_module_rebase_safe(pack)) {
+        g_autofree char *path = g_build_filename(directory, "pe32-rebase.bin", NULL);
+        if (write_all(path, rebase->data, rebase->len, error, error_size)) {
+            result = -1;
+            goto out;
+        }
+        pack->partial_rebase = true;
     }
     for (uint64_t i = 0; i < pack->header->pc_map_count; i++) {
         int owner = pack->pc_map_owners[i];
@@ -2787,6 +2862,14 @@ static int emit_assembly(const char *path, const ModulePack *pack,
         "lat_aot_generated_slots_begin:\n.incbin \"guest-slots.bin\"\n"
         ".global lat_aot_generated_slots_end\n.hidden lat_aot_generated_slots_end\n"
         "lat_aot_generated_slots_end:\n.zero 16\n");
+    if (pack->partial_rebase) {
+        fprintf(file, ".section .rodata.lat.pe.rebase,\"a\",@progbits\n"
+                      ".global " LAT_AOT_V2_PE32_REBASE_SYMBOL "\n"
+                      ".type " LAT_AOT_V2_PE32_REBASE_SYMBOL ",@object\n"
+                      LAT_AOT_V2_PE32_REBASE_SYMBOL ":\n"
+                      ".incbin \"pe32-rebase.bin\"\n"
+                      ".size " LAT_AOT_V2_PE32_REBASE_SYMBOL ",.-" LAT_AOT_V2_PE32_REBASE_SYMBOL "\n");
+    }
     if (have_local_dispatch) {
         fprintf(file, ".section .rodata.lat.local,\"a\",@progbits\n"
                       ".p2align 12\n.Llat_local_targets:\n");
@@ -2933,6 +3016,7 @@ static int emit_module_pack(const LatNativeImageHeaderV2 *original,
     compute_pc_map_completeness(&pack);
     configure_local_dispatch(&pack);
     pack.local_dispatch_sentinel = pack.local_size && pack.dense_profile;
+    prepare_pe32_rebase(&pack, pe_config);
     select_supported_tbs(&pack);
     size_t supported_count = 0;
     for (uint64_t i = 0; i < header->tb_count; i++) {
@@ -2987,6 +3071,7 @@ static int emit_module_pack(const LatNativeImageHeaderV2 *original,
     g_array_free(pack.fallback_targets, TRUE);
     g_free(pack.fallback_relocations);
     g_free(pack.supported);
+    g_free(pack.pe32_rebase);
     g_free(pack.local_dispatch);
     g_free(pack.local_dispatch_words);
     g_free(pack.return_guard_count);

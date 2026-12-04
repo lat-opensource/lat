@@ -92,6 +92,7 @@ int lat_key_journal_read_batch(const LatKeyJournal *journal, uint64_t first,
 typedef struct LatKeyBitmap {
     void *mapping;
     uint64_t span;
+    uint32_t flags;
 } LatKeyBitmap;
 
 /* An RVA-indexed stream for the fixed semantic flags used by key journals.
@@ -106,6 +107,8 @@ typedef struct LatKeyBitmap {
 uint64_t lat_key_bitmap_size(uint64_t span);
 int lat_key_bitmap_create_at(int directory_fd, const char *name, uint64_t span,
     const LatKeyJournalIdentity *identity, char *error, size_t error_size);
+int lat_key_bitmap_create_mode_at(int directory_fd, const char *name, uint64_t span,
+    const LatKeyJournalIdentity *identity, uint32_t flags, char *error, size_t error_size);
 int lat_key_bitmap_open_at(int directory_fd, const char *name, uint64_t span,
     const LatKeyJournalIdentity *identity, bool writable, char *error, size_t error_size);
 int lat_key_bitmap_map(int fd, uint64_t span, const LatKeyJournalIdentity *identity,
