@@ -280,6 +280,7 @@ typedef struct LatAotV2PeSourceMapping {
     uint64_t file_offset;
     uint64_t header_end;
     bool image_view;
+    int64_t current_missing_until;
     struct stat file_stat;
     LatGuestPeInfoV2 info;
     struct LatAotV2PeSourceMapping *next;
@@ -6102,6 +6103,10 @@ static int retry_register_pe_source_for_pc(uint64_t guest_pc, uint32_t cflags)
         if (!contains_pc) {
             continue;
         }
+        if (source->current_missing_until &&
+            g_get_monotonic_time() < source->current_missing_until) {
+            continue;
+        }
         /* A missing TB should remain a cheap JIT fallback. Mapping changes
          * invalidate the active instance before another full byte check.
          */
@@ -6112,8 +6117,15 @@ static int retry_register_pe_source_for_pc(uint64_t guest_pc, uint32_t cflags)
          * before comparing every mapped byte on each new dispatch miss.
          */
         if (pe_retry_current_missing(source->info.source_sha256)) {
+            /* Throttle only confirmed publication misses in read-only mode.
+             * A separate publisher may make the module visible later. */
+            if (lat_aot_read_only()) {
+                source->current_missing_until = g_get_monotonic_time() +
+                                                G_TIME_SPAN_SECOND / 10;
+            }
             continue;
         }
+        source->current_missing_until = 0;
         bool rebased_pe32 = source->info.machine == LAT_PE_MACHINE_I386 &&
                             source->info.guest_base != source->info.preferred_base;
         if (rebased_pe32) {
