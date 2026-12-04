@@ -108,6 +108,8 @@ void tr_init(void *tb)
     t->curr_tb = tb;
     t->curr_ir1_inst = NULL;
     t->ymmh_zero_pending = 0;
+    t->ymmh_zero_known = 0;
+    t->ymmh_zero_linear = false;
 
     /* Each TB must establish its own native SSE rounding mode. */
     t->sse_rounding_prepared = false;
@@ -1919,20 +1921,16 @@ bool ir1_translate(IR1_INST *ir1)
     if (option_enable_lasx && !instptn_skips_instruction) {
         int opnd_num = ir1_get_opnd_num(ir1);
 
-        /* Materialize only YMM registers that this instruction reads. */
+        /* Share source requirements with load_avx_source. Operand-0 reads
+         * remain in the instruction translator to preserve alias ordering. */
         for (int i = 1; i < opnd_num; ++i) {
             IR1_OPND *opnd = ir1_get_opnd(ir1, i);
 
             if (ir1_opnd_is_ymm(opnd)) {
-                /* A high insert reads only src1's low 128 bits. */
-                if (i == 1 &&
-                    (ir1_opcode(ir1) == dt_X86_INS_VINSERTF128 ||
-                     ir1_opcode(ir1) == dt_X86_INS_VINSERTI128) &&
-                    (ir1_opnd_uimm(ir1_get_opnd(ir1, 3)) & 1)) {
-                    continue;
+                if (ir1_avx_source_needs_correct_ymmh(ir1, i)) {
+                    flush_pending_ymmh_zero(
+                        ra_alloc_xmm(ir1_opnd_base_reg_num(opnd)));
                 }
-                flush_pending_ymmh_zero(
-                    ra_alloc_xmm(ir1_opnd_base_reg_num(opnd)));
             } else if (ir1_opnd_is_mem(opnd) &&
                        ir1_opnd_has_index(opnd) &&
                        ir1_index_reg_is_ymm(opnd)) {
@@ -2034,11 +2032,6 @@ bool ir1_translate(IR1_INST *ir1)
         restore_h128_of_ymm(ir1, temp);
     }
 
-    /*
-     * Only a full-width destination overwrites a deferred clear.  YMM reads
-     * were materialized before translation; a narrowing instruction may now
-     * have created a new clear for an XMM destination aliasing that source.
-     */
     if (option_enable_lasx && ir1_get_opnd_num(ir1) > 0 &&
         ir1_opnd_is_ymm(ir1_get_opnd(ir1, 0))) {
         cancel_pending_ymmh_zero(
@@ -2104,6 +2097,16 @@ static inline void tr_init_for_each_ir1_in_tb(IR1_INST *pir1, int nr, int index)
  {
     lsenv->tr_data->curr_ir1_inst = pir1;
     lsenv->tr_data->curr_ir1_count = index;
+    /* IR1 bodies join here; branches within an IR1 stop acquiring new facts. */
+    lsenv->tr_data->ymmh_zero_linear = option_enable_lasx;
+    lsenv->tr_data->ymmh_zero_temp_known = 0;
+#ifdef CONFIG_LATX_INSTS_PATTERN
+    if (pir1->instptn.opc != INSTPTN_OPC_NONE) {
+        /* Fused bodies can cross IR1 boundaries: retain the original protocol. */
+        lsenv->tr_data->ymmh_zero_known = 0;
+        lsenv->tr_data->ymmh_zero_linear = false;
+    }
+#endif
 
     /* TODO: this addr only stored low 32 bits */
 #ifdef CONFIG_LATX_INSTS_PATTERN
