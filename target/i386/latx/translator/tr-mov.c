@@ -331,6 +331,12 @@ static void translate_mov_imm_to_gpr(IR1_OPND *opnd0, IR1_OPND *opnd1)
             la_bstrins_d(dest, temp, 15, 0);
             break;
         case 32:
+#if defined(CONFIG_LATX_AOT) && defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64)
+            if (option_aot && in_pre_translate && !CODEIS64 &&
+                try_load_pe32_relocated_imm32(dest, opnd1, ZERO_EXTENSION)) {
+                break;
+            }
+#endif
             li_wu(dest, useful_imm);
             break;
         case 64:
@@ -1467,14 +1473,18 @@ bool translate_lea(IR1_INST *pir1)
 {
     IR1_OPND *op0 = ir1_get_opnd(pir1, 0);
     IR1_OPND *op1 = ir1_get_opnd(pir1, 1);
-    IR1_OPND addr = *op1;
+    IR1_OPND addr;
     int op0_size = ir1_opnd_size(op0);
     int op0_gpr_num = ir1_opnd_base_reg_num(op0);
     IR2_OPND dest_op = ra_alloc_gpr(op0_gpr_num);
 
     /* LEA computes only the effective offset; segment bases are ignored. */
-    addr.mem.segment = dt_X86_REG_INVALID;
-    convert_mem_to_specific_gpr(&addr, dest_op, op0_size);
+    if (ir1_opnd_has_seg(op1)) {
+        addr = *op1;
+        addr.mem.segment = dt_X86_REG_INVALID;
+        op1 = &addr;
+    }
+    convert_mem_to_specific_gpr(op1, dest_op, op0_size);
 
     return true;
 }

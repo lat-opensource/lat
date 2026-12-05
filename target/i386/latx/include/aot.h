@@ -285,6 +285,9 @@ typedef struct aot_rel {
      * segment_base_addr + @x86_rip_offset while 0xdeadbeef should be
      * determined by @extra_addend.
      */
+    /* PE32 native export uses LOAD_CALL_TARGET with a disp32 field RVA here.
+     * A normal LOAD_CALL_TARGET sets this field to UINT32_MAX.
+     */
     uint32_t x86_rip_offset;
     target_ulong extra_addend;
 

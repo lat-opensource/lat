@@ -423,6 +423,46 @@ static int copy_range(int src, uint64_t offset, uint64_t size, int dst)
 
 #if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
 static LatPeImageV2 bundle_pe_image;
+static GArray *bundle_pe32_fixups;
+
+static void prepare_pe32_highlow(int fd, const LatPeImageV2 *image)
+{
+    uint64_t offset;
+    size_t size = image->relocation_size;
+    if (image->machine != LAT_PE_MACHINE_I386 || !size ||
+        !getenv("LATC_SINGLE_GEN_CONFIG_VERIFY") ||
+        !lat_pe_image_data_offset_v2(image, image->relocation_rva, size, &offset)) {
+        return;
+    }
+    g_autofree uint8_t *data = g_try_malloc(size);
+    if (!data) {
+        return;
+    }
+    size_t done = 0;
+    while (done < size) {
+        ssize_t n = pread(fd, data + done, size - done, offset + done);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return;
+        }
+        done += n;
+    }
+    LatPeHighlowCursorV2 cursor;
+    if (!lat_pe_highlow_begin_v2(&cursor, image, data, size)) {
+        return;
+    }
+    g_autoptr(GArray) fixups = g_array_new(FALSE, FALSE, sizeof(uint32_t));
+    uint32_t rva;
+    int status;
+    while ((status = lat_pe_highlow_next_v2(&cursor, &rva)) > 0) {
+        g_array_append_val(fixups, rva);
+    }
+    if (!status) {
+        bundle_pe32_fixups = g_steal_pointer(&fixups);
+    }
+}
 
 static bool trace_pe_worker_view(void)
 {
@@ -565,6 +605,7 @@ static int create_pe_worker_view(int src, const LatcDiskFooter *footer,
         return -1;
     }
     bundle_pe_source_fd = source;
+    prepare_pe32_highlow(source, &bundle_pe_image);
     return 0;
 }
 #endif
@@ -1272,6 +1313,34 @@ bool latc_bundle_native_export_eligible(void)
 int latc_bundle_pe_source_fd(void)
 {
     return bundle_pe_source_fd;
+}
+
+bool latc_bundle_pe32_highlow_field(uint64_t field_pc, uint32_t value,
+                                   uint32_t *field_rva)
+{
+#if defined(CONFIG_LATX_AOT) && defined(TARGET_X86_64)
+    uint64_t base = bundle_pe_image.preferred_base;
+    uint32_t size = bundle_pe_image.image_size;
+    if (bundle_pe32_fixups && field_pc >= base && field_pc - base < size &&
+        value >= base && value - base < size) {
+        uint32_t rva = field_pc - base;
+        guint left = 0, right = bundle_pe32_fixups->len;
+        while (left < right) {
+            guint mid = left + (right - left) / 2;
+            uint32_t candidate = g_array_index(bundle_pe32_fixups, uint32_t, mid);
+            if (candidate == rva) {
+                *field_rva = rva;
+                return true;
+            }
+            if (candidate < rva) {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+    }
+#endif
+    return false;
 }
 
 int latc_bundle_verified_guest_digest(uint8_t digest[32])

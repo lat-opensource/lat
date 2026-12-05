@@ -100,7 +100,8 @@ def test(latc, work, pe32):
 
 
 def test_worker(latc, runner, wine, work, pe32, fixup=None, direct_call=False,
-                mixed_rebase=False):
+                mixed_rebase=False, field_opcode=None, extra_fixup=False,
+                compare=None, field_tail=b"\xc3"):
     pe, keys, native, config = (work / name for name in
                                 ("test.exe", "keys", "native", "effective"))
     base, source = fixture(pe32)
@@ -111,10 +112,25 @@ def test_worker(latc, runner, wine, work, pe32, fixup=None, direct_call=False,
         # A normal call to RVA 0x1020 materializes RVA 0x1015 as its return PC.
         source[0x410:0x417] = b"\xe8\x0b\x00\x00\x00\x90\xc3"
         source[0x420] = 0xc3
+    extra = 0
+    if field_opcode is not None:
+        assert pe32 and fixup is None
+        code = field_opcode + struct.pack("<I", base + 0x2080)
+        fixup = ENTRY + len(field_opcode)
+        if extra_fixup:
+            extra = 0x3000 | ((ENTRY + len(code) + 1) & 0xfff)
+            code += b"\x05" + struct.pack("<I", base + 0x2084)
+        code += field_tail
+        source[0x410:0x410 + len(code)] = code
+    if compare is not None:
+        assert pe32 and fixup is None
+        code = b"\x81\xf9" + struct.pack("<I", base + 0x2080) + compare
+        fixup = ENTRY + 2
+        source[0x410:0x410 + len(code)] = code
     if fixup is not None:
         struct.pack_into("<II", source, 0x98 + 96 + 5 * 8, 0x2000, 12)
         struct.pack_into("<IIHH", source, 0x600, 0x1000, 12,
-                         0x3000 | (fixup & 0xfff), 0)
+                         0x3000 | (fixup & 0xfff), extra)
     pe.write_bytes(source)
     flags = PARALLEL if pe32 else CODE64 | PARALLEL
     if mixed_rebase:
@@ -143,7 +159,7 @@ def test_worker(latc, runner, wine, work, pe32, fixup=None, direct_call=False,
         slots = [words for _, target, kind, _, words, *_ in relocations
                  if kind == NATIVE_GUEST_ADDRESS and target == base + ENTRY + 5]
         assert slots == [3], slots
-    elif not mixed_rebase:
+    elif not mixed_rebase and field_opcode is None and compare is None:
         assert info["pc_maps"] == (3 if pe32 else 2), info
 
     module = work / "module.so"
@@ -152,7 +168,10 @@ def test_worker(latc, runner, wine, work, pe32, fixup=None, direct_call=False,
     module_info = json.loads(run([latc, "inspect-module", "--json", module]))
     assert bool(module_info["module_flags"] & PE32_PARTIAL_REBASE) == mixed_rebase, module_info
     assert bool(module_info["module_flags"] & PE32_REBASE_SAFE) == (
-        pe32 and fixup is not None and fixup != ENTRY + 1), module_info
+        pe32 and (compare is not None or
+                  field_opcode is not None and not extra_fixup or
+                  field_opcode is None and fixup is not None and
+                  fixup != ENTRY + 1)), module_info
     run([latc, "validate-module-tbset", module, keys])
     exported = work / "exported"
     run([latc, "emit-module-tbset", module, "-o", exported])
@@ -190,4 +209,29 @@ if __name__ == "__main__":
             work = Path(directory) / "i386-mixed-rebase"
             work.mkdir()
             test_worker(latc, runner, wine, work, True, ENTRY + 1, mixed_rebase=True)
+            for name, opcode in (("absolute", b"\x8b\x05"),
+                                 ("indexed", b"\x8b\x04\x85"),
+                                 ("base", b"\x8b\x80"),
+                                 ("base-indexed", b"\x8b\x84\x88"),
+                                 ("moffs", b"\xa1"),
+                                 ("lea-indexed", b"\x8d\x04\x85"),
+                                 ("unproved-immediate", b"\x8b\x05")):
+                work = Path(directory) / f"i386-disp32-{name}"
+                work.mkdir()
+                test_worker(latc, runner, wine, work, True, field_opcode=opcode,
+                            extra_fixup=name == "unproved-immediate")
+            work = Path(directory) / "i386-push-imm32"
+            work.mkdir()
+            test_worker(latc, runner, wine, work, True, field_opcode=b"\x68",
+                        field_tail=b"\x58\xc3")
+            for name, opcode in (("register", b"\xb8"),
+                                 ("memory", b"\xc7\x41\x04")):
+                work = Path(directory) / f"i386-mov-imm32-{name}"
+                work.mkdir()
+                test_worker(latc, runner, wine, work, True, field_opcode=opcode)
+            for name, tail in (("standalone", b"\xc3"),
+                               ("branch", b"\x74\x01\xc3\xc3")):
+                work = Path(directory) / f"i386-cmp32-{name}"
+                work.mkdir()
+                test_worker(latc, runner, wine, work, True, compare=tail)
     print("test-pe-tbset: PASS")

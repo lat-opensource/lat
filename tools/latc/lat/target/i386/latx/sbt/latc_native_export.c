@@ -188,8 +188,11 @@ static GArray *pe32_highlow_rvas(const GByteArray *guest, LatPeImageV2 *pe)
 }
 
 static bool pe32_tb_rebase_safe(const GArray *fixups, const LatPeImageV2 *pe,
-                                 uint64_t pc, uint32_t size)
+                                 const GByteArray *guest, uint64_t pc,
+                                 const aot_tb *tb, uint32_t code_size,
+                                 uint64_t segment_base, const aot_rel *relocations)
 {
+    uint32_t size = tb->size;
     size_t available;
     if (!fixups || !size || pc < pe->preferred_base) {
         return false;
@@ -208,8 +211,41 @@ static bool pe32_tb_rebase_safe(const GArray *fixups, const LatPeImageV2 *pe,
             last = mid;
         }
     }
-    return first == fixups->len ||
-           g_array_index(fixups, uint32_t, first) >= rva + size;
+    for (guint i = first; i < fixups->len; i++) {
+        uint64_t field = g_array_index(fixups, uint32_t, i);
+        if (field >= rva + size) {
+            break;
+        }
+
+        uint64_t file_offset;
+        if (field < rva || field + 4 > rva + size || tb->rel_start_index < 0 ||
+            code_size < 12 ||
+            !lat_pe_image_exec_offset_v2(pe, field, &file_offset, &available) ||
+            available < 4 || file_offset > guest->len || guest->len - file_offset < 4) {
+            return false;
+        }
+        const uint8_t *raw = guest->data + file_offset;
+        uint64_t preferred = (uint32_t)raw[0] | (uint32_t)raw[1] << 8 |
+            (uint32_t)raw[2] << 16 | (uint32_t)raw[3] << 24;
+        if (preferred < pe->preferred_base ||
+            preferred - pe->preferred_base >= pe->image_size) {
+            return false;
+        }
+        bool fixed = false;
+        for (int j = tb->rel_start_index; j <= tb->rel_end_index; j++) {
+            const aot_rel *rel = &relocations[j];
+            if (rel->kind == LOAD_CALL_TARGET && rel->x86_rip_offset == field &&
+                rel->rel_slots_num == 3 && rel->tc_offset <= code_size - 12 &&
+                rel->extra_addend + segment_base == preferred) {
+                fixed = true;
+                break;
+            }
+        }
+        if (!fixed) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool guest_executable_address(const GByteArray *guest, uint64_t pc,
@@ -1556,8 +1592,9 @@ int latc_native_export(const char *path, const char *guest_path,
 #endif
         }
 #endif
-        if (pe32_tb_rebase_safe(pe_fixups, &pe_image, native_tb.guest_pc,
-                                tbs[i].size)) {
+        if (pe32_tb_rebase_safe(pe_fixups, &pe_image, guest, native_tb.guest_pc,
+                                &tbs[i], native_tb.code_size,
+                                segment->details.seg_begin, source_relocations)) {
             native_tb.optimization_flags |= LAT_NATIVE_TB_PE32_REBASE_SAFE;
         }
         g_array_append_val(native_tbs, native_tb);

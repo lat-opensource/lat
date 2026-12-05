@@ -53,6 +53,10 @@ struct la_dt_insn *gitcapstone_get_from_insn(cs_insn *inputinfo,
     ret->x86.addr_size = inputinfo->detail->x86.addr_size;
     ret->x86.rex = inputinfo->detail->x86.rex;
     ret->x86.modrm = inputinfo->detail->x86.modrm;
+    ret->x86.disp_offset = inputinfo->detail->x86.encoding.disp_offset;
+    ret->x86.disp_size = inputinfo->detail->x86.encoding.disp_size;
+    ret->x86.imm_offset = inputinfo->detail->x86.encoding.imm_offset;
+    ret->x86.imm_size = inputinfo->detail->x86.encoding.imm_size;
     ret->x86.op_count = inputinfo->detail->x86.op_count;
     for (int i = 0; i < ret->x86.op_count; i++) {
         int otype = inputinfo->detail->x86.operands[i].type; 

@@ -124,6 +124,10 @@ struct dt_x86 {
     uint8_t rex;
     uint8_t op_count;
     uint8_t modrm;
+    uint8_t disp_offset;
+    uint8_t disp_size;
+    uint8_t imm_offset;
+    uint8_t imm_size;
     dt_cs_x86_op operands[8];
     dt_x86_avx_cc avx_cc;
 };

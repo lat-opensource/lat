@@ -20,6 +20,9 @@ int latc_bundle_verified_guest_digest(uint8_t digest[32]);
 bool latc_bundle_native_export_eligible(void);
 /* Borrowed fd for the original source of a PE native-export bundle. */
 int latc_bundle_pe_source_fd(void);
+/* Match an in-image disp32 in the sealed PE32 compiler input. */
+bool latc_bundle_pe32_highlow_field(uint64_t field_pc, uint32_t value,
+                                   uint32_t *field_rva);
 /* Validated CFG upper bound for standalone compiler allocation. */
 uint64_t latc_bundle_tb_count(void);
 

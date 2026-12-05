@@ -1682,6 +1682,7 @@ void load_ireg_from_ir1_mem(IR2_OPND opnd2, IR1_OPND *opnd1,
                                    EXTENSION_MODE em, bool is_xmm_hi);
 IR2_OPND load_ireg_from_ir1(IR1_OPND *, EXTENSION_MODE, bool is_xmm_hi);
 void load_ireg_from_ir1_2(IR2_OPND, IR1_OPND *, EXTENSION_MODE, bool is_xmm_hi);
+bool try_load_pe32_relocated_imm32(IR2_OPND, IR1_OPND *, EXTENSION_MODE);
 void store_ireg_to_ir1_seg(IR2_OPND seg_value_opnd, IR1_OPND *opnd1);
 void store_ireg_to_ir1(IR2_OPND, IR1_OPND *, bool is_xmm_hi);
 
