@@ -4039,6 +4039,7 @@ static int commit_single_module(const LatcdConfig *config, const char *temporary
     g_autofree char *final = g_build_filename(config->cache_dir, current.module, NULL);
     g_autofree char *index = g_strdup_printf("%s/%s.current", config->cache_dir, source_hex);
     g_autofree char *pending = single_pending_path(config, source_hex);
+    g_autofree char *candidate_directory = g_path_get_dirname(candidate);
     g_autofree char *record_temp = NULL;
     g_autofree char *index_temp = NULL;
     bool recorded = false, linked = false, renamed = false;
@@ -4063,7 +4064,7 @@ static int commit_single_module(const LatcdConfig *config, const char *temporary
     struct stat installed;
     if (unlink(candidate) || lstat(final, &installed) || installed.st_dev != staged.st_dev ||
         installed.st_ino != staged.st_ino || installed.st_nlink != 1 ||
-        sync_directory(temporary, error, error_size) ||
+        sync_directory(candidate_directory, error, error_size) ||
         sync_directory(config->cache_dir, error, error_size)) goto done;
     if (cache_make_room_impl(config, (uint64_t)staged.st_size + strlen(text),
                              current.module, true, evictions, error, error_size)) goto done;
@@ -4215,6 +4216,7 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
     char error[sizeof(response->message)] = {0};
     g_autofree char *temporary = g_build_filename(config->cache_dir, ".tmp", NULL);
     g_autofree char *module = NULL;
+    g_autofree char *stage = NULL;
     g_autofree char *effective_path = NULL;
     g_autofree char *request_path = NULL;
     g_autofree char *static_path = NULL;
@@ -4259,9 +4261,17 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
     int write_result = lat_tb_key_set_write_fd_mode(fd, &requests, key_flags,
                                                     error, sizeof(error));
     if (close(fd) || write_result) goto done;
-    module = g_build_filename(temporary, "module-XXXXXX", NULL);
-    fd = g_mkstemp_full(module, O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0 || close(fd) || unlink(module)) goto done;
+    /* The compiler may create, truncate or unlink its output. Reserve a
+     * directory, not an output filename another worker can reuse.
+     */
+    stage = g_build_filename(temporary, "single-stage-XXXXXX", NULL);
+    if (!g_mkdtemp(stage)) {
+        fail(error, sizeof(error), "cannot reserve single-generation staging directory: %s",
+             strerror(errno));
+        g_clear_pointer(&stage, g_free);
+        goto done;
+    }
+    module = g_build_filename(stage, "module.so", NULL);
     const char *prepared = first_canonical_set ? offline_plan_build(
         job->offline_plan, tbset, sequence, job->source_key, &requests) : NULL;
     if (!prepared) g_clear_pointer(&job->offline_plan, offline_plan_free);
@@ -4287,6 +4297,7 @@ static int publish_single_snapshot(const LatcdConfig *config, uint32_t worker_in
 done:
     g_clear_pointer(&job->offline_plan, offline_plan_free);
     if (module) unlink(module);
+    if (stage) rmdir(stage);
     if (request_path) unlink(request_path);
     if (effective_path) unlink(effective_path);
     if (static_path) unlink(static_path);
@@ -8513,6 +8524,30 @@ static int request_is_ready(int fd)
     return result > 0 && (request.revents & POLLIN);
 }
 
+static void discard_single_staging(const char *temporary)
+{
+    GDir *directory = g_dir_open(temporary, 0, NULL);
+    if (!directory) {
+        return;
+    }
+    const char *name;
+    while ((name = g_dir_read_name(directory))) {
+        const char *prefix = "single-stage-";
+        if (!g_str_has_prefix(name, prefix) || strlen(name) != strlen(prefix) + 6) {
+            continue;
+        }
+        g_autofree char *stage = g_build_filename(temporary, name, NULL);
+        struct stat st;
+        if (!lstat(stage, &st) && S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
+            !(st.st_mode & 0077)) {
+            g_autofree char *module = g_build_filename(stage, "module.so", NULL);
+            unlink(module);
+            rmdir(stage);
+        }
+    }
+    g_dir_close(directory);
+}
+
 static int run_service(const LatcdConfig *config)
 {
     char error[256] = {0};
@@ -8523,6 +8558,10 @@ static int run_service(const LatcdConfig *config)
         g_free(temporary_dir);
         return 1;
     }
+    /* No workers run while the exclusive cache owner recovers. Remove any
+     * staging link before validating the publication's single-link module.
+     */
+    if (single_generation_enabled()) discard_single_staging(temporary_dir);
     recover_single_transactions(config, temporary_dir);
     g_free(temporary_dir);
     uint8_t journal_build[32], journal_codegen[32];

@@ -402,11 +402,35 @@ def main():
                         "--x86-rootfs", rootfs, "--latc", latc, "--jobs", "2"]
     sources = {digest: rootfs / guest.name,
                file_hash(variant.read_bytes()).hex(): variant}
-    with serve("batch", batch, workers=2, LATCD_COMPILE_TIMING="1"):
+    stale_stage = batch / ".tmp" / "single-stage-ABC123"
+    for directory in (batch, stale_stage.parent, stale_stage):
+        directory.mkdir(mode=0o700)
+    (stale_stage / "module.so").write_bytes(b"interrupted compiler output")
+    stage_records = work / "batch-stage-records"
+    stage_records.mkdir(mode=0o700)
+    staging_latc = work / "staging-latc"
+    staging_latc.write_text("#!/bin/sh\nset -eu\n"
+                            "if [ \"$1\" = compile-module ]; then\n"
+                            "  test \"$3\" = -o\n"
+                            "  printf '%s\\n' \"$4\" > " + shlex.quote(str(stage_records)) +
+                            "/\"$LATC_TRUSTED_SOURCE_BLAKE3_256\"\n"
+                            "  test -d \"${4%/*}\" && test ! -e \"$4\"\n"
+                            "fi\n"
+                            f"exec {shlex.quote(str(latc))} \"$@\"\n")
+    staging_latc.chmod(0o700)
+    with serve("batch", batch, workers=2, compiler=staging_latc,
+               LATCD_COMPILE_TIMING="1"):
+        assert not stale_stage.exists()
         run("batch-no-config", batch_precompile + [manifest], env, ok=False)
         args = batch_precompile + ["--translation-config", effective, manifest]
         out = run("batch-precompile", args, env).stdout
         assert b"precompile_elfs=2\n" in out and b"compiled=2\nfailed=0\n" in out, out
+        staging_outputs = {Path((stage_records / sha).read_text().strip()) for sha in sources}
+        assert len(staging_outputs) == 2, staging_outputs
+        for output in staging_outputs:
+            assert output.name == "module.so" and output.parent.parent == batch / ".tmp", output
+            assert re.fullmatch(r"single-stage-[A-Z0-9]{6}", output.parent.name), output
+        assert not list((batch / ".tmp").glob("single-stage-*"))
         contents = {batch / ".latcd.lock"}
         for sha, source in sources.items():
             index = batch / f"{sha}.current"
@@ -474,7 +498,13 @@ def main():
         run("offline-interrupted", precompile + [effective, "/" + guest.name], env, ok=False)
         assert current(offline_interrupted).exists()
         _, = (offline_interrupted / ".tbsets").glob("*.static.tbset")
+    interrupted_stage = offline_interrupted / ".tmp" / "single-stage-ABCD01"
+    interrupted_stage.mkdir(mode=0o700)
+    interrupted_module, = offline_interrupted.glob("*.so")
+    os.link(interrupted_module, interrupted_stage / "module.so")
+    assert interrupted_module.stat().st_nlink == 2
     with serve("offline-recovered", offline_interrupted):
+        assert not interrupted_stage.exists()
         assert_pair(offline_interrupted)
         assert json.loads((work / "offline-recovered.json").read_text())["compiled"] == 0
 
