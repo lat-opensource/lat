@@ -8,6 +8,9 @@
 
 typedef struct LatcTbClosure LatcTbClosure;
 
+int latc_tbset_source_flags(const char *source, uint32_t *flags,
+                            char *error, size_t error_size);
+
 /* In-memory discovery only. The program must remain alive and unchanged until
  * freed. Results are static candidates, not observed requests; only done=true
  * proves the frontier is empty. Total session memory grows with discovery. */

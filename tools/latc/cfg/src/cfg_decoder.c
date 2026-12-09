@@ -287,20 +287,26 @@ static void capability_decoder_free(void *opaque)
 }
 
 static GPrivate capability_decoder = G_PRIVATE_INIT(capability_decoder_free);
+static GPrivate compat_decoder = G_PRIVATE_INIT(capability_decoder_free);
 
-static CapabilityDecoder *get_capability_decoder(void)
+static CapabilityDecoder *get_decoder(GPrivate *slot, cs_mode mode)
 {
-    CapabilityDecoder *decoder = g_private_get(&capability_decoder);
+    CapabilityDecoder *decoder = g_private_get(slot);
     if (!decoder) {
         decoder = g_new0(CapabilityDecoder, 1);
-        if (cs_open(CS_ARCH_X86, CS_MODE_64, &decoder->handle) != CS_ERR_OK ||
+        if (cs_open(CS_ARCH_X86, mode, &decoder->handle) != CS_ERR_OK ||
             cs_option(decoder->handle, CS_OPT_DETAIL, CS_OPT_ON) != CS_ERR_OK ||
             !(decoder->insn = cs_malloc(decoder->handle))) {
             g_error("cannot initialize static capability decoder");
         }
-        g_private_set(&capability_decoder, decoder);
+        g_private_set(slot, decoder);
     }
     return decoder;
+}
+
+static CapabilityDecoder *get_capability_decoder(void)
+{
+    return get_decoder(&capability_decoder, CS_MODE_64);
 }
 
 static int gpr_location(unsigned reg, unsigned *shift, unsigned *width)
@@ -554,6 +560,69 @@ bool cfg_insn_is_nop(const uint8_t *buf, size_t size)
            get_capability_decoder()->insn->id == X86_INS_NOP;
 }
 
+static bool decoded_requires_avx512(const cs_insn *insn)
+{
+    if (LATC_TRANSLATOR_AVX512_SUPPORTED) return false;
+    if (insn->id != X86_INS_BOUND &&
+        latc_decoded_uses_evex(insn->bytes, insn->size)) return true;
+    const cs_x86 *x86 = &insn->detail->x86;
+    for (unsigned i = 0; i < x86->op_count; i++) {
+        if (x86->operands[i].type == X86_OP_REG &&
+            x86->operands[i].reg >= X86_REG_K0 &&
+            x86->operands[i].reg <= X86_REG_K7) return true;
+    }
+    return false;
+}
+
+Insn cfg_decode_insn32(const uint8_t *buf, size_t size, uint32_t address,
+                      bool *requires_avx512)
+{
+    CapabilityDecoder *decoder = get_decoder(&compat_decoder, CS_MODE_32);
+    uint64_t pc = address;
+    cs_insn *decoded = decoder->insn;
+    Insn in = { .addr = address };
+    *requires_avx512 = false;
+    if (!cs_disasm_iter(decoder->handle, &buf, &size, &pc, decoded)) return in;
+    in.len = decoded->size;
+    *requires_avx512 = decoded_requires_avx512(decoded);
+    const cs_x86 *x86 = &decoded->detail->x86;
+    bool relative = cs_insn_group(decoder->handle, decoded, X86_GRP_BRANCH_RELATIVE);
+    switch (decoded->id) {
+    case X86_INS_LCALL: case X86_INS_LJMP: case X86_INS_XBEGIN:
+    case X86_INS_UD0: case X86_INS_UD1: case X86_INS_UD2: case X86_INS_HLT:
+    case X86_INS_SYSEXIT: case X86_INS_SYSRET: case X86_INS_RSM:
+        in.kind = INSN_STOP;
+        return in;
+    case X86_INS_SYSCALL: case X86_INS_SYSENTER:
+        in.kind = INSN_SYSCALL;
+        return in;
+    default:
+        break;
+    }
+    if (cs_insn_group(decoder->handle, decoded, X86_GRP_CALL)) {
+        in.kind = relative ? INSN_CALL : INSN_ICALL;
+    } else if (decoded->id == X86_INS_JMP) {
+        in.kind = relative ? INSN_JMP : INSN_IJMP;
+    } else if (cs_insn_group(decoder->handle, decoded, X86_GRP_RET) ||
+               cs_insn_group(decoder->handle, decoded, X86_GRP_IRET)) {
+        in.kind = INSN_RET;
+    } else if (cs_insn_group(decoder->handle, decoded, X86_GRP_INT)) {
+        in.kind = INSN_STOP;
+    } else if (relative) {
+        in.kind = INSN_JCC;
+    } else if (cs_insn_group(decoder->handle, decoded, X86_GRP_JUMP)) {
+        in.kind = INSN_STOP;
+    }
+    /* A rel16 transfer truncates EIP and is not an image-relative edge. */
+    if (relative && x86->encoding.imm_size == 2) {
+        in.kind = INSN_STOP;
+    } else if (relative && x86->op_count == 1 && x86->operands[0].type == X86_OP_IMM) {
+        in.has_target = true;
+        in.target = (uint32_t)x86->operands[0].imm;
+    }
+    return in;
+}
+
 /* No current LAT build implements AVX-512. Only positively decoded forms are
  * excluded; an unknown encoding remains a translation/validation error. */
 bool cfg_insn_requires_avx512(const uint8_t *buf, size_t size)
@@ -576,18 +645,7 @@ bool cfg_insn_requires_avx512(const uint8_t *buf, size_t size)
                         decoder->insn) || decoder->insn->size != size) {
         return false;
     }
-    if (latc_decoded_uses_evex(buf, size)) {
-        return true;
-    }
-    const cs_x86 *x86 = &decoder->insn->detail->x86;
-    for (unsigned i = 0; i < x86->op_count; i++) {
-        if (x86->operands[i].type == X86_OP_REG &&
-            x86->operands[i].reg >= X86_REG_K0 &&
-            x86->operands[i].reg <= X86_REG_K7) {
-            return true;
-        }
-    }
-    return false;
+    return decoded_requires_avx512(decoder->insn);
 }
 
 Insn cfg_decode_insn(const uint8_t *buf, size_t size, uint64_t base,

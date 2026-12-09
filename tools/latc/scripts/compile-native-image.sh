@@ -134,7 +134,7 @@ compile_part()
     if [ "$module" -eq 1 ] && [ "$status" -eq 75 ]; then
         echo "latc: splitting exhausted native translation input" >&2
         "$latc" split-tbset "$part" "$directory/left.tbset" \
-            "$directory/right.tbset" || exit 1
+            "$directory/right.tbset" "$guest" || exit 1
         compile_part "$directory/left.tbset" "$directory/left.native" \
             "$directory/left" || exit 1
         compile_part "$directory/right.tbset" "$directory/right.native" \

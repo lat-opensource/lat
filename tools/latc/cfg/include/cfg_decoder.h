@@ -41,6 +41,8 @@ typedef struct {
 
 Insn cfg_decode_insn(const uint8_t *buf, size_t size, uint64_t base,
                      size_t off);
+Insn cfg_decode_insn32(const uint8_t *buf, size_t size, uint32_t address,
+                      bool *requires_avx512);
 const char *cfg_insn_kind_name(InsnKind kind);
 bool cfg_is_legacy_prefix(uint8_t b);
 bool cfg_insn_valid(const uint8_t *buf, size_t size);

@@ -6779,9 +6779,9 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
     char *tbset = NULL;
     struct stat identity;
     bool pe32 = false;
-    bool *pe32_mode = effective && tbset_fd >= 0 &&
+    bool *pe32_mode = effective && (source_only || (tbset_fd >= 0 &&
         (journal_source || request->operation == LATCD_OP_SUBMIT_SINGLE_KEYS ||
-         request->operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS) ? &pe32 : NULL;
+         request->operation == LATCD_OP_SUBMIT_SINGLE_SESSION_KEYS))) ? &pe32 : NULL;
     snapshot = reuse_known_source(service, source_fd, temporary_dir,
                                   response->source_sha256, &identity, pe32_mode);
     bool source_reused = snapshot != NULL;

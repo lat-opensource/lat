@@ -39,8 +39,9 @@ from pathlib import Path
 fmt = struct.Struct('<8sII32sQQ')
 original = Path('requests').read_bytes()
 header = list(fmt.unpack_from(original))
+flags = struct.unpack_from('<I', original, fmt.size + 8)[0]
 header[4] += 1
-Path('out-of-range').write_bytes(fmt.pack(*header) + struct.pack('<QII', 0, 3, 0)
+Path('out-of-range').write_bytes(fmt.pack(*header) + struct.pack('<QII', 0, flags, 0)
                                 + original[fmt.size:])
 PY
 if "$latc" validate-module-tbset module.so out-of-range 2>validate-reject.log; then

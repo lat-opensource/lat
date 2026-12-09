@@ -730,7 +730,7 @@ static int prepare_sealed_guest(void)
     if (lat_pe_image_has_magic_fd_v2(fd)) {
         int view = syscall(SYS_memfd_create, "latc-stage1-pe-view",
                            MFD_CLOEXEC | MFD_ALLOW_SEALING);
-        if (view < 0 || lat_pe_image_read_fd_v2(fd, &bundle_pe_image, NULL, 0) ||
+        if (view < 0 || lat_pe_image_read_x86_fd_v2(fd, &bundle_pe_image, NULL, 0) ||
             write_pe_worker_view(fd, view, &bundle_pe_image) ||
             fcntl(view, F_ADD_SEALS, SEALED_GUEST_SEALS) ||
             fstat(view, &sealed_pe_view_stat)) {
@@ -739,6 +739,7 @@ static int prepare_sealed_guest(void)
         }
         sealed_pe_view_fd = view;
         bundle_pe_source_fd = fd;
+        prepare_pe32_highlow(fd, &bundle_pe_image);
     }
 #endif
     bundle_footer = footer;

@@ -185,6 +185,50 @@ def test_worker(latc, runner, wine, work, pe32, fixup=None, direct_call=False,
     assert missing.read_bytes() == keys.read_bytes()
 
 
+def test_static_pe32(latc, work, config):
+    pe, keys = (work / name for name in ("source.exe", "keys"))
+    base, source = fixture(True)
+    # More than 15 INC instructions cannot be parsed as a chain of REX prefixes.
+    source[0x410:0x422] = b"\x40" * 16 + b"\x75\x0e"
+    source[0x422:0x428] = b"\xe8\x19\x00\x00\x00\xc3"
+    source[0x430:0x433] = b"\xff\xe0\xcc"  # Indirect jump: no fallthrough.
+    for offset in (0x440, 0x450, 0x460, 0x470):
+        source[offset] = 0xc3
+    directories = 0x98 + 96
+    struct.pack_into("<II", source, directories, 0x2040, 40)
+    struct.pack_into("<II", source, 0x640 + 20, 1, 0)
+    struct.pack_into("<I", source, 0x640 + 28, 0x2080)
+    struct.pack_into("<I", source, 0x680, 0x1050)
+    struct.pack_into("<II", source, directories + 9 * 8, 0x20a0, 24)
+    struct.pack_into("<I", source, 0x6a0 + 12, base + 0x20c0)
+    struct.pack_into("<II", source, 0x6c0, base + 0x1060, 0)
+    # The i386 exception directory must not seed AMD64 .pdata entries.
+    struct.pack_into("<II", source, directories + 3 * 8, 0x20d0, 12)
+    struct.pack_into("<III", source, 0x6d0, 0x1070, 0x1071, 0)
+    pe.write_bytes(source)
+    emit = [latc, "emit-static-tbset", pe, "-o", keys]
+    run(emit, "requires an effective translation configuration")
+    run(emit + ["--translation-config", config])
+    data = keys.read_bytes()
+    entries = [ENTRY, 0x1022, 0x1027, 0x1030, 0x1040, 0x1050, 0x1060]
+    assert list(RECORD.iter_unpack(data[HEADER.size:])) == [
+        (rva, PARALLEL, 0) for rva in entries]
+    env = os.environ | {"LATC_TBSET_SELECTION": "exact-static",
+                        "LATC_WRITE_PLAN_CFG": "0",
+                        "LATC_SINGLE_GEN_CONFIG_VERIFY": str(config)}
+    plan = work / "plan"
+    run([latc, "plan-tbset", pe, keys, plan, "--static", "--batch-size", "4"], env=env)
+    parts = run([latc, "list-tbplan", pe, plan]).splitlines()
+    first, second = (work / name for name in ("first", "second"))
+    run([latc, "split-tbset", keys, first, second, pe])
+    assert len(parts) == 2
+    assert all(line.startswith("exact-static ") for line in parts)
+    assert b"".join((plan / line.split()[1]).read_bytes()[HEADER.size:]
+                    for line in parts) == data[HEADER.size:]
+    assert (first.read_bytes()[HEADER.size:] + second.read_bytes()[HEADER.size:]
+            == data[HEADER.size:])
+
+
 if __name__ == "__main__":
     if len(sys.argv) not in (2, 4):
         sys.exit(f"usage: {sys.argv[0]} LATC [RUNNER WINE_ELF]")
@@ -199,6 +243,9 @@ if __name__ == "__main__":
                             work, pe32)
         if len(sys.argv) == 4:
             runner, wine = (Path(path).resolve() for path in sys.argv[2:])
+            work = Path(directory) / "i386-static"
+            work.mkdir()
+            test_static_pe32(latc, work, Path(directory) / "i386" / "effective")
             for fixup in (ENTRY - 4, ENTRY + 1, ENTRY + 7):
                 work = Path(directory) / f"i386-fixup-{fixup:x}"
                 work.mkdir()

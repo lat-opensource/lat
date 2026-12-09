@@ -102,6 +102,16 @@ int lat_tb_key_set_sort_unique(LatTbKeySet *set,
     return sort_unique(set, code64_flags, error, error_size);
 }
 
+int lat_tb_key_set_sort_unique_mode(LatTbKeySet *set, uint32_t flags,
+                                    char *error, size_t error_size)
+{
+    if (!key_mode_valid(flags)) {
+        errno = EINVAL;
+        return fail(error, error_size, "invalid TB key mode");
+    }
+    return sort_unique(set, flags, error, error_size);
+}
+
 static int read_all_at(int fd, void *data, size_t size, off_t offset)
 {
     unsigned char *cursor = data;

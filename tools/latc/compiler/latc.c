@@ -63,7 +63,7 @@ static void usage(const char *name)
     fprintf(stderr, "  %s emit-module-tbset MODULE -o TBSET\n", name);
     fprintf(stderr, "  %s missing-module-tbset MODULE TBSET -o DELTA\n", name);
     fprintf(stderr, "  %s validate-native-base MODULE NATIVE_IMAGE\n", name);
-    fprintf(stderr, "  %s split-tbset TBSET LEFT RIGHT\n", name);
+    fprintf(stderr, "  %s split-tbset TBSET LEFT RIGHT [SOURCE]\n", name);
     fprintf(stderr, "  %s plan-tbset X86_ELF TBSET DIRECTORY"
                     " [--static] [--batch-size N] [--work-budget N]"
                     " [--translation-config FILE]\n", name);
@@ -179,14 +179,20 @@ static int print_file_digests(int count, char **paths)
     return fflush(stdout) != 0;
 }
 
-static int split_tbset(const char *input, const char *left, const char *right)
+static int split_tbset(const char *input, const char *left, const char *right,
+                        const char *source)
 {
     LatTbKeySet keys = {0};
     char error[256] = {0};
     const char *paths[] = {left, right};
     bool created[2] = {false, false};
-    int result = lat_tb_key_set_read_file(input, NULL, &keys,
-                                          error, sizeof(error));
+    uint32_t flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL;
+    int result = source ? latc_tbset_source_flags(source, &flags, error,
+                                                  sizeof(error)) : 0;
+    if (!result) {
+        result = lat_tb_key_set_read_file_mode(input, NULL, NULL, flags, &keys,
+                                               error, sizeof(error));
+    }
     if (!result && keys.count < 2) {
         snprintf(error, sizeof(error), "TB set cannot be split further");
         result = -1;
@@ -204,7 +210,7 @@ static int split_tbset(const char *input, const char *left, const char *right)
             break;
         }
         created[i] = true;
-        result = lat_tb_key_set_write_fd(fd, &part, error, sizeof(error));
+        result = lat_tb_key_set_write_fd_mode(fd, &part, flags, error, sizeof(error));
         if (close(fd) && !result) {
             snprintf(error, sizeof(error), "cannot close split TB set: %s",
                      strerror(errno));
@@ -1001,11 +1007,11 @@ int main(int argc, char **argv)
         return 0;
     }
     if (strcmp(argv[1], "split-tbset") == 0) {
-        if (argc != 5) {
+        if (argc != 5 && argc != 6) {
             usage(argv[0]);
             return 2;
         }
-        return split_tbset(argv[2], argv[3], argv[4]);
+        return split_tbset(argv[2], argv[3], argv[4], argc == 6 ? argv[5] : NULL);
     }
     bool sharded_emit = !strcmp(argv[1], "emit-aot-v2-shards");
     if (sharded_emit || strcmp(argv[1], "emit-aot-v2") == 0) {

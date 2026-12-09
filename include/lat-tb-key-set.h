@@ -61,6 +61,8 @@ int lat_tb_key_set_append_submission_config(int fd, const void *config,
     size_t size, char *error, size_t error_size);
 int lat_tb_key_set_sort_unique(LatTbKeySet *set,
                                char *error, size_t error_size);
+int lat_tb_key_set_sort_unique_mode(LatTbKeySet *set, uint32_t flags,
+                                    char *error, size_t error_size);
 int lat_tb_key_set_union(const LatTbKeySet *left, const LatTbKeySet *right,
                          LatTbKeySet *result,
                          char *error, size_t error_size);

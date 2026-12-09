@@ -119,7 +119,8 @@ static int plan_fsync(int fd, gint64 *sync_us)
 }
 
 static int save_shard(const char *directory, GKeyFile *manifest, size_t index,
-                       unsigned kind, const LatTbKeySet *keys, GPtrArray *created,
+                       unsigned kind, const LatTbKeySet *keys, uint32_t flags,
+                       GPtrArray *created,
                        gint64 *sync_us, char *error, size_t error_size)
 {
     char *name = g_strdup_printf("%s-%08zu.tbset", kind ? "static" : "required", index);
@@ -129,7 +130,7 @@ static int save_shard(const char *directory, GKeyFile *manifest, size_t index,
     int result = fd < 0 ? fail(error, error_size, "cannot create plan shard") : 0;
     if (fd >= 0) {
         g_ptr_array_add(created, g_strdup(path));
-        result = lat_tb_key_set_write_fd(fd, keys, error, error_size);
+        result = lat_tb_key_set_write_fd_mode(fd, keys, flags, error, error_size);
         if (!result && (fchmod(fd, 0400) || plan_fsync(fd, sync_us)))
             result = fail(error, error_size, "cannot synchronize plan shard");
         if (close(fd) && !result) result = fail(error, error_size, "cannot close plan shard");
@@ -212,6 +213,7 @@ static int tbplan_write(const char *source, const char *input, const char *direc
     CfgProgram program = {0};
     CfgAnalyzeOptions options = {.resolve_jump_tables = true};
     LatTbKeySet requested = {0};
+    uint32_t flags = LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL;
     uint8_t digest[32];
     GArray *sets[2] = {g_array_new(FALSE, FALSE, sizeof(LatTbKey)),
                        g_array_new(FALSE, FALSE, sizeof(LatTbKey))};
@@ -234,7 +236,9 @@ static int tbplan_write(const char *source, const char *input, const char *direc
             fail(error, error_size, "cannot hash exact static plan source");
             goto out;
         }
-        if (lat_tb_key_set_read_file(input, digest, &requested, error, error_size))
+        if (latc_tbset_source_flags(source, &flags, error, error_size) ||
+            lat_tb_key_set_read_file_mode(input, digest, NULL, flags, &requested,
+                                          error, error_size))
             goto out;
         discovery_us = latc_cfg_timing_elapsed(cfg_start);
         goto write_shards;
@@ -387,7 +391,7 @@ write_shards:;
             LatTbKeySet part = {.keys = keys + i,
                 .count = MIN(batch_size, count - i), .sequence = requested.sequence};
             memcpy(part.source_sha256, digest, 32);
-            if (save_shard(output_dir, manifest, shards++, kind, &part, created,
+            if (save_shard(output_dir, manifest, shards++, kind, &part, flags, created,
                              sync_time, error, error_size)) goto out;
             for (size_t j = 0; j < part.count; j++) hash_key(sum, kind, &part.keys[j]);
             total += part.count;
@@ -567,7 +571,9 @@ static int inspect_plan(const char *source, const char *directory, const char *m
         !g_key_file_get_boolean(manifest, "plan", "complete", NULL) ||
         !shards || shards > G_MAXUINT) goto out;
     uint8_t digest[32];
-    if (strlen(actual_source) != 64) goto out;
+    uint32_t flags;
+    if (strlen(actual_source) != 64 ||
+        latc_tbset_source_flags(source, &flags, error, error_size)) goto out;
     for (unsigned i = 0; i < 32; i++) digest[i] =
         (g_ascii_xdigit_value(actual_source[2*i]) << 4) | g_ascii_xdigit_value(actual_source[2*i+1]);
     uint64_t total = 0;
@@ -589,7 +595,8 @@ static int inspect_plan(const char *source, const char *directory, const char *m
         bool valid = name && !strcmp(name, expected) && mode &&
             (kind || !strcmp(mode, "exact")) && sha && actual_sha && !strcmp(sha, actual_sha) &&
             count && count <= LAT_AOT_V2_TBSET_RECORD_LIMIT && private_file(shard_path) &&
-            !lat_tb_key_set_read_file(shard_path, digest, &keys, error, error_size) &&
+            !lat_tb_key_set_read_file_mode(shard_path, digest, NULL, flags, &keys,
+                                           error, error_size) &&
             count == keys.count && kind >= previous_kind;
         for (size_t j = 0; valid && j < keys.count; j++) {
             if (have_previous && kind == previous_kind && compare_key(&previous, &keys.keys[j]) >= 0)

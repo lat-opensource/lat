@@ -172,7 +172,6 @@ typedef struct LatAotV2ModuleStats {
     char journal_epoch[33];
     uint64_t journal_id;
     uint64_t pe32_image_size;
-    _Atomic bool cold_pe32_bitmap_failed;
     _Atomic(LatKeyBitmap *) key_bitmap;
     struct LatAotV2ModuleStats *next;
 } LatAotV2ModuleStats;
@@ -965,8 +964,6 @@ bool latc_aot_v2_fd_is_protected(int host_fd)
 
 typedef struct LatAotV2KeyRetry {
     CPUState *cpu;
-    LatAotV2ModuleStats *pe32_stats;
-    LatTbKey pe32_key;
     target_ulong pc;
     target_ulong outer_pc;
     target_ulong resume_pc;
@@ -3062,71 +3059,6 @@ static bool pe32_compat_mode(const CPUX86State *env)
           env->segs[R_DS].base | env->segs[R_ES].base);
 }
 
-typedef struct LatColdPe32Seen {
-    uint32_t pc;
-    uint64_t epoch;
-} LatColdPe32Seen;
-
-static GPrivate cold_pe32_seen = G_PRIVATE_INIT(g_free);
-static _Atomic uint64_t cold_pe32_mapping_epoch = 1;
-#define LAT_COLD_PE32_SEEN_SIZE 1024
-
-static void note_cold_pe32_dispatch(CPUState *cpu, uint64_t pc, uint32_t cflags)
-{
-    CPUX86State *env = cpu ? cpu->env_ptr : NULL;
-    const uint32_t unsupported = CF_COUNT_MASK | CF_LAST_IO | CF_MEMI_ONLY |
-                                 CF_USE_ICOUNT | CF_INVALID;
-
-    if (!env || pc > UINT32_MAX || !pe32_compat_mode(env) ||
-        !(cflags & CF_PARALLEL) || (cflags & unsupported) ||
-        !single_cold_live_config_valid) {
-        return;
-    }
-    unsigned index = (pc ^ (pc >> 12)) & (LAT_COLD_PE32_SEEN_SIZE - 1);
-    LatColdPe32Seen *seen = g_private_get(&cold_pe32_seen);
-    uint64_t epoch = atomic_load_explicit(&cold_pe32_mapping_epoch,
-                                          memory_order_acquire);
-    if (seen && seen[index].pc == pc && seen[index].epoch == epoch) {
-        return;
-    }
-    if (!latx_translation_config_matches_live(
-            env, cflags, &single_cold_live_config, true)) {
-        return;
-    }
-    mmap_lock();
-    epoch = atomic_load_explicit(&cold_pe32_mapping_epoch, memory_order_relaxed);
-    promote_pe32_header(pc);
-    LatGuestPeSourceV2 pe;
-    if (pe_source_for_pc(pc, &pe) && pe.machine == LAT_PE_MACHINE_I386) {
-        LatAotV2ModuleStats *stats = pe_stats_for_pc(pc, false);
-        if (stats && stats->pe32 && stats->source_fd >= 0) {
-            LatTbKey key = { .guest_rva = pe.rva, .flags = LAT_AOT_TB_PARALLEL };
-            LatKeyBitmap *bitmap = atomic_load_explicit(&stats->key_bitmap,
-                                                        memory_order_acquire);
-            if (bitmap) {
-                commit_bitmap_key(bitmap, &key);
-                if (!seen) {
-                    seen = g_new0(LatColdPe32Seen, LAT_COLD_PE32_SEEN_SIZE);
-                    g_private_set(&cold_pe32_seen, seen);
-                }
-                seen[index] = (LatColdPe32Seen){ .pc = pc, .epoch = epoch };
-            } else if (key_retry.scope_active && key_retry.cpu == cpu &&
-                       !key_retry.pending && !atomic_load_explicit(
-                           &stats->cold_pe32_bitmap_failed, memory_order_acquire)) {
-                /* Attach outside the CPU and mmap critical sections. */
-                mmap_unlock();
-                key_retry.pc = pc;
-                key_retry.pe32_stats = stats;
-                key_retry.pe32_key = key;
-                key_retry.pending = true;
-                cpu->exception_index = LATC_AOT_V2_KEY_RETRY;
-                cpu_loop_exit(cpu);
-            }
-        }
-    }
-    mmap_unlock();
-}
-
 void latc_aot_v2_note_jit_key(target_ulong guest_pc, uint32_t cflags)
 {
     if (cached_disable_exec && lat_aot_read_only()) {
@@ -4072,7 +4004,8 @@ static void note_pe_image(int fd, uint64_t guest_start,
         lat_guest_pe_inspect_mapping_v2(fd, guest_start, mapping_size,
                                        file_offset, &info, &file_stat,
                                        error, sizeof(error));
-    if (!inspected && !image_view && info.machine == LAT_PE_MACHINE_I386 &&
+    if (!inspected && !cold_path_marks && !image_view &&
+        info.machine == LAT_PE_MACHINE_I386 &&
         info.guest_base != info.preferred_base) {
         /* Wine may still be applying fixups. Promote the header when this
          * image is first used and the full executable view can be checked.
@@ -4086,7 +4019,7 @@ static void note_pe_image(int fd, uint64_t guest_start,
         errno = ENOEXEC;
         inspected = -1;
     }
-    if (!inspected && cold_path_marks && info.machine != LAT_PE_MACHINE_I386) {
+    if (!inspected && cold_path_marks) {
         mark_cold_path(fd);
         return;
     }
@@ -4099,7 +4032,7 @@ static void note_pe_image(int fd, uint64_t guest_start,
             file_stat.st_uid == geteuid() && file_stat.st_nlink == 1 &&
             !(file_stat.st_mode & 0222) &&
             trusted_pe_digest(lat_aot_cache_path(), &file_stat, digest);
-        if (!cold_path_marks && !reused && !identity_hit && info.exec_range_count &&
+        if (!reused && !identity_hit && info.exec_range_count &&
             !getenv("LATX_AOT_V2_DISABLE_PE_LOAD")) {
             start_pe_pipeline(&file_stat, &pipeline);
         }
@@ -4180,7 +4113,7 @@ static void note_pe_image(int fd, uint64_t guest_start,
                             mapped_pe_bytes_match(source));
                 }
             }
-            if (!cold_path_marks && covers_exec &&
+            if (covers_exec &&
                 !getenv("LATX_AOT_V2_DISABLE_PE_LOAD")) {
                 register_pe_source_with_pipeline(
                     source, thread_cpu ? thread_cpu->tcg_cflags : 0, &pipeline);
@@ -4241,9 +4174,15 @@ static void note_pe32_header(int fd, uint64_t base, uint64_t size)
         .guest_start = base, .mapping_size = image.image_size,
         .header_end = base + size, .image_view = true,
     };
-    if (!needs_promotion || lat_guest_pe_inspect_image_v2(fd, base, image.image_size,
+    if ((!cold_path_marks && !needs_promotion) ||
+        lat_guest_pe_inspect_image_v2(fd, base, image.image_size,
             &candidate.info, &candidate.file_stat, NULL, 0) ||
         !mapped_pe_header_matches(&candidate.info)) {
+        return;
+    }
+    if (cold_path_marks) {
+        /* Wine may map only the PE32 headers from this file. */
+        mark_cold_path(fd);
         return;
     }
     candidate.fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
@@ -4632,10 +4571,6 @@ bool latc_aot_v2_invalidate_range(CPUState *cpu, uint64_t guest_start,
     }
     if (reason != LATC_AOT_V2_INVALIDATE_CODE_WRITE &&
         reason != LATC_AOT_V2_INVALIDATE_PROTECTION) {
-        if (cold_path_marks && guest_start <= UINT32_MAX) {
-            atomic_fetch_add_explicit(&cold_pe32_mapping_epoch, 1,
-                                      memory_order_release);
-        }
         remove_source_mappings_locked(guest_start, guest_end);
         for (LatAotV2ModuleStats *stats = atomic_load_explicit(
                  &module_stats, memory_order_acquire); stats; stats = stats->next) {
@@ -7166,10 +7101,6 @@ static LatKeyBitmap *ensure_key_bitmap(LatAotV2ModuleStats *stats,
             atomic_store_explicit(&stats->key_bitmap, bitmap, memory_order_release);
         } else {
             g_strlcpy(message, error ? strerror(error) : attach.error, size);
-            if (stats->pe32) {
-                atomic_store_explicit(&stats->cold_pe32_bitmap_failed, true,
-                                      memory_order_release);
-            }
         }
     }
     pthread_mutex_unlock(&submission_lock);
@@ -7195,25 +7126,6 @@ bool latc_aot_v2_key_retry_service(CPUState *cpu)
 {
     if (!key_retry.pending) return false;
     g_assert(!have_mmap_lock() && !cpu->running && !cpu_in_exclusive_context(cpu));
-    if (key_retry.pe32_stats) {
-        LatAotV2ModuleStats *stats = key_retry.pe32_stats;
-        char error[256] = {0};
-        LatKeyBitmap *bitmap = ensure_key_bitmap(stats, error, sizeof(error));
-        if (bitmap) {
-            commit_bitmap_key(bitmap, &key_retry.pe32_key);
-        } else {
-            char source[65];
-            digest_hex(stats->source_sha256, source);
-            fprintf(stderr, "latx: cold PE32 journal attachment failed for %s: %s\n",
-                    source, error);
-            atomic_fetch_add_explicit(&compiler_submission_failures, 1,
-                                      memory_order_relaxed);
-        }
-        key_retry.pe32_stats = NULL;
-        key_retry.pending = false;
-        cpu->cflags_next_tb = key_retry.outer_cflags;
-        return true;
-    }
     drain_mappings();
     if (key_bitmap_enabled) {
         sync_lookup_pe_manifest(key_retry.pc);
@@ -7553,8 +7465,6 @@ bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
                              uint32_t cflags, LatcAotV2Target *result)
 {
     if (cold_path_marks) {
-        /* Unlike TB generation, this path does not see speculative targets. */
-        note_cold_pe32_dispatch(cpu, guest_pc, cflags);
         return false;
     }
     if (cached_disable_exec ||
