@@ -349,6 +349,8 @@ static __thread bool aot_v2_execution_active;
 /* A retained reader is idle unless generated code is executing. */
 static __thread LatAotModuleInstanceV2 *aot_v2_reader_instance;
 static bool reuse_read_only_dispatch_reader;
+static bool read_only_mapping_enabled;
+static bool count_dispatch_lookups;
 
 static inline LatAotModuleInstanceV2 *aot_v2_execution_instance(void)
 {
@@ -990,6 +992,7 @@ static bool cached_trace_jit_generated;
 static bool cached_disable_jrra_stack;
 static bool cached_trace_lookup;
 static bool cached_trace_pe_entry;
+static bool cached_trace_dispatch_misses;
 static bool cached_filter_exec_source;
 static bool trusted_cache_identities;
 
@@ -1213,6 +1216,11 @@ void latc_aot_v2_consume_environment(void)
     trusted_cache_identities = lat_aot_read_only() &&
         (!trusted_identities || !strcmp(trusted_identities, "1"));
     reuse_read_only_dispatch_reader = lat_aot_read_only();
+    read_only_mapping_enabled = reuse_read_only_dispatch_reader &&
+                                latc_aot_v2_mapping_enabled();
+    count_dispatch_lookups = !read_only_mapping_enabled ||
+        getenv("LATX_AOT_V2_REPORT") || getenv("LATX_AOT_V2_STATS_OUT");
+    cached_trace_dispatch_misses = getenv("LATX_AOT_V2_TRACE_MISSES") != NULL;
     cached_disable_jrra_stack = getenv("LATX_AOT_V2_DISABLE_JRRA_STACK") != NULL;
     if (cached_disable_jrra_stack) {
         option_jr_ra_stack = 0;
@@ -3061,9 +3069,12 @@ static bool pe32_compat_mode(const CPUX86State *env)
 
 void latc_aot_v2_note_jit_key(target_ulong guest_pc, uint32_t cflags)
 {
-    if (cached_disable_exec && lat_aot_read_only()) {
-        /* Keep PE discovery at first translation, without dispatching AOT. */
-        sync_lookup_pe_manifest(guest_pc);
+    if (read_only_mapping_enabled) {
+        if (cached_disable_exec) {
+            /* Keep PE discovery at first translation in load-only mode. */
+            sync_lookup_pe_manifest(guest_pc);
+        }
+        /* Read-only mode has no submission socket. Only tracing needs keys. */
         if (!trace_jit_key(guest_pc)) {
             return;
         }
@@ -7468,7 +7479,7 @@ bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
         return false;
     }
     if (cached_disable_exec ||
-        !latc_aot_v2_mapping_enabled()) {
+        (!read_only_mapping_enabled && !latc_aot_v2_mapping_enabled())) {
         return false;
     }
     latc_aot_v2_drop_idle_reader();
@@ -7612,8 +7623,7 @@ bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
     uint64_t inactive_generation = atomic_load_explicit(
         &registry_generation, memory_order_acquire);
     if (!atomic_load_explicit(&active, memory_order_acquire)) {
-        bool track = dispatch_miss_tracking_enabled() ||
-            getenv("LATX_AOT_V2_TRACE_MISSES") != NULL;
+        bool track = cached_trace_dispatch_misses || dispatch_miss_tracking_enabled();
         LatAotV2ModuleStats *stats = track ? module_stats_for_pc(guest_pc) :
                                            NULL;
         set_registry_miss_target(result, guest_pc, cflags,
@@ -7691,8 +7701,7 @@ bool latc_aot_v2_find_target(CPUState *cpu, target_ulong guest_pc,
                     continue;
                 }
             }
-            bool track = dispatch_miss_tracking_enabled() ||
-                getenv("LATX_AOT_V2_TRACE_MISSES") != NULL;
+            bool track = cached_trace_dispatch_misses || dispatch_miss_tracking_enabled();
             if (track) {
                 stats = module_stats_for_pc(guest_pc);
             }
@@ -7912,7 +7921,8 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
     }
     aot_v2_execution_active = true;
     if (is_pe) {
-        if (runtime->stats && target->guest_pc >= instance->guest_load_bias) {
+        if (unlikely(count_dispatch_lookups) && runtime->stats &&
+            target->guest_pc >= instance->guest_load_bias) {
             atomic_store_explicit(&runtime->stats->last_aot_rva,
                                   target->guest_pc - instance->guest_load_bias,
                                   memory_order_relaxed);
@@ -7932,12 +7942,13 @@ bool latc_aot_v2_activate_target(CPUState *cpu,
             target->guest_slot_count);
     }
 #endif
-    /* Count successful C dispatches on both the registry and cached paths. */
-    LatAotV2DispatchKind kind = is_pe ? LAT_AOT_V2_DISPATCH_PE :
-                                      LAT_AOT_V2_DISPATCH_ELF;
-    _Atomic uint64_t *lookups = runtime->stats ? runtime->stats->aot_lookups :
-                                              unattributed_aot_lookups;
-    atomic_fetch_add_explicit(&lookups[kind], 1, memory_order_relaxed);
+    if (unlikely(count_dispatch_lookups)) {
+        LatAotV2DispatchKind kind = is_pe ? LAT_AOT_V2_DISPATCH_PE :
+                                          LAT_AOT_V2_DISPATCH_ELF;
+        _Atomic uint64_t *lookups = runtime->stats ? runtime->stats->aot_lookups :
+                                                  unattributed_aot_lookups;
+        atomic_fetch_add_explicit(&lookups[kind], 1, memory_order_relaxed);
+    }
     if (unlikely(coverage_window_image)) {
         coverage_c_hit(env);
     }
