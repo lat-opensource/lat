@@ -81,6 +81,15 @@ void latc_aot_v2_consume_environment(void)
 {
 }
 
+const char *latc_aot_v2_auto_pe_manifest_env(const char *exec_path)
+{
+    return NULL;
+}
+
+void latc_aot_v2_note_pe_manifest_open(const char *path)
+{
+}
+
 bool latc_aot_v2_strict_enabled(void)
 {
     return false;

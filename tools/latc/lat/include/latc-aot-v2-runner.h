@@ -38,6 +38,9 @@ typedef enum LatcAotV2InvalidationReason {
 
 /* Serialize AOT state across fork and retain registered modules in the child. */
 void latc_aot_v2_consume_environment(void);
+#define LATX_AOT_V2_PE_MANIFEST_ENV "LATX_AOT_V2_PE_MANIFEST"
+const char *latc_aot_v2_auto_pe_manifest_env(const char *exec_path);
+void latc_aot_v2_note_pe_manifest_open(const char *path);
 bool latc_aot_v2_strict_enabled(void);
 void latc_aot_v2_fork_start(void);
 void latc_aot_v2_fork_end(CPUState *cpu, bool child);

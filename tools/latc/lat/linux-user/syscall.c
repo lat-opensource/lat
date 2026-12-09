@@ -13953,6 +13953,9 @@ static int do_openat(void *cpu_env, int dirfd, const char *pathname, int flags, 
         errno = EACCES;
         return -1;
     }
+    if (opened >= 0 && (flags & (O_CREAT | O_APPEND)) == (O_CREAT | O_APPEND)) {
+        latc_aot_v2_note_pe_manifest_open(pathname);
+    }
     return opened;
 }
 

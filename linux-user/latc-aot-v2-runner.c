@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include "qemu/thread.h"
 #include "qemu/rcu.h"
+#include "qemu/uuid.h"
 
 #include "qemu.h"
 #include "exec/exec-all.h"
@@ -231,6 +232,8 @@ static _Atomic size_t wine_dispatcher_probe_generation = SIZE_MAX;
 static _Atomic size_t module_stats_count;
 static _Atomic uint64_t pe_manifest_resync_begin;
 static _Atomic uint64_t pe_manifest_resync_end;
+static _Atomic int64_t pe_manifest_empty_until;
+#define LAT_AOT_V2_PE_MANIFEST_EMPTY_RETRY_US 1000
 static bool prepared;
 static _Atomic bool active;
 /* Invalidates cached registry misses when module membership changes. */
@@ -410,6 +413,10 @@ static bool key_journal_enabled;
 static bool key_bitmap_enabled;
 static bool pe_source_only_cold;
 static bool cold_path_marks;
+static char *auto_pe_manifest_env;
+static const char *auto_pe_manifest_path;
+static pid_t auto_pe_manifest_owner;
+static _Atomic bool auto_pe_manifest_opened;
 static GHashTable *cold_marked_paths;
 static GQueue cold_pending_paths = G_QUEUE_INIT;
 static _Atomic bool pending_cold_pe_sources;
@@ -685,6 +692,10 @@ void latc_aot_v2_session_detach(void)
 #ifndef CONFIG_LOONGARCH_NEW_WORLD
     submit_runtime_tbsets();
 #endif
+    if (atomic_load_explicit(&auto_pe_manifest_opened, memory_order_acquire) &&
+        auto_pe_manifest_owner == getpid()) {
+        unlink(auto_pe_manifest_path);
+    }
     if (!atomic_exchange_explicit(&session_active, false,
                                   memory_order_acq_rel)) {
         return;
@@ -760,7 +771,8 @@ char **latc_aot_v2_prepare_exec_env(char **envp)
 {
     bool warm = lat_aot_read_only(), cold = lat_aot_single_generation_cold();
     bool session = !warm && atomic_load_explicit(&session_active, memory_order_acquire);
-    if (!warm && !cold && !session && !coverage_window_path) {
+    if (!warm && !cold && !session && !coverage_window_path &&
+        !auto_pe_manifest_env) {
         return envp;
     }
     size_t count = 0;
@@ -771,7 +783,8 @@ char **latc_aot_v2_prepare_exec_env(char **envp)
     for (size_t i = 0; i < count; i++) {
         if (((warm || cold) && single_env_reserved(envp[i])) ||
             coverage_env_reserved(envp[i]) ||
-            session_env_reserved(envp[i])) continue;
+            session_env_reserved(envp[i]) ||
+            (auto_pe_manifest_env && !strcmp(envp[i], auto_pe_manifest_env))) continue;
         prepared[used++] = envp[i];
     }
     if (coverage_window_path) {
@@ -983,6 +996,61 @@ static bool cached_trace_pe_entry;
 static bool cached_filter_exec_source;
 static bool trusted_cache_identities;
 
+const char *latc_aot_v2_auto_pe_manifest_env(const char *exec_path)
+{
+    if (!lat_aot_read_only() || cached_pe_manifest) {
+        return NULL;
+    }
+
+    const char *name = strrchr(exec_path, '/');
+    name = name ? name + 1 : exec_path;
+    if (strcmp(name, "wine") && strcmp(name, "wine64") &&
+        strcmp(name, "wine-preloader") && strcmp(name, "wine64-preloader")) {
+        return NULL;
+    }
+
+    const char *cache = lat_aot_cache_path();
+    struct stat st;
+    if (!cache || lstat(cache, &st) || !S_ISDIR(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 0022)) {
+        return NULL;
+    }
+
+    /* Give each Wine exec a fresh sidecar; never replay addresses from disk. */
+    QemuUUID uuid;
+    char uuid_string[UUID_FMT_LEN + 1];
+    qemu_uuid_generate(&uuid);
+    qemu_uuid_unparse(&uuid, uuid_string);
+    auto_pe_manifest_owner = getpid();
+    g_autofree char *filename = g_strdup_printf("pe-map-%d-%s.manifest",
+                                                auto_pe_manifest_owner, uuid_string);
+    g_autofree char *path = g_build_filename(cache, filename, NULL);
+    if (strlen(path) >= PATH_MAX) {
+        return NULL;
+    }
+    auto_pe_manifest_env = g_strdup_printf(LATX_AOT_V2_PE_MANIFEST_ENV "=%s", path);
+    auto_pe_manifest_path = auto_pe_manifest_env + sizeof(LATX_AOT_V2_PE_MANIFEST_ENV);
+    return auto_pe_manifest_env;
+}
+
+void latc_aot_v2_note_pe_manifest_open(const char *path)
+{
+    if (auto_pe_manifest_path &&
+        !atomic_load_explicit(&auto_pe_manifest_opened, memory_order_relaxed) &&
+        !strcmp(path, auto_pe_manifest_path)) {
+        atomic_store_explicit(&auto_pe_manifest_opened, true, memory_order_release);
+    }
+}
+
+static const char *pe_manifest_path(void)
+{
+    if (auto_pe_manifest_path) {
+        return atomic_load_explicit(&auto_pe_manifest_opened, memory_order_acquire) ?
+            auto_pe_manifest_path : NULL;
+    }
+    return cached_pe_manifest;
+}
+
 static bool coverage_open(void)
 {
     return coverage_window_image && latc_coverage_is_open(coverage_window);
@@ -1181,7 +1249,8 @@ void latc_aot_v2_consume_environment(void)
     cached_trace_pe_entry = cached_trace_lookup ||
         (cached_trace_lookup_source && *cached_trace_lookup_source) ||
         (cached_trace_tb_pc && *cached_trace_tb_pc) || cached_trace_key;
-    cached_pe_manifest = getenv("LATX_AOT_V2_PE_MANIFEST");
+    cached_pe_manifest = lat_aot_single_generation_cold() ? NULL :
+        getenv(LATX_AOT_V2_PE_MANIFEST_ENV);
     const char *trace_jit = getenv("LATX_AOT_V2_TRACE_JIT_GENERATED");
     cached_trace_jit_generated = trace_jit && !strcmp(trace_jit, "1");
 }
@@ -1475,6 +1544,7 @@ void latc_aot_v2_fork_end(CPUState *cpu, bool child)
                               memory_order_release);
     }
     atomic_fetch_add_explicit(&registry_generation, 1, memory_order_release);
+    atomic_store_explicit(&pe_manifest_empty_until, 0, memory_order_relaxed);
     if (getenv("LATX_AOT_V2_REPORT") &&
         atomic_load_explicit(&active, memory_order_acquire)) {
         static const char message[] =
@@ -2895,28 +2965,36 @@ static LatAotV2ModuleStats *live_pe_stats_for_pc(uint64_t guest_pc)
     return pe_stats_for_pc(guest_pc, true);
 }
 
-static bool pe_manifest_changed(const char *manifest)
+static bool pe_manifest_status(const char *manifest, struct stat *status)
+{
+    int result = stat(manifest, status);
+    if ((result && errno == ENOENT) ||
+        (!result && S_ISREG(status->st_mode) && !status->st_size)) {
+        atomic_store_explicit(&pe_manifest_empty_until,
+            g_get_monotonic_time() + LAT_AOT_V2_PE_MANIFEST_EMPTY_RETRY_US,
+            memory_order_relaxed);
+        return false;
+    }
+    return !result && S_ISREG(status->st_mode);
+}
+
+static bool pe_manifest_changed(const char *manifest, const struct stat *current)
 {
     static pthread_mutex_t signature_lock = PTHREAD_MUTEX_INITIALIZER;
     static char signature_path[4096];
     static struct stat signature;
-    struct stat current;
-
-    if (stat(manifest, &current) || !S_ISREG(current.st_mode)) {
-        return false;
-    }
     pthread_mutex_lock(&signature_lock);
     bool changed = strcmp(signature_path, manifest) ||
-        signature.st_dev != current.st_dev ||
-        signature.st_ino != current.st_ino ||
-        signature.st_size != current.st_size ||
-        signature.st_mtim.tv_sec != current.st_mtim.tv_sec ||
-        signature.st_mtim.tv_nsec != current.st_mtim.tv_nsec ||
-        signature.st_ctim.tv_sec != current.st_ctim.tv_sec ||
-        signature.st_ctim.tv_nsec != current.st_ctim.tv_nsec;
+        signature.st_dev != current->st_dev ||
+        signature.st_ino != current->st_ino ||
+        signature.st_size != current->st_size ||
+        signature.st_mtim.tv_sec != current->st_mtim.tv_sec ||
+        signature.st_mtim.tv_nsec != current->st_mtim.tv_nsec ||
+        signature.st_ctim.tv_sec != current->st_ctim.tv_sec ||
+        signature.st_ctim.tv_nsec != current->st_ctim.tv_nsec;
     if (changed) {
         snprintf(signature_path, sizeof(signature_path), "%s", manifest);
-        signature = current;
+        signature = *current;
     }
     pthread_mutex_unlock(&signature_lock);
     return changed;
@@ -2924,8 +3002,19 @@ static bool pe_manifest_changed(const char *manifest)
 
 static void sync_lookup_pe_manifest(target_ulong guest_pc)
 {
-    const char *manifest = cached_disable_exec ? cached_pe_manifest :
-                           getenv("LATX_AOT_V2_PE_MANIFEST");
+    const char *manifest = pe_manifest_path();
+    if (!manifest || !*manifest) return;
+    /* An optional producer may not exist. Do not probe an empty file for
+     * every guest PC, or read the clock on every dispatch. A new PE mmap
+     * clears the deadline so its next lookup can check immediately.
+     */
+    static __thread unsigned empty_checks;
+    int64_t empty_until = atomic_load_explicit(&pe_manifest_empty_until,
+                                               memory_order_relaxed);
+    if (empty_until && ((++empty_checks & 31u) ||
+                        g_get_monotonic_time() < empty_until)) {
+        return;
+    }
     uint64_t resync_begin = atomic_load_explicit(&pe_manifest_resync_begin,
                                                  memory_order_acquire);
     uint64_t resync_end = atomic_load_explicit(&pe_manifest_resync_end,
@@ -2933,13 +3022,19 @@ static void sync_lookup_pe_manifest(target_ulong guest_pc)
     bool resync = resync_begin && guest_pc >= resync_begin &&
                   guest_pc < resync_end;
 
-    if (!manifest || !*manifest) return;
     if (!resync && (pe_source_for_pc(guest_pc, NULL) ||
                     pe_source_image_registered_for_pc(guest_pc) ||
                     module_stats_for_pc(guest_pc))) {
         return;
     }
-    bool changed = pe_manifest_changed(manifest);
+    struct stat status;
+    if (!pe_manifest_status(manifest, &status)) {
+        return;
+    }
+    if (empty_until) {
+        atomic_store_explicit(&pe_manifest_empty_until, 0, memory_order_relaxed);
+    }
+    bool changed = pe_manifest_changed(manifest, &status);
     if (getenv("LATX_AOT_V2_TRACE_PE_CANDIDATES")) {
         fprintf(stderr,
                 "latx: PE manifest sync pid=%d pc=0x%llx resync=%d changed=%d\n",
@@ -3842,7 +3937,7 @@ static void drain_mappings(void)
 void latc_aot_v2_drain_mmaps(void)
 {
     if (cold_path_marks) {
-        if (single_cold_config && !have_mmap_lock() && getenv("LATX_AOT_V2_PE_MANIFEST")) {
+        if (single_cold_config && !have_mmap_lock() && pe_manifest_path()) {
             mmap_lock();
             sync_pe_manifest(0, false);
             mmap_unlock();
@@ -4220,8 +4315,9 @@ void latc_aot_v2_note_pe_mmap(int fd, uint64_t guest_start,
     if (!file_offset) {
         note_pe32_header(fd, guest_start, mapping_size);
     }
-    if (getenv("LATX_AOT_V2_PE_MANIFEST") && mapping_size &&
+    if (pe_manifest_path() && mapping_size &&
         guest_start <= UINT64_MAX - mapping_size) {
+        atomic_store_explicit(&pe_manifest_empty_until, 0, memory_order_relaxed);
         atomic_store_explicit(&pe_manifest_resync_end, guest_start + mapping_size,
                               memory_order_release);
         atomic_store_explicit(&pe_manifest_resync_begin, guest_start,
@@ -4328,7 +4424,7 @@ static void sync_pe_manifest_all(const char *manifest)
 
 static void sync_pe_manifest(uint64_t guest_pc, bool filter_pc)
 {
-    const char *manifest = getenv("LATX_AOT_V2_PE_MANIFEST");
+    const char *manifest = pe_manifest_path();
 
     if (!manifest || !*manifest) {
         return;
