@@ -587,7 +587,7 @@ static int module_missing_tbset(
     memset(missing, 0, sizeof(*missing));
     LatTbKeySet tbset = {0};
     ModuleTbView actual;
-    if (module_tb_view_init(mapping, info, &actual, error, error_size)) {
+    if (module_tb_view_init(mapping, info, &actual, true, error, error_size)) {
         return -1;
     }
     if (lat_tb_key_set_read_file_mode(tbset_path, info->note.source_sha256,

@@ -19,7 +19,9 @@ def main():
     strip_end = source.index("\n#endif", strip_begin)
     order_begin = source.index("static gint compare_native_pc_map(")
     order_end = source.index("\nstatic bool native_tb_target_exists(", order_begin)
-    target_end = source.index("\nstatic bool guest_executable_address(", order_end)
+    target_end = source.index("\nstatic GArray *pe32_highlow_rvas(", order_end)
+    index_begin = source.index("typedef struct NativeTargetIndex {", target_end)
+    index_end = source.index("\nstatic bool guest_executable_address(", index_begin)
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -186,7 +188,7 @@ int main(void)
         (path / "test.c").write_text(
             harness + source[segment_begin:segment_end] +
             source[begin:end] + source[strip_begin:strip_end] +
-            source[order_begin:target_end] + checks)
+            source[order_begin:target_end] + source[index_begin:index_end] + checks)
         subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
             "-std=gnu99", "-Wall", "-Wextra", "-Werror", str(path / "test.c"),
             "-o", str(path / "test"), *flags,

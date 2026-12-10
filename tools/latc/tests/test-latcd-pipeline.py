@@ -455,13 +455,15 @@ os.execv(real, [real] + args)
                     assert reused not in log_text
                 elif mode == 'source-changed':
                     assert counters['compiled'] == 1 and not counters['failed'], counters
-                    sibling_sha = hashlib.sha256(sibling.read_bytes()).hexdigest()
+                    sibling_sha = file_hash(sibling.read_bytes()).hex()
                     assert [p.stem for p in cache.glob('*.current')] == [sibling_sha]
                     assert b'submit failed for /app' in result.stderr and snapshot not in log_text
                 else:
                     assert counters['compiled'] == 2 and not counters['failed'], counters
                     assert len(list(cache.glob('*.current'))) == len(list(cache.glob('*.so'))) == 2
-                    assert not list(cache.glob('*.tbset')) and not list(cache.glob('*.native*'))
+                    assert not list(cache.glob('*.tbset'))
+                    assert not [path for path in cache.glob('*.native*')
+                                if path.name != '.native-identities']
                     count = 1 if mode in ('success', 'source-reuse-disabled', 'parallel',
                                          'parallel-reservation', 'queue-retry') else 0
                     assert log_text.count(reused) == count, log_text

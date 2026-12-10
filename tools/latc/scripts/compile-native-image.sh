@@ -228,7 +228,7 @@ if [ "$planned" -eq 1 ]; then
            [ "${LATC_REUSE_STAGE1_BUNDLE:-1}" = 1 ] &&
            [ "${LATC_STAGE1_CFG_MODE:-ranges}" = ranges ] &&
            [ "${LATC_EXPERIMENT_SEALED_STAGE1:-1}" = 1 ] &&
-           [ -n "${LATC_TRUSTED_SOURCE_SHA256:-}" ] &&
+           [ -n "${LATC_TRUSTED_SOURCE_BLAKE3_256:-}" ] &&
            [ -n "${LATC_SINGLE_GEN_CONFIG_VERIFY:-}" ] &&
            [ -n "${LATC_DIRECT_PACK_SOURCES:-}" ] &&
            [ -z "${LATC_NATIVE_BASE_MODULE:-}" ]; then
@@ -360,6 +360,7 @@ if [ "$planned" -eq 1 ]; then
         else
             overlap_done=1
             index=$(wc -l <"$work/parts")
+            printf '%s\n' "$index" >"$work/packed-count"
         fi
     fi
     while [ "$overlap_done" -eq 0 ] && read -r mode name; do

@@ -292,7 +292,7 @@ elif sys.argv[4] != 'ready':
             (work / 'calls').write_text('')
             run_env = dict(env, STAGE1_TEST=mode, STAGE1_STATE=str(state),
                            STAGE1_STUB=str(stub), LATC_DIRECT_PACK_SOURCES=str(state / 'packed'),
-                           LATC_TRUSTED_SOURCE_SHA256=digest.hex(),
+                           LATC_TRUSTED_SOURCE_BLAKE3_256=digest.hex(),
                            LATC_OFFLINE_PREPARED_PLAN=str(prepared),
                            LATC_SINGLE_GEN_CONFIG_VERIFY=str(config),
                            LATC_SINGLE_GEN_STATIC_REQUESTS='1', LATC_WRITE_PLAN_CFG='1',

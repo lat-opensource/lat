@@ -539,7 +539,7 @@ def main():
     stage1 = work / "overlap-stage1.la64"
     run("overlap-stage1", [latc, "compile", guest, "-o", stage1,
                           "--runner", runner, "--ranges-only"], env)
-    overlap_env = {**env, "LATC_TRUSTED_SOURCE_SHA256": digest,
+    overlap_env = {**env, "LATC_TRUSTED_SOURCE_BLAKE3_256": digest,
                    "LATC_STAGE1_PRIVATE_NATIVE": "1",
                    "LATC_STAGE1_PACK_COMPILER": str(latc),
                    "LATC_NATIVE_SHARD_MEMORY": "0",
