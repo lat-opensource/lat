@@ -4165,16 +4165,17 @@ static void note_pe_image(int fd, uint64_t guest_start,
     }
 }
 
-/* Wine copies sections whose file and image page offsets differ. Retain the
- * original file-backed header; the copied code is not trusted until lookup. */
-static void note_pe32_header(int fd, uint64_t base, uint64_t size)
+/* Wine copies sections whose file and image page offsets differ. Cold mode
+ * only registers the file; PE32 may also retain the header for warm lookup. */
+static void note_pe_header(int fd, uint64_t base, uint64_t size)
 {
-    if (!base || base > UINT32_MAX || size > UINT64_MAX - base) {
+    if (!base || (!cold_path_marks && base > UINT32_MAX) ||
+        size > UINT64_MAX - base) {
         return;
     }
     LatPeImageV2 image;
     if (lat_pe_image_read_x86_fd_v2(fd, &image, NULL, 0) ||
-        image.machine != LAT_PE_MACHINE_I386 ||
+        (!cold_path_marks && image.machine != LAT_PE_MACHINE_I386) ||
         size < image.header_size) {
         return;
     }
@@ -4198,7 +4199,6 @@ static void note_pe32_header(int fd, uint64_t base, uint64_t size)
         return;
     }
     if (cold_path_marks) {
-        /* Wine may map only the PE32 headers from this file. */
         mark_cold_path(fd);
         return;
     }
@@ -4269,7 +4269,7 @@ void latc_aot_v2_note_pe_mmap(int fd, uint64_t guest_start,
     }
     note_pe_image(fd, guest_start, mapping_size, file_offset, false);
     if (!file_offset) {
-        note_pe32_header(fd, guest_start, mapping_size);
+        note_pe_header(fd, guest_start, mapping_size);
     }
     if (pe_manifest_path() && mapping_size &&
         guest_start <= UINT64_MAX - mapping_size) {
