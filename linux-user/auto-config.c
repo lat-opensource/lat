@@ -31,7 +31,7 @@ static char *mode, *cache, *socket_path, *module, *autostart, *read_only_mode;
 static char *single_cold_mode;
 static char *state, *daemon_path, *compiler_path, *runner_path, *runtime_path;
 static char *managed_socket_path;
-static bool enabled, managed, can_start, read_only, single_cold;
+static bool enabled, managed, can_start, read_only, single_cold, single_live;
 static int64_t retry_after;
 
 static bool cache_identity(uint8_t digest[32]);
@@ -238,6 +238,7 @@ int lat_aot_config_init(int *legacy, bool explicit_legacy, const char *bindir,
     make_cache_absolute();
     /* Choose once for the whole exec tree, before probing any daemon. */
     char policy = cache_policy();
+    single_live = policy == LATCD_CACHE_SINGLE_LIVE;
     if (policy == LATCD_CACHE_SINGLE_WARM) {
         read_only = true;
         g_free(cache_root);
@@ -270,7 +271,7 @@ int lat_aot_config_init(int *legacy, bool explicit_legacy, const char *bindir,
         g_free(directory);
     }
     g_free(state_root);
-    if (managed && socket_path) {
+    if (managed) {
         managed_socket_path = g_strdup(socket_path);
         struct stat system_socket;
         if (!lstat(LAT_AOT_SYSTEM_SOCKET, &system_socket) &&
@@ -298,7 +299,8 @@ int lat_aot_config_init(int *legacy, bool explicit_legacy, const char *bindir,
             }
         }
         if (policy == LATCD_CACHE_SINGLE_WARM) read_only = true;
-        if (policy == LATCD_CACHE_SINGLE_COLD) single_cold = true;
+        single_live = policy == LATCD_CACHE_SINGLE_LIVE;
+        if (policy == LATCD_CACHE_SINGLE_COLD || single_live) single_cold = true;
     }
     return 0;
 }
@@ -308,6 +310,7 @@ const char *lat_aot_socket_path(void) { return enabled && !read_only ? socket_pa
 const char *lat_aot_module_path(void) { return enabled ? module : NULL; }
 bool lat_aot_read_only(void) { return enabled && read_only; }
 bool lat_aot_single_generation_cold(void) { return enabled && single_cold; }
+bool lat_aot_single_generation_live(void) { return enabled && single_live; }
 
 static bool cache_identity(uint8_t digest[32])
 {
@@ -363,7 +366,7 @@ bool lat_aot_ensure_daemon(void)
         socket_path = g_strdup(managed_socket_path);
         if (hello()) return true;
     }
-    if (!can_start) return false;
+    if (!can_start || !managed_socket_path) return false;
     if (errno != ENOENT && errno != ECONNREFUSED) return false;
     retry_after = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
     char *lock_path = g_strconcat(socket_path, ".lock", NULL);
@@ -415,7 +418,7 @@ bool lat_aot_ensure_daemon(void)
             const char *arguments[] = { daemon_path, "--serve", "--daemonize",
                 "--socket", socket_path, "--cache-dir", cache, "--latc", compiler_path,
                 "--runner", runner_path, "--runtime-dir", runtime_path,
-                "--idle-seconds", "60", NULL };
+                "--idle-seconds", "60", single_live ? "--live-cache" : NULL, NULL };
             char *temporary = g_build_filename(state, "tmp", NULL);
             char *tmpenv = g_strconcat("TMPDIR=", temporary, NULL);
             char *loaderenv = g_strconcat("LD_LIBRARY_PATH=", runtime_path, NULL);

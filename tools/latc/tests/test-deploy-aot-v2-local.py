@@ -181,6 +181,7 @@ def main():
                     assert (case / "etc/lat-aot-v2/previous-managed.json").exists()
                 run(case, "deploy")
                 assert (registry / identity / "live").stat().st_mode & 0o777 == 0o700
+                assert (registry / identity / "live/.latcd.lock").read_bytes().startswith(b"L\n")
                 assert (case / "run/lat-aot-v2").stat().st_mode & 0o777 == 0o700
                 assert not (case / "etc/lat-aot-v2/previous-managed.json").exists()
                 assert not (registry / old).exists()

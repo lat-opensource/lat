@@ -2357,7 +2357,7 @@ int main(int argc, char **argv, char **envp)
     }
 
 #if defined(CONFIG_LATX) && defined(TARGET_X86_64)
-    if (lat_aot_single_generation_cold()) {
+    if (lat_aot_single_generation_cold() && !lat_aot_single_generation_live()) {
         (void)envlist_unsetenv(envlist, LATX_AOT_V2_PE_MANIFEST_ENV);
     } else {
         const char *manifest = latc_aot_v2_auto_pe_manifest_env(exec_path);

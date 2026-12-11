@@ -129,6 +129,7 @@ typedef struct LatcdConfig {
     uint32_t cpu_seconds;
     uint32_t open_files;
     bool flush_only;
+    bool live_cache;
     bool compress_native;
     uint32_t idle_seconds;
     uint32_t session_lease_ms;
@@ -737,19 +738,21 @@ static int acquire_cache_owner(const LatcdConfig *config, char *error,
     }
     char existing[2];
     ssize_t n = pread(fd, existing, sizeof(existing), 0);
-    char policy = single_generation_enabled() ? LATCD_CACHE_SINGLE_COLD : LATCD_CACHE_MULTI;
+    char policy = config->live_cache ? LATCD_CACHE_SINGLE_LIVE :
+                  single_generation_enabled() ? LATCD_CACHE_SINGLE_COLD : LATCD_CACHE_MULTI;
     bool known = n == sizeof(existing) && existing[1] == '\n' &&
         (existing[0] == LATCD_CACHE_MULTI || existing[0] == LATCD_CACHE_SINGLE_COLD ||
-         existing[0] == LATCD_CACHE_SINGLE_WARM);
-    bool incompatible = known && (existing[0] == LATCD_CACHE_MULTI) !=
-                                  (policy == LATCD_CACHE_MULTI);
+         existing[0] == LATCD_CACHE_SINGLE_WARM || existing[0] == LATCD_CACHE_SINGLE_LIVE);
+    bool incompatible = known &&
+        (((existing[0] == LATCD_CACHE_MULTI) != (policy == LATCD_CACHE_MULTI)) ||
+         (existing[0] == LATCD_CACHE_SINGLE_LIVE && !config->live_cache));
     if (!known) {
         GDir *cache = g_dir_open(config->cache_dir, 0, NULL);
         const char *name;
         incompatible = !cache;
         while (cache && (name = g_dir_read_name(cache))) {
             if (strlen(name) != 72 || !g_str_has_suffix(name, ".current")) continue;
-            if (policy == LATCD_CACHE_SINGLE_COLD) {
+            if (policy != LATCD_CACHE_MULTI) {
                 incompatible = true;
             } else {
                 g_autofree char *current = g_build_filename(config->cache_dir, name, NULL);
@@ -771,12 +774,12 @@ static int acquire_cache_owner(const LatcdConfig *config, char *error,
         g_free(path);
         return -1;
     }
-    if (known) policy = existing[0];
+    if (known && !config->live_cache) policy = existing[0];
     char *owner = g_strdup_printf("%c\npid=%ld\nsocket=%s\nbuild_id=%s\n",
                                   policy, (long)getpid(), config->socket_path, LATC_BUILD_ID);
     size_t length = strlen(owner);
-    /* Never erase the warm byte while restarting a daemon on a published cache. */
-    size_t offset = known ? sizeof(existing) : 0;
+    /* Change the policy only for an explicit live-cache transition. */
+    size_t offset = known && existing[0] == policy ? sizeof(existing) : 0;
     if (pwrite(fd, owner + offset, length - offset, offset) != (ssize_t)(length - offset) ||
         ftruncate(fd, length) ||
         fsync(fd)) {
@@ -796,7 +799,9 @@ static int mark_single_warm(const LatcdConfig *config)
 {
     char policy;
     if (pread(config->cache_owner, &policy, 1, 0) != 1) return -1;
-    if (policy == LATCD_CACHE_SINGLE_WARM) return fsync(config->cache_owner);
+    if (policy == LATCD_CACHE_SINGLE_WARM || policy == LATCD_CACHE_SINGLE_LIVE) {
+        return fsync(config->cache_owner);
+    }
     if (policy != LATCD_CACHE_SINGLE_COLD) {
         errno = EINVAL;
         return -1;
@@ -7565,7 +7570,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
         bound->single_generation_config_bound = true;
         memcpy(bound->single_generation_config, effective->digest, 32);
     }
-    g_free(temporary_dir);
+    g_clear_pointer(&temporary_dir, g_free);
     char key[130];
     digest_hex(response->source_sha256, key);
     if (static_tbset) {
@@ -9764,7 +9769,7 @@ static void usage(const char *name)
             " [--x86-rootfs DIR]"
             " [--max-jobs N] [--negative-ms N] [--max-negative N]"
             " [--max-queue-bytes BYTES] [--max-cache-bytes BYTES]"
-            " [--workers N] [--flush-only] [--idle-seconds N]"
+            " [--workers N] [--flush-only] [--live-cache] [--idle-seconds N]"
             " [--session-lease-ms N] [--session-close-ms N] [--daemonize]"
             " [--cpu-seconds N] [--address-space BYTES]"
             " [--file-size BYTES] [--open-files N]\n"
@@ -9820,6 +9825,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--register-pe-source")) register_pe = 1;
         else if (!strcmp(argv[i], "--precompile-manifest")) precompile_manifest = 1;
         else if (!strcmp(argv[i], "--flush-only")) config.flush_only = true;
+        else if (!strcmp(argv[i], "--live-cache")) config.live_cache = true;
         else if (!strcmp(argv[i], "--idle-seconds") && i + 1 < argc) {
             char *end = NULL;
             uint64_t seconds = g_ascii_strtoull(argv[++i], &end, 10);
@@ -9978,6 +9984,10 @@ int main(int argc, char **argv)
     char error[512] = {0};
     if (daemonize && !serve) {
         fprintf(stderr, "latcd: --daemonize requires --serve\n");
+        return 2;
+    }
+    if (config.live_cache && (!serve || !single_generation_enabled())) {
+        fprintf(stderr, "latcd: --live-cache requires --serve with single-generation caches\n");
         return 2;
     }
     if (validate_toolchain(&config, error, sizeof(error))) {

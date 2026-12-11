@@ -305,7 +305,7 @@ printf '%s\n' \
     'RuntimeDirectory=lat-aot-v2' 'RuntimeDirectoryMode=0700' \
     "Environment=TMPDIR=$state_dir/tmp LATCD_COMPILE_TMPDIR=$state_dir/tmp" \
     'Environment=LATX_AOT=0 LATX_AOT_V2=0 LATX_AOT_V2_AUTOSTART=0' \
-    "ExecStart=/usr/bin/latcd --serve --socket $run_dir/latcd.sock --cache-dir $cache_dir --latc /usr/bin/latc --runner /usr/libexec/latc/latx-x86_64 --runtime-dir /usr/lib --max-cache-bytes 18446744073709551615" \
+    "ExecStart=/usr/bin/latcd --serve --live-cache --socket $run_dir/latcd.sock --cache-dir $cache_dir --latc /usr/bin/latc --runner /usr/libexec/latc/latx-x86_64 --runtime-dir /usr/lib --max-cache-bytes 18446744073709551615" \
     'Restart=on-failure' 'RestartSec=2' \
     '' '[Install]' 'WantedBy=multi-user.target' > "$temporary_unit"
 if [[ -n $previous_domain && $old_config == "$managed_config" ]]; then

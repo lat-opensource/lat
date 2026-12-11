@@ -62,11 +62,13 @@ def main():
 
     @contextmanager
     def serve(label, cache, workers=1, compiler=latc, flush_only=True,
-              expect_kill=False, **extra):
+              expect_kill=False, live_cache=False, **extra):
         stats = work / (label + ".json")
+        args = daemon_args(label, cache, workers, compiler, flush_only)
+        if live_cache:
+            args.append("--live-cache")
         with (work / (label + ".daemon.log")).open("w") as log:
-            daemon = subprocess.Popen(daemon_args(label, cache, workers, compiler, flush_only),
-                                      env={**env, **extra},
+            daemon = subprocess.Popen(args, env={**env, **extra},
                                       stdout=log, stderr=log)
             try:
                 deadline = time.monotonic() + 15
@@ -218,6 +220,66 @@ def main():
         counters = json.loads((work / "restart.json").read_text())
         assert counters["single_generation"] == counters["single_generation_complete_sources"] == 1
         assert counters["compiled"] == counters["failed"] == 0
+
+    live = work / "live"
+    shutil.copytree(single, live)
+    live_lock = live / ".latcd.lock"
+    assert live_lock.read_bytes().startswith(b"W\n")
+    third = work / "third-elf"
+    third.write_bytes(guest.read_bytes() + b"third source identity")
+    third.chmod(0o700)
+    live_stats = work / "live.json"
+    live_hold = work / "live-compiler-hold"
+    live_hold.touch()
+    hold_compiler = work / "live-hold-latc"
+    hold_compiler.write_text(
+        "#!/bin/sh\nset -eu\n"
+        f"if [ \"$1\" != build-id ]; then while [ -e {shlex.quote(str(live_hold))} ]; "
+        "do sleep .02; done; fi\n"
+        f"exec {shlex.quote(str(latc))} \"$@\"\n")
+    hold_compiler.chmod(0o700)
+    with serve("live", live, flush_only=False, live_cache=True, compiler=hold_compiler):
+        assert live_lock.read_bytes().startswith(b"L\n")
+        assert current(live).read_bytes() == published
+        frozen = run("live-explicit-warm-unseen", [runner, late],
+                     guest_env(live, LATX_AOT_V2_SINGLE_GEN_READ_ONLY="1"))
+        assert frozen.stdout == jit and b"source_registrations=0" in frozen.stderr
+        assert json.loads(live_stats.read_text())["requests"] == 0
+        def live_register(label, source):
+            result = run(label, [runner, source], guest_env(live))
+            assert result.stdout == jit and b"source_registrations=1 source_registration_failures=0" in result.stderr
+            assert b"compiler_submissions=0 compiler_submission_failures=0" in result.stderr
+
+        try:
+            live_register("live-unseen-1", late)
+            deadline = time.monotonic() + 45
+            while not json.loads(live_stats.read_text())["active_jobs"]:
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            live_register("live-unseen-2", third)
+            while not json.loads(live_stats.read_text())["queue_depth"]:
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            live_register("live-unseen-duplicate", third)
+            assert json.loads(live_stats.read_text())["deduplicated"] == 1
+        finally:
+            live_hold.unlink()
+        for count, source in enumerate((late, third), 1):
+            deadline = time.monotonic() + 45
+            while (stats := json.loads(live_stats.read_text()))["compiled"] < count:
+                assert stats["failed"] == 0 and time.monotonic() < deadline, stats
+                time.sleep(0.02)
+            assert live_lock.read_bytes().startswith(b"L\n")
+            assert (live / (file_hash(source.read_bytes()).hex() + ".current")).is_file()
+        assert current(live).read_bytes() == published
+        assert len(list(live.glob("*.current"))) == 3
+    with serve("live-restart", live, flush_only=False, live_cache=True):
+        for count, source in enumerate((guest, late, third)):
+            result = run(f"live-reuse-{count}", [runner, source], guest_env(live))
+            assert result.stdout == jit and b"module=registered" in result.stderr
+            assert b"source_registrations=0 source_registration_failures=0" in result.stderr
+        stats = json.loads((work / "live-restart.json").read_text())
+        assert stats["compiled"] == stats["failed"] == stats["requests"] == 0, stats
 
     def trusted_warm(label, enabled, hits):
         environment = guest_env(single, LATC_STRICT_FILE_AOT="1")

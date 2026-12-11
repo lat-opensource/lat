@@ -797,8 +797,10 @@ char **latc_aot_v2_prepare_exec_env(char **envp)
     if (warm || cold) {
         prepared[used++] = g_strdup("LATX_AOT_V2=1");
         prepared[used++] = g_strdup_printf("LATX_AOT_V2_CACHE_DIR=%s", lat_aot_cache_path());
-        prepared[used++] = g_strdup(warm ? "LATX_AOT_V2_SINGLE_GEN_READ_ONLY=1" :
-                                         "LATX_AOT_V2_SINGLE_GEN_COLD=1");
+        if (warm || !lat_aot_single_generation_live()) {
+            prepared[used++] = g_strdup(warm ? "LATX_AOT_V2_SINGLE_GEN_READ_ONLY=1" :
+                                             "LATX_AOT_V2_SINGLE_GEN_COLD=1");
+        }
         if (cold) {
             prepared[used++] = g_strdup_printf("LATX_AOT_V2_LATCD_SOCKET=%s", lat_aot_socket_path());
             if (key_bitmap_enabled) prepared[used++] = g_strdup("LATX_AOT_V2_KEY_BITMAP=1");
@@ -998,7 +1000,8 @@ static bool trusted_cache_identities;
 
 const char *latc_aot_v2_auto_pe_manifest_env(const char *exec_path)
 {
-    if (!lat_aot_read_only() || cached_pe_manifest) {
+    if ((!lat_aot_read_only() && !lat_aot_single_generation_live()) ||
+        cached_pe_manifest) {
         return NULL;
     }
 
@@ -1236,7 +1239,8 @@ void latc_aot_v2_consume_environment(void)
                          g_strcmp0(getenv("LATX_AOT_V2_KEY_BITMAP"), "1") == 0;
     pe_source_only_cold = lat_aot_single_generation_cold() && !key_bitmap_enabled &&
                           !getenv("LATX_AOT_V2_COLLECT_PE_ONLY");
-    cold_path_marks = pe_source_only_cold && !aot_v2_strict && !aot_v2_reject_miss &&
+    cold_path_marks = pe_source_only_cold && !lat_aot_single_generation_live() &&
+        !aot_v2_strict && !aot_v2_reject_miss &&
         !getenv("LATC_STRICT_FILE_AOT") && !getenv("LATX_AOT_V2_PRECOMPILE") &&
         g_strcmp0(getenv("LATX_AOT_V2_COLD_PATH_MARKS"), "0") != 0;
     cached_trace_tb_pc = getenv("LATC_TRACE_TB_PC");
@@ -1254,8 +1258,8 @@ void latc_aot_v2_consume_environment(void)
     cached_trace_pe_entry = cached_trace_lookup ||
         (cached_trace_lookup_source && *cached_trace_lookup_source) ||
         (cached_trace_tb_pc && *cached_trace_tb_pc) || cached_trace_key;
-    cached_pe_manifest = lat_aot_single_generation_cold() ? NULL :
-        getenv(LATX_AOT_V2_PE_MANIFEST_ENV);
+    cached_pe_manifest = lat_aot_single_generation_cold() &&
+        !lat_aot_single_generation_live() ? NULL : getenv(LATX_AOT_V2_PE_MANIFEST_ENV);
     const char *trace_jit = getenv("LATX_AOT_V2_TRACE_JIT_GENERATED");
     cached_trace_jit_generated = trace_jit && !strcmp(trace_jit, "1");
 }
@@ -2349,7 +2353,8 @@ static LatAotV2ModuleStats *add_pe_module_stats(
     stats->next = atomic_load_explicit(&module_stats, memory_order_relaxed);
     atomic_store_explicit(&module_stats, stats, memory_order_release);
     atomic_fetch_add_explicit(&module_stats_count, 1, memory_order_release);
-    if (pe_source_only_cold && !stats->pe32 && stats->source_fd >= 0) {
+    if (pe_source_only_cold && stats->source_fd >= 0 &&
+        (!stats->pe32 || lat_aot_single_generation_live())) {
         atomic_store_explicit(&pending_cold_pe_sources, true, memory_order_release);
     }
     return stats;
@@ -3663,7 +3668,8 @@ static void drain_cold_pe_sources(void)
     /* Mapping discovery runs under mmap_lock; submit only after releasing it. */
     for (LatAotV2ModuleStats *stats = atomic_load_explicit(
              &module_stats, memory_order_acquire); stats; stats = stats->next) {
-        if (!stats->pe_image || stats->pe32 || stats->source_fd < 0 ||
+        if (!stats->pe_image || (stats->pe32 && !lat_aot_single_generation_live()) ||
+            stats->source_fd < 0 ||
             atomic_load(&stats->state) != LAT_AOT_V2_MODULE_MISSING ||
             atomic_exchange(&stats->cold_source_registered, true)) continue;
         if (!register_cold_source(stats->source_fd, stats->source_sha256)) {
