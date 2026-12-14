@@ -1696,8 +1696,8 @@ test-latcd-single-generation:
 .PHONY: test-latcd-deferred-keys
 test-latcd-deferred-keys:
 	@test -n "$(INSTALL_PREFIX)" -a -n "$(X86_GUEST)" -a -n "$(WORK)" || \
-	  { echo "usage: make test-latcd-deferred-keys INSTALL_PREFIX=... X86_GUEST=... WORK=..."; exit 2; }
-	python3 tests/test-latcd-deferred-keys.py "$(INSTALL_PREFIX)" "$(X86_GUEST)" "$(WORK)"
+	  { echo "usage: make test-latcd-deferred-keys INSTALL_PREFIX=... X86_GUEST=... WORK=... [LIFETIME_GUEST=...]"; exit 2; }
+	python3 tests/test-latcd-deferred-keys.py "$(INSTALL_PREFIX)" "$(X86_GUEST)" "$(WORK)" $(if $(LIFETIME_GUEST),"$(LIFETIME_GUEST)",)
 
 sync-aot-v2-sources:
 	python3 scripts/sync-aot-v2-sources.py

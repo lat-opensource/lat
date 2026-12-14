@@ -38,6 +38,7 @@
 #include <glib.h>
 #include <math.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 
@@ -800,7 +801,6 @@ char **latc_aot_v2_prepare_exec_env(char **envp)
     if (deferred_keys) {
         prepared[used++] = g_strdup("LATX_AOT_V2=1");
         prepared[used++] = g_strdup_printf("LATX_AOT_V2_CACHE_DIR=%s", lat_aot_cache_path());
-        prepared[used++] = g_strdup("LATX_AOT_V2_DEFERRED_KEYS=1");
     } else if (warm || cold) {
         prepared[used++] = g_strdup("LATX_AOT_V2=1");
         prepared[used++] = g_strdup_printf("LATX_AOT_V2_CACHE_DIR=%s", lat_aot_cache_path());
@@ -1242,8 +1242,9 @@ void latc_aot_v2_consume_environment(void)
     key_journal_enabled = !lat_aot_read_only() &&
                           !lat_aot_single_generation_cold() &&
                           getenv("LATX_AOT_V2_KEY_JOURNAL") != NULL;
-    deferred_keys = lat_aot_cache_path() &&
-        !g_strcmp0(getenv("LATX_AOT_V2_DEFERRED_KEYS"), "1");
+    const char *deferred = getenv("LATX_AOT_V2_DEFERRED_KEYS");
+    deferred_keys = deferred ? lat_aot_cache_path() && !strcmp(deferred, "1") :
+        lat_aot_deferred_cache();
     key_bitmap_enabled = deferred_keys || (lat_aot_single_generation_cold() &&
                          !g_strcmp0(getenv("LATX_AOT_V2_KEY_BITMAP"), "1"));
     pe_source_only_cold = lat_aot_single_generation_cold() && !key_bitmap_enabled &&
@@ -7306,13 +7307,40 @@ static int prepare_explicit_module_slots(const LatAotModuleV2 *descriptor,
                                                 env->tb_jmp_cache_ptr);
 }
 
+static bool lease_deferred_cache(const char *cache, GBytes *encoded)
+{
+    gsize size;
+    const void *bytes = g_bytes_get_data(encoded, &size);
+    if (latcd_journal_bind_deferred_config(cache, bytes, size)) return false;
+    int fd = latcd_journal_open_deferred_config(cache, false);
+    if (fd < 0) return false;
+
+    uint8_t actual[LATCD_JOURNAL_CONFIG_LIMIT + 1];
+    struct stat st;
+    bool ok = size < sizeof(actual) &&
+        pread(fd, actual, sizeof(actual), 0) == (ssize_t)size &&
+        !memcmp(bytes, actual, size) && !fstat(fd, &st);
+    if (ok) {
+        pthread_mutex_lock(&protected_object_lock);
+        ok = add_protected_object_locked(&st);
+        pthread_mutex_unlock(&protected_object_lock);
+    }
+    /* The mapping retains the flock across fork and guest fd-table changes. */
+    void *lease = ok ? mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    close(fd);
+    if (lease == MAP_FAILED) return false;
+    g_autofree char *dirty = g_build_filename(cache, LATCD_DEFERRED_DIRTY, NULL);
+    int marker = open(dirty, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    ok = marker >= 0 ? !close(marker) : errno == EEXIST;
+    if (!ok) munmap(lease, size);
+    return ok;
+}
+
 int latc_aot_v2_prepare(CPUArchState *env)
 {
     const char *cache = lat_aot_cache_path();
     if (cache && !lat_aot_read_only() && !lat_aot_single_generation_cold()) {
-        g_autofree char *path = g_build_filename(cache, LATCD_DEFERRED_CONFIG, NULL);
-        struct stat st;
-        bool configured = !lstat(path, &st);
+        bool configured = lat_aot_deferred_cache();
         if (configured != deferred_keys) {
             fprintf(stderr, "latx: deferred key mode and cache must match\n");
             _exit(125);
@@ -7321,27 +7349,12 @@ int latc_aot_v2_prepare(CPUArchState *env)
             LatTranslationConfig config;
             uint8_t digest[32];
             g_autoptr(GBytes) encoded = NULL;
-            g_autofree char *expected = NULL;
-            gsize size = 0;
-            g_autofree char *owner = g_build_filename(cache, LATCD_CACHE_OWNER_LOCK, NULL);
-            int fd = open(owner, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-            char policy = 0;
-            if (fd >= 0) {
-                if (read(fd, &policy, 1) != 1) policy = 0;
-                close(fd);
-            }
             if (key_journal_enabled || (lat_aot_module_path() && *lat_aot_module_path()) ||
-                policy != LATCD_CACHE_DEFERRED ||
                 aot_v2_strict || aot_v2_reject_miss || getenv("LATC_STRICT_FILE_AOT") ||
                 !latx_single_generation_config(env, env_cpu(env)->tcg_cflags, false, &config) ||
                 lat_translation_config_digest(&config, digest, NULL, 0) ||
                 lat_translation_config_encode(&config, &encoded, NULL, 0) ||
-                !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
-                (st.st_mode & 0377) || st.st_size <= 0 ||
-                st.st_size > LATCD_JOURNAL_CONFIG_LIMIT ||
-                !g_file_get_contents(path, &expected, &size, NULL) ||
-                size != g_bytes_get_size(encoded) ||
-                memcmp(expected, g_bytes_get_data(encoded, NULL), size)) {
+                !lease_deferred_cache(cache, encoded)) {
                 fprintf(stderr, "latx: incompatible deferred key configuration\n");
                 _exit(125);
             }
@@ -7383,7 +7396,7 @@ int latc_aot_v2_prepare(CPUArchState *env)
             }
         }
     }
-    if (latc_aot_v2_mapping_enabled() && lat_aot_socket_path() &&
+    if (!deferred_keys && latc_aot_v2_mapping_enabled() && lat_aot_socket_path() &&
         !pe_submission_config) {
         LatTranslationConfig config;
         latx_translation_config_capture(env, env_cpu(env)->tcg_cflags, &config);

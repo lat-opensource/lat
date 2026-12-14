@@ -99,6 +99,7 @@ def check_observed(case, cache, guest, settings):
                                 capture_output=True, text=True)
         (case / f"{phase}-guest.log").write_text(result.stdout + result.stderr)
         assert not result.returncode, result.stderr
+        assert " compiler_submissions=0 " in result.stderr, result.stderr
         deadline = time.monotonic() + 30
         while True:
             manifests = list(cache.glob("*.current"))
@@ -110,7 +111,6 @@ def check_observed(case, cache, guest, settings):
         if phase == "warm":
             assert current == previous, current
             assert re.search(r"\baot_lookups=[1-9]\d*\b", result.stderr), result.stderr
-            assert " compiler_submissions=0 " in result.stderr, result.stderr
         manifest = json.loads(current)
         assert manifest["native"].endswith(".native.zst"), manifest
         tbset = case / f"{phase}-published.tbset"
@@ -122,7 +122,8 @@ def check_observed(case, cache, guest, settings):
     log = (case / "daemon.log").read_text()
     assert re.search(r"mode=ranges .*role=emit_aot_v2", log), log
     assert re.search(r"mode=incremental status=ok .*input_keys=4 delta_keys=1 ", log), log
-    print("deployed runtime: session-close publication, exact delta and warm hit: PASS")
+    assert (cache / ".deferred-config").is_file()
+    print("deployed runtime: automatic post-exit publication, exact delta and warm hit: PASS")
 
 
 def main():
@@ -183,15 +184,16 @@ def main():
                 path.read_bytes() if path.is_file() else b"")
                 for path in case.rglob("*") if path.suffix != ".log"}
 
-    incompatible = {"single-cache": b"L\n", "cfg-cache": b"M\n", "unmarked-cache": None}
-    for scenario in ("fresh", "same", "changed", "failed", "dry-run", "stale", "unsafe",
+    incompatible = {"single-cache": b"L\n", "cfg-cache": b"M\n", "runtime-cache": b"R\n",
+                    "unmarked-cache": None}
+    for scenario in ("fresh", "same", "changed", "failed", "dry-run", "streaming", "stale", "unsafe",
                      *incompatible):
         case = work / scenario
         case.mkdir(mode=0o700)
         envcase = dict(env, DEPLOY_TEST_CASE=str(case))
         try:
             registry = case / "cache"
-            if scenario not in ("fresh", "stale", "unsafe"):
+            if scenario not in ("fresh", "stale", "unsafe", "streaming"):
                 registry.mkdir(mode=0o700)
                 previous = identity if scenario == "same" or scenario in incompatible else old
                 for build in {previous, other}:
@@ -201,7 +203,7 @@ def main():
                     (cache / "keep").write_text(build)
                 if scenario == "same" or incompatible.get(scenario):
                     (registry / identity / "live/.latcd.lock").write_bytes(
-                        incompatible.get(scenario, b"R\n"))
+                        incompatible.get(scenario, b"D\n"))
                 config = case / "etc/lat-aot-v2"
                 config.mkdir(parents=True)
                 (config / "managed.json").write_text(json.dumps({
@@ -220,7 +222,13 @@ def main():
                 assert snapshot(case) == before
             elif scenario == "dry-run":
                 run(case, "dry-run", "--dry-run")
+                assert "post-exit local collection" in (case / "dry-run.log").read_text()
                 assert snapshot(case) == before
+            elif scenario == "streaming":
+                run(case, "deploy", "--streaming-keys")
+                assert (registry / identity / "streaming/.latcd.lock").read_bytes().startswith(b"R\n")
+                unit = case / "etc/systemd/system/lat-aot-v2-latcd.service"
+                assert "--auto-deferred-keys" not in unit.read_text()
             elif scenario in incompatible:
                 run(case, "rejected", expected=1)
                 assert "Incompatible cache publication mode" in (case / "rejected.log").read_text()
@@ -232,7 +240,9 @@ def main():
                     assert (case / "etc/lat-aot-v2/previous-managed.json").exists()
                 run(case, "deploy")
                 assert (registry / identity / "live").stat().st_mode & 0o777 == 0o700
-                assert (registry / identity / "live/.latcd.lock").read_bytes().startswith(b"R\n")
+                assert (registry / identity / "live/.latcd.lock").read_bytes().startswith(b"D\n")
+                unit = case / "etc/systemd/system/lat-aot-v2-latcd.service"
+                assert "--auto-deferred-keys" in unit.read_text()
                 assert (case / "run/lat-aot-v2").stat().st_mode & 0o777 == 0o700
                 assert not (case / "etc/lat-aot-v2/previous-managed.json").exists()
                 assert not (registry / old).exists()
@@ -243,6 +253,7 @@ def main():
                 output = subprocess.check_output(["bash", "-c", command])
                 settings = dict(item.split(b"=", 1) for item in output.split(b"\0") if item)
                 assert settings[b"LATX_AOT_V2"] == b"1"
+                assert b"LATX_AOT_V2_DEFERRED_KEYS" not in settings
                 assert settings[b"LATX_AOT_V2_CACHE_DIR"] == str(registry / identity / "live").encode()
                 assert settings[b"LATX_AOT_V2_LATCD_SOCKET"] == str(case / "run/lat-aot-v2/latcd.sock").encode()
                 if scenario == "fresh":

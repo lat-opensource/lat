@@ -27,16 +27,21 @@ Older explicit cache/socket/module configurations still imply v2 when the
 mode is unset; they are subject to the same mutual exclusion check.
 
 When an administrator deploys the default system service, setting only
-`LATX_AOT_V2=1` is sufficient: cold automatic setup checks the deployed
-`/run/lat-aot-v2/latcd.sock` and uses it only when its build ID and default
-cache identity match. Other users, stale sockets and custom cache registries
-fall back to the existing per-user automatic daemon path. No client
-environment file is required for the default deployment.
+`LATX_AOT_V2=1` is sufficient for x86-64 ELF applications on the configured
+user's default cache path. The runner recognizes the cache policy on disk,
+without connecting to the daemon. Source `/etc/lat-aot-v2/client.env` to
+use a custom registry or the streaming deployment.
 
 `deploy-aot-v2-local.sh` starts the system service in multi-generation
-observed-key `exact` mode. It compiles collected keys after the runtime
-session closes, skips full CFG packing on initial observed ELF modules,
-and keeps native bases for subsequent incremental compilation. An existing
+observed-key `exact` mode with `--auto-deferred-keys`. The runtime records
+local bitmaps instead of sending TB sets. The daemon collects them when no
+producer holds the cache lease, translates only observed keys without CFG
+expansion, and keeps native bases for later incremental compilation. The
+first runner binds the cache to its effective translation configuration;
+changed effective configurations and PE images are not supported by this
+mode. Use `deploy-aot-v2-local.sh --streaming-keys` for the previous
+runtime submission mode (including Wine/PE), in a separate `streaming`
+cache. An existing
 same-build cache with a different policy is rejected before the service is
 stopped; use a fresh `--cache-registry` rather than editing its owner marker.
 
@@ -683,7 +688,7 @@ than freeze an incomplete generation. This mode does not support startup
 precompile or the diagnostic collection overrides; it is not needed for
 the default file-only cold run described below.
 
-For experimental post-exit collection with a multi-generation ELF cache, use
+For manual post-exit collection with a multi-generation ELF cache, use
 a **new private cache** and capture an effective runner configuration before
 starting the daemon. For example, with matched installed tools and an x86-64
 ELF application:
@@ -700,15 +705,15 @@ LATCD_SINGLE_GENERATION=0 LATC_TBSET_SELECTION=exact \
 ```
 
 Once the daemon is ready, launch the application with the same effective
-settings and `LATX_AOT_V2_DEFERRED_KEYS=1`. The runner writes local bitmaps
+settings. The cache policy selects deferred collection. The runner writes local bitmaps
 instead of sending runtime TB sets. After the application and its **entire**
 process tree exit, call `latcd --flush-all --socket "$socket"`. The daemon
 does not ingest these journals on a timer or on daemon restart; active bitmap
-leases reject collection. Further runs use the same opt-in and cache. Each
+leases reject collection. Further runs use the same cache. Each
 completed flush publishes exact new keys through the normal incremental
 pipeline. This initial mode rejects effective configuration changes and is
 not interchangeable with ordinary or single-generation caches. It is not a
-power-loss guarantee or a replacement for the default deployment behavior.
+power-loss guarantee.
 Previously registered bitmaps are mapped before sandboxing; a new source
 that cannot register its bitmap in a restricted process fails explicitly.
 

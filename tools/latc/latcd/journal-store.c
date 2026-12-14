@@ -4,6 +4,7 @@
 #include "lat-file-digest.h"
 #include "journal-store.h"
 #include "lat-aot-v2.h"
+#include "latcd-protocol.h"
 #include "lat-translation-config.h"
 #include "pe-image.h"
 
@@ -19,6 +20,7 @@
 #include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 typedef struct Registration {
@@ -149,6 +151,66 @@ static int readonly_file(int directory, const char *name, uint64_t limit,
         (uint64_t)st->st_size <= limit) return fd;
     if (fd >= 0) close(fd);
     return -1;
+}
+
+int latcd_journal_open_deferred_config(const char *cache, bool collect)
+{
+    int dir = directory_at(AT_FDCWD, cache, false);
+    if (dir < 0) return -1;
+    struct stat st;
+    errno = 0;
+    int fd = readonly_file(dir, LATCD_DEFERRED_CONFIG, LATCD_JOURNAL_CONFIG_LIMIT,
+                           true, &st);
+    int saved = errno;
+    close(dir);
+    if (fd < 0) {
+        errno = saved ? saved : EINVAL;
+    } else if (!lock_store(fd, collect ? LOCK_EX | LOCK_NB : LOCK_SH)) {
+        saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
+int latcd_journal_bind_deferred_config(const char *cache, const void *bytes,
+                                     size_t size)
+{
+    int dir = directory_at(AT_FDCWD, cache, false);
+    if (dir < 0) return -1;
+    int result = -1;
+    struct stat st;
+    int found = fstatat(dir, LATCD_DEFERRED_CONFIG, &st, AT_SYMLINK_NOFOLLOW);
+    if (!found) {
+        result = 0;
+    } else if (errno == ENOENT) {
+        /* Never rebind an existing journal or published cache to new options. */
+        g_autoptr(GDir) contents = g_dir_open(cache, 0, NULL);
+        const char *name;
+        if (!contents) goto out;
+        while ((name = g_dir_read_name(contents))) {
+            if (!strcmp(name, ".journals") || g_str_has_suffix(name, ".current")) {
+                result = fstatat(dir, LATCD_DEFERRED_CONFIG, &st, AT_SYMLINK_NOFOLLOW);
+                goto out;
+            }
+        }
+        g_autofree char *tmp = g_build_filename(cache, ".deferred-config-XXXXXX", NULL);
+        int fd = g_mkstemp_full(tmp, O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) goto out;
+        bool ok = write(fd, bytes, size) == (ssize_t)size &&
+                  !fchmod(fd, 0400) && !fsync(fd);
+        if (close(fd)) ok = false;
+        if (ok && (!syscall(SYS_renameat2, AT_FDCWD, tmp, dir,
+                            LATCD_DEFERRED_CONFIG, RENAME_NOREPLACE) ||
+                   errno == EEXIST)) {
+            result = fsync(dir);
+        }
+        unlink(tmp);
+    }
+out:
+    close(dir);
+    return result;
 }
 
 static bool hash_fd(int fd, uint8_t digest[32])

@@ -117,6 +117,7 @@ typedef struct LatcdConfig {
     const char *x86_rootfs;
     const char *stats_path;
     const char *deferred_config;
+    bool deferred_auto;
     uint64_t max_input;
     uint64_t address_space_limit;
     uint64_t file_size_limit;
@@ -750,7 +751,8 @@ static int acquire_cache_owner(LatcdConfig *config, bool auto_exact_pack_ranges,
     if (auto_exact_pack_ranges && (known ? existing[0] == LATCD_CACHE_MULTI : n > 0)) {
         config->exact_pack_ranges = false;
     }
-    char policy = config->deferred_config ? LATCD_CACHE_DEFERRED :
+    bool deferred = config->deferred_auto || config->deferred_config;
+    char policy = deferred ? LATCD_CACHE_DEFERRED :
                   config->live_cache ? LATCD_CACHE_SINGLE_LIVE :
                   single_generation_enabled() ? LATCD_CACHE_SINGLE_COLD :
                   config->exact_pack_ranges ? LATCD_CACHE_MULTI_EXACT_RANGES : LATCD_CACHE_MULTI;
@@ -758,7 +760,7 @@ static int acquire_cache_owner(LatcdConfig *config, bool auto_exact_pack_ranges,
         (((existing[0] == LATCD_CACHE_MULTI) != (policy == LATCD_CACHE_MULTI)) ||
          (((existing[0] == LATCD_CACHE_MULTI_EXACT_RANGES ||
             existing[0] == LATCD_CACHE_DEFERRED)) != config->exact_pack_ranges) ||
-         ((existing[0] == LATCD_CACHE_DEFERRED) != (config->deferred_config != NULL)) ||
+         ((existing[0] == LATCD_CACHE_DEFERRED) != deferred) ||
          (existing[0] == LATCD_CACHE_SINGLE_LIVE && !config->live_cache));
     if (!known) {
         GDir *cache = g_dir_open(config->cache_dir, 0, NULL);
@@ -766,7 +768,7 @@ static int acquire_cache_owner(LatcdConfig *config, bool auto_exact_pack_ranges,
         incompatible = !cache;
         while (cache && (name = g_dir_read_name(cache))) {
             if (config->exact_pack_ranges && strcmp(name, LATCD_CACHE_OWNER_LOCK)) {
-                if (!auto_exact_pack_ranges || config->deferred_config) {
+                if (!auto_exact_pack_ranges || deferred) {
                     incompatible = true;
                     break;
                 }
@@ -1970,7 +1972,7 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (validate_toolchain(config, error, error_size)) {
         return -1;
     }
-    g_autofree char *deferred_config = config->deferred_config ?
+    g_autofree char *deferred_config = (config->deferred_auto || config->deferred_config) ?
         g_build_filename(config->cache_dir, LATCD_DEFERRED_CONFIG, NULL) : NULL;
     if (deferred_config) {
         effective_path = deferred_config;
@@ -7737,7 +7739,7 @@ static int service_queue_request_configured(LatcdService *service, int source_fd
             key, source_key, &identity,
             snapshot, tbset, tbset_canonical, pe32, source_size, accepted_sequence,
             request_arrived_at_us, tbset_changed, request, effective,
-            journal_request, response);
+            journal_request && !service->config->deferred_auto, response);
         pthread_mutex_unlock(&service->lock);
         return 0;
     }
@@ -8261,7 +8263,8 @@ static int journal_queue_receipts(const LatcdConfig *config,
     response_init(response, request_id);
     uint8_t deferred_bytes[LATCD_JOURNAL_CONFIG_LIMIT];
     ssize_t deferred_size = 0;
-    if (config->deferred_config) {
+    bool deferred = config->deferred_auto || config->deferred_config;
+    if (deferred) {
         g_autofree char *path = g_build_filename(config->cache_dir, LATCD_DEFERRED_CONFIG, NULL);
         deferred_size = read_pe_config(path, deferred_bytes, sizeof(deferred_bytes));
         if (deferred_size < 0) {
@@ -8355,7 +8358,7 @@ static int journal_queue_receipts(const LatcdConfig *config,
                     g_bytes_unref(effective.bytes);
                     if (!result && !item.accepted_sequence) result = -1;
                 }
-            } else if (config->deferred_config) {
+            } else if (deferred) {
                 uint8_t encoded[LATCD_JOURNAL_CONFIG_LIMIT], registered_source[32];
                 size_t size = 0;
                 response_init(&item, request.request_id);
@@ -8427,18 +8430,57 @@ static int journal_queue_receipts(const LatcdConfig *config,
     return 0;
 }
 
+/* Do not read or admit a receipt while any producer can still write. */
+static int admit_deferred_journals(const LatcdConfig *config, LatcdService *service,
+    const uint8_t build[32], const uint8_t codegen[32], bool periodic,
+    bool recover, LatcdResponseV2 *response)
+{
+    g_autofree char *dirty = g_build_filename(config->cache_dir,
+                                              LATCD_DEFERRED_DIRTY, NULL);
+    struct stat st;
+    if (periodic && !recover && lstat(dirty, &st) && errno == ENOENT) return 1;
+    int lease = latcd_journal_open_deferred_config(config->cache_dir, true);
+    if (lease < 0 && errno == ENOENT && !recover) {
+        g_autofree char *journals = g_build_filename(config->cache_dir, ".journals", NULL);
+        if (lstat(journals, &st) && errno == ENOENT) return 0;
+    }
+    if (lease < 0) {
+        bool busy = errno == EWOULDBLOCK;
+        if (periodic && busy) return 1;
+        response->status = busy ? LATCD_STATUS_BAD_REQUEST : LATCD_STATUS_IO_ERROR;
+        g_strlcpy(response->message, busy ? "deferred key producers are still running" :
+                  "cannot lease bound deferred configuration", sizeof(response->message));
+        return -1;
+    }
+    int result = journal_queue_receipts(config, service, build, codegen, true, response);
+    if (!result && unlink(dirty) && errno != ENOENT) {
+        response->status = LATCD_STATUS_IO_ERROR;
+        g_strlcpy(response->message, "cannot clear deferred journal admission marker",
+                  sizeof(response->message));
+        result = -1;
+    }
+    close(lease);
+    return result;
+}
+
 static void admit_journal_receipts_periodically(
     const LatcdConfig *config, LatcdService *service,
     const uint8_t build[32], const uint8_t codegen[32],
-    int64_t *last_admission, bool *had_error)
+    int64_t *last_admission, bool *had_error, bool *recover_deferred)
 {
     int64_t now = g_get_monotonic_time();
     if (now - *last_admission < G_USEC_PER_SEC) return;
 
     LatcdResponseV2 admitted = {0};
     response_init(&admitted, 1);
-    bool failed = journal_queue_receipts(
-        config, service, build, codegen, true, &admitted);
+    *last_admission = now;
+    int result = config->deferred_auto ?
+        admit_deferred_journals(config, service, build, codegen, true,
+                                *recover_deferred, &admitted) :
+        journal_queue_receipts(config, service, build, codegen, true, &admitted);
+    if (result > 0) return;
+    bool failed = result < 0;
+    if (!failed) *recover_deferred = false;
     if (failed && !*had_error) {
         fprintf(stderr,
                 "latcd: periodic journal admission failed: %s\n",
@@ -8447,7 +8489,6 @@ static void admit_journal_receipts_periodically(
         fprintf(stderr, "latcd: periodic journal admission recovered\n");
     }
     *had_error = failed;
-    *last_admission = g_get_monotonic_time();
 }
 
 static int source_flush_state_locked(LatcdService *service,
@@ -9339,7 +9380,9 @@ static int run_service(const LatcdConfig *config)
     pthread_mutex_lock(&service.lock);
     write_stats_locked(&service);
     pthread_mutex_unlock(&service.lock);
-    if (recovered_journals && !service.single_generation && !config->deferred_config) {
+    bool deferred = config->deferred_auto || config->deferred_config;
+    bool recover_deferred = config->deferred_auto && recovered_journals;
+    if (recovered_journals && !service.single_generation && !deferred) {
         LatcdResponseV2 recovered = {0};
         response_init(&recovered, 1);
         if (journal_queue_receipts(config, &service, journal_build,
@@ -9388,10 +9431,10 @@ static int run_service(const LatcdConfig *config)
         }
         if (offline_pool) offline_reap(&service, false);
         finish_flush_requests(&service, pending_flushes, false);
-        if (!service.single_generation && !config->deferred_config) {
+        if (!service.single_generation && (!deferred || config->deferred_auto)) {
             admit_journal_receipts_periodically(
                 config, &service, journal_build, journal_codegen,
-                &last_journal_admission, &journal_admission_error);
+                &last_journal_admission, &journal_admission_error, &recover_deferred);
         }
         pthread_mutex_lock(&service.lock);
         unsigned closed_sessions = session_sweep_locked(
@@ -9505,7 +9548,7 @@ static int run_service(const LatcdConfig *config)
                     &tbset, &effective, NULL, error, sizeof(error))) {
             response.status = LATCD_STATUS_BAD_REQUEST;
             g_strlcpy(response.message, error, sizeof(response.message));
-        } else if (config->deferred_config && request.operation != LATCD_OP_HELLO &&
+        } else if (deferred && request.operation != LATCD_OP_HELLO &&
                    request.operation != LATCD_OP_FLUSH_ALL) {
             response_init(&response, request.request_id);
             response.status = LATCD_STATUS_BAD_REQUEST;
@@ -9644,7 +9687,10 @@ static int run_service(const LatcdConfig *config)
                 response.status = LATCD_STATUS_QUEUE_FULL;
                 g_strlcpy(response.message, "too many pending flush requests",
                           sizeof(response.message));
-            } else if ((service.single_generation || config->deferred_config) &&
+            } else if (deferred && admit_deferred_journals(config, &service,
+                       journal_build, journal_codegen, false, false, &response)) {
+                /* Collection requires quiescent producers. */
+            } else if (service.single_generation &&
                        journal_queue_receipts(config, &service, journal_build,
                                               journal_codegen, true, &response)) {
                 /* Never freeze a generation that missed a committed journal. */
@@ -9869,7 +9915,7 @@ static void usage(const char *name)
             " [--max-queue-bytes BYTES] [--max-cache-bytes BYTES]"
             " [--workers N] [--flush-only] [--live-cache]"
             " [--exact-pack-ranges|--no-exact-pack-ranges] [--idle-seconds N]"
-            " [--deferred-keys CONFIG]"
+            " [--auto-deferred-keys|--deferred-keys CONFIG]"
             " [--session-lease-ms N] [--session-close-ms N] [--daemonize]"
             " [--cpu-seconds N] [--address-space BYTES]"
             " [--file-size BYTES] [--open-files N]\n"
@@ -9928,6 +9974,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--flush-only")) config.flush_only = true;
         else if (!strcmp(argv[i], "--deferred-keys") && i + 1 < argc)
             config.deferred_config = argv[++i];
+        else if (!strcmp(argv[i], "--auto-deferred-keys")) config.deferred_auto = true;
         else if (!strcmp(argv[i], "--live-cache")) config.live_cache = true;
         else if (!strcmp(argv[i], "--exact-pack-ranges")) exact_pack = EXACT_PACK_RANGES;
         else if (!strcmp(argv[i], "--no-exact-pack-ranges")) exact_pack = EXACT_PACK_CFG;
@@ -10104,8 +10151,9 @@ int main(int argc, char **argv)
     }
     bool auto_exact_pack_ranges = exact_pack == EXACT_PACK_AUTO && ranges_supported;
     config.exact_pack_ranges = exact_pack == EXACT_PACK_RANGES || auto_exact_pack_ranges;
-    if (config.deferred_config && !config.exact_pack_ranges) {
-        fprintf(stderr, "latcd: --deferred-keys requires exact multi-generation flush-only mode\n");
+    if (((config.deferred_auto || config.deferred_config) && !config.exact_pack_ranges) ||
+        (config.deferred_auto && config.deferred_config)) {
+        fprintf(stderr, "latcd: select one deferred key option with exact multi-generation flush-only mode\n");
         return 2;
     }
     if (validate_toolchain(&config, error, sizeof(error))) {

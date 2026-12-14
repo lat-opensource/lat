@@ -239,8 +239,8 @@ int lat_aot_config_init(int *legacy, bool explicit_legacy, const char *bindir,
     /* Choose once for the whole exec tree, before probing any daemon. */
     char policy = cache_policy();
     single_live = policy == LATCD_CACHE_SINGLE_LIVE;
-    if (policy == LATCD_CACHE_SINGLE_WARM) {
-        read_only = true;
+    if (policy == LATCD_CACHE_SINGLE_WARM || policy == LATCD_CACHE_DEFERRED) {
+        read_only = policy == LATCD_CACHE_SINGLE_WARM;
         g_free(cache_root);
         g_free(state_root);
         return 0;
@@ -311,6 +311,11 @@ const char *lat_aot_module_path(void) { return enabled ? module : NULL; }
 bool lat_aot_read_only(void) { return enabled && read_only; }
 bool lat_aot_single_generation_cold(void) { return enabled && single_cold; }
 bool lat_aot_single_generation_live(void) { return enabled && single_live; }
+bool lat_aot_deferred_cache(void)
+{
+    return enabled && !read_only && !single_cold &&
+           cache_policy() == LATCD_CACHE_DEFERRED;
+}
 
 static bool cache_identity(uint8_t digest[32])
 {

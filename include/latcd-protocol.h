@@ -12,6 +12,7 @@
 #define LATCD_CACHE_MULTI 'M'
 #define LATCD_CACHE_DEFERRED 'D'
 #define LATCD_DEFERRED_CONFIG ".deferred-config"
+#define LATCD_DEFERRED_DIRTY ".deferred-dirty"
 #define LATCD_CACHE_SINGLE_COLD 'S'
 #define LATCD_CACHE_SINGLE_WARM 'W'
 #define LATCD_CACHE_SINGLE_LIVE 'L'

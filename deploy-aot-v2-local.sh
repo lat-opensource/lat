@@ -19,15 +19,25 @@ state_dir=/var/lib/lat-aot-v2
 run_dir=/run/lat-aot-v2
 unit_file=/etc/systemd/system/lat-aot-v2-latcd.service
 dry_run=0
+cache_leaf=live
+cache_policy=D
+deferred_option=' --auto-deferred-keys'
+admission='post-exit local collection'
 while [[ $# -gt 0 ]]; do
 case $1 in
     --dry-run) [[ $dry_run == 0 ]] || exit 2; dry_run=1; shift ;;
+    --streaming-keys)
+        cache_leaf=streaming
+        cache_policy=R
+        deferred_option=
+        admission='runtime submission, session-close compilation'
+        shift ;;
     --cache-registry)
         [[ $# -ge 2 && -z $registry && -n $2 ]] || exit 2
         registry=$2
         shift 2 ;;
     --help|-h)
-        printf 'Usage: sudo %s [--cache-registry PATH]\n       %s --dry-run [--cache-registry PATH]\nInstalls matching build64 products and enables observed-key exact multi-generation AOT.\nThe service compiles collected keys after the runtime session closes.\nThe default registry is the client home .cache/lat-aot-v2 directory. Existing domains are not moved.\nAfter a successful build-ID change, the entire previous build cache is deleted.\nWith the default registry, set LATX_AOT_V2=1 in the client environment; the deployed socket is discovered automatically.\n/etc/lat-aot-v2/client.env remains available for explicit path/socket overrides.\n' "$0" "$0"
+        printf 'Usage: sudo %s [--cache-registry PATH] [--streaming-keys]\n       %s --dry-run [--cache-registry PATH] [--streaming-keys]\nInstalls matching build64 products and enables exact, incremental AOT.\nBy default x86-64 ELF keys are collected locally and compiled after producers exit.\nUse --streaming-keys for the previous runtime submission mode (including PE), with a separate cache.\nThe default registry is the client home .cache/lat-aot-v2 directory. Existing domains are not moved.\nAfter a successful build-ID change, the entire previous build cache is deleted.\nWith the default deployment, set LATX_AOT_V2=1 in the client environment.\nFor a custom registry or --streaming-keys, source /etc/lat-aot-v2/client.env.\n' "$0" "$0"
         exit ;;
     *) printf 'Unknown argument: %s\n' "$1" >&2; exit 2 ;;
 esac
@@ -78,7 +88,7 @@ source_build_id=$(python3 "$root/tools/latc/scripts/compute-aot-v2-build-id.py" 
     printf 'Build products do not match current source/configuration; rebuild before deploying.\n' >&2
     exit 1
 }
-cache_dir="$registry/$build_id/live"
+cache_dir="$registry/$build_id/$cache_leaf"
 # Validate without creating anything during preflight/dry-run. Newly created
 # components are private client-owned directories, never root-owned cache data.
 prepare_cache() {
@@ -163,7 +173,7 @@ import sys
 path, new_build, uid = sys.argv[1:]
 with open(path, encoding="ascii") as config:
     previous = json.load(config)
-match = re.fullmatch(r"(/[A-Za-z0-9_./-]+/[0-9a-f]{64})/live", previous["cache"])
+match = re.fullmatch(r"(/[A-Za-z0-9_./-]+/[0-9a-f]{64})/(?:live|streaming)", previous["cache"])
 if not match:
     sys.exit("Previous managed cache is not a build domain")
 domain = match[1]
@@ -182,7 +192,7 @@ PY
     fi
 fi
 prepare_cache "$registry/$build_id" 0
-prepare_cache "$cache_dir" 0 R
+prepare_cache "$cache_dir" 0 "$cache_policy"
 mapfile -t directories < <(python3 - "$options" <<'PY'
 import json
 from pathlib import PurePosixPath
@@ -233,7 +243,7 @@ if (runtime.lat_aot_runtime_build_id().decode("ascii") != sys.argv[2]
     sys.exit("AOT runtime build identity/ABI mismatch; rebuild before deploying.")
 PY
 if [[ $dry_run == 0 ]]; then
-    prepare_cache "$cache_dir" 1 R
+    prepare_cache "$cache_dir" 1 "$cache_policy"
     load_state=$(systemctl show --property=LoadState --value lat-aot-v2-latcd.service)
     if [[ $load_state != not-found ]]; then
         # An explicit stop discards restart-only descriptors from the old build.
@@ -257,7 +267,7 @@ if [[ $dry_run == 1 ]]; then
     printf 'Would run the latcd system service as: %s (UID %s)\n' "$service_user" "$service_uid"
     printf 'Would use cache registry: %s\n' "$registry"
     printf 'Would initialize managed cache: %s\n' "$cache_dir"
-    printf 'Would use observed-key exact multi-generation AOT (ranges pack, session-close compilation).\n'
+    printf 'Would use observed-key exact multi-generation AOT (ranges pack, %s).\n' "$admission"
     if [[ -n $previous_domain ]]; then
         printf 'Would delete previous build cache after deployment: %s\n' "$previous_domain"
     fi
@@ -324,7 +334,7 @@ printf '%s\n' \
     "Environment=TMPDIR=$state_dir/tmp LATCD_COMPILE_TMPDIR=$state_dir/tmp" \
     'Environment=LATX_AOT=0 LATX_AOT_V2=0 LATX_AOT_V2_AUTOSTART=0' \
     'Environment=LATCD_SINGLE_GENERATION=0 LATC_TBSET_SELECTION=exact' \
-    "ExecStart=/usr/bin/latcd --serve --flush-only --exact-pack-ranges --socket $run_dir/latcd.sock --cache-dir $cache_dir --latc /usr/bin/latc --runner /usr/libexec/latc/latx-x86_64 --runtime-dir /usr/lib --max-cache-bytes 18446744073709551615" \
+    "ExecStart=/usr/bin/latcd --serve --flush-only --exact-pack-ranges$deferred_option --socket $run_dir/latcd.sock --cache-dir $cache_dir --latc /usr/bin/latc --runner /usr/libexec/latc/latx-x86_64 --runtime-dir /usr/lib --max-cache-bytes 18446744073709551615" \
     'Restart=on-failure' 'RestartSec=2' \
     '' '[Install]' 'WantedBy=multi-user.target' > "$temporary_unit"
 if [[ -n $previous_domain && $old_config == "$managed_config" ]]; then
@@ -387,5 +397,7 @@ printf 'Done. AOT v2 compiler daemon is enabled.\n'
 printf 'Service user/client: %s (UID %s)\n' "$service_user" "$service_uid"
 printf 'Registry: %s\n' "$registry"
 printf 'Cache: %s\nManaged config: %s\n' "$cache_dir" "$managed_config"
-printf 'Client setup: export LATX_AOT_V2=1\n'
-printf 'Optional explicit overrides: source %s\n' "$client_env"
+if [[ $cache_policy == D && $registry == "$client_home/.cache/lat-aot-v2" ]]; then
+    printf 'Client setup: export LATX_AOT_V2=1\n'
+fi
+printf 'Client setup with explicit cache/socket: source %s\n' "$client_env"

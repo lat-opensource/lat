@@ -40,6 +40,11 @@ int latcd_journal_register_bitmap_source(const char *cache, int source_fd,
     int config_fd, uint64_t span, uint64_t max_bytes, bool pe32, LatKeyJournalIdentity *identity,
     char stream[33], int *bitmap_fd, char *error, size_t error_size);
 int latcd_journal_prepare_root(const char *cache);
+/* Bind the first effective snapshot without replacing a concurrent winner. */
+int latcd_journal_bind_deferred_config(const char *cache, const void *bytes,
+    size_t size);
+/* Shared producer / exclusive collector lease on the bound configuration. */
+int latcd_journal_open_deferred_config(const char *cache, bool collect);
 int latcd_journal_recover(const char *cache, const uint8_t build[32],
     const uint8_t codegen[32], uint64_t max_bytes, unsigned *count,
     char *error, size_t error_size);
