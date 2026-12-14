@@ -27,7 +27,7 @@ case $1 in
         registry=$2
         shift 2 ;;
     --help|-h)
-        printf 'Usage: sudo %s [--cache-registry PATH]\n       %s --dry-run [--cache-registry PATH]\nInstalls matching build64 products and enables a latcd --serve system service.\nThe default registry is the client home .cache/lat-aot-v2 directory. Existing domains are not moved.\nAfter a successful build-ID change, the entire previous build cache is deleted.\nWith the default registry, set LATX_AOT_V2=1 in the client environment; the deployed socket is discovered automatically.\n/etc/lat-aot-v2/client.env remains available for explicit path/socket overrides.\n' "$0" "$0"
+        printf 'Usage: sudo %s [--cache-registry PATH]\n       %s --dry-run [--cache-registry PATH]\nInstalls matching build64 products and enables observed-key exact multi-generation AOT.\nThe service compiles collected keys after the runtime session closes.\nThe default registry is the client home .cache/lat-aot-v2 directory. Existing domains are not moved.\nAfter a successful build-ID change, the entire previous build cache is deleted.\nWith the default registry, set LATX_AOT_V2=1 in the client environment; the deployed socket is discovered automatically.\n/etc/lat-aot-v2/client.env remains available for explicit path/socket overrides.\n' "$0" "$0"
         exit ;;
     *) printf 'Unknown argument: %s\n' "$1" >&2; exit 2 ;;
 esac
@@ -82,7 +82,7 @@ cache_dir="$registry/$build_id/live"
 # Validate without creating anything during preflight/dry-run. Newly created
 # components are private client-owned directories, never root-owned cache data.
 prepare_cache() {
-    python3 - "$service_uid" "$service_gid" "$1" "$2" <<'PY'
+    python3 - "$service_uid" "$service_gid" "$1" "$2" "${3:-}" <<'PY'
 import os
 import pwd
 import re
@@ -90,7 +90,7 @@ import stat
 import sys
 
 uid, gid = map(int, sys.argv[1:3])
-path, create = sys.argv[3:]
+path, create, expected_policy = sys.argv[3:]
 protected = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib",
              "/lib64", "/media", "/mnt", "/opt", "/proc", "/root", "/run",
              "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var"}
@@ -126,6 +126,24 @@ try:
         if index == len(parts) - 1:
             if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
                 sys.exit("Cache directory must be client-owned with mode 0700: " + path)
+            if expected_policy:
+                lock_name = ".latcd.lock"
+                try:
+                    with os.fdopen(os.open(lock_name, os.O_RDONLY | os.O_NOFOLLOW |
+                                           os.O_NONBLOCK, dir_fd=fd), "rb") as lock:
+                        owner = os.fstat(lock.fileno())
+                        if (not stat.S_ISREG(owner.st_mode) or owner.st_uid != uid
+                                or owner.st_nlink != 1):
+                            sys.exit("Unsafe cache owner lock: " + path)
+                        policy = lock.read(2)
+                except FileNotFoundError:
+                    policy = b""
+                except OSError as error:
+                    sys.exit(f"Cannot read cache owner lock in {path}: {error}")
+                if (policy != (expected_policy + "\n").encode("ascii") and
+                        (policy or any(name != lock_name for name in os.listdir(fd)))):
+                    sys.exit("Incompatible cache publication mode: " + path +
+                             "; use a fresh --cache-registry")
 finally:
     os.close(fd)
 PY
@@ -163,9 +181,8 @@ PY
         }
     fi
 fi
-for directory in "$registry/$build_id" "$cache_dir"; do
-    prepare_cache "$directory" 0
-done
+prepare_cache "$registry/$build_id" 0
+prepare_cache "$cache_dir" 0 R
 mapfile -t directories < <(python3 - "$options" <<'PY'
 import json
 from pathlib import PurePosixPath
@@ -216,7 +233,7 @@ if (runtime.lat_aot_runtime_build_id().decode("ascii") != sys.argv[2]
     sys.exit("AOT runtime build identity/ABI mismatch; rebuild before deploying.")
 PY
 if [[ $dry_run == 0 ]]; then
-    prepare_cache "$cache_dir" 1
+    prepare_cache "$cache_dir" 1 R
     load_state=$(systemctl show --property=LoadState --value lat-aot-v2-latcd.service)
     if [[ $load_state != not-found ]]; then
         # An explicit stop discards restart-only descriptors from the old build.
@@ -240,6 +257,7 @@ if [[ $dry_run == 1 ]]; then
     printf 'Would run the latcd system service as: %s (UID %s)\n' "$service_user" "$service_uid"
     printf 'Would use cache registry: %s\n' "$registry"
     printf 'Would initialize managed cache: %s\n' "$cache_dir"
+    printf 'Would use observed-key exact multi-generation AOT (ranges pack, session-close compilation).\n'
     if [[ -n $previous_domain ]]; then
         printf 'Would delete previous build cache after deployment: %s\n' "$previous_domain"
     fi
@@ -305,7 +323,8 @@ printf '%s\n' \
     'RuntimeDirectory=lat-aot-v2' 'RuntimeDirectoryMode=0700' \
     "Environment=TMPDIR=$state_dir/tmp LATCD_COMPILE_TMPDIR=$state_dir/tmp" \
     'Environment=LATX_AOT=0 LATX_AOT_V2=0 LATX_AOT_V2_AUTOSTART=0' \
-    "ExecStart=/usr/bin/latcd --serve --live-cache --socket $run_dir/latcd.sock --cache-dir $cache_dir --latc /usr/bin/latc --runner /usr/libexec/latc/latx-x86_64 --runtime-dir /usr/lib --max-cache-bytes 18446744073709551615" \
+    'Environment=LATCD_SINGLE_GENERATION=0 LATC_TBSET_SELECTION=exact' \
+    "ExecStart=/usr/bin/latcd --serve --flush-only --exact-pack-ranges --socket $run_dir/latcd.sock --cache-dir $cache_dir --latc /usr/bin/latc --runner /usr/libexec/latc/latx-x86_64 --runtime-dir /usr/lib --max-cache-bytes 18446744073709551615" \
     'Restart=on-failure' 'RestartSec=2' \
     '' '[Install]' 'WantedBy=multi-user.target' > "$temporary_unit"
 if [[ -n $previous_domain && $old_config == "$managed_config" ]]; then

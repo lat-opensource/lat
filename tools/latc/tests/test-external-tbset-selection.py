@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 from tb_key_set import HEADER, RECORD, read_key_set, write_key_set, write_key_set_digest
 
@@ -24,6 +25,56 @@ def run_bundle(bundle, tbset, image, environment):
     else:
         env["LATC_BUNDLE_TBSET"] = str(tbset)
     return subprocess.run([bundle], env=env, capture_output=True, timeout=120)
+
+
+def check_pack_cache_policy(latc, runner, runtime, work, environment):
+    latcd = Path(latc).with_name("latcd")
+    if not latcd.is_file():
+        return  # The standalone bundle test also accepts a compiler-only tree.
+    sock = work / "pack.sock"
+    env = {**environment, "LATCD_SINGLE_GENERATION": "0", "LATC_TBSET_SELECTION": "exact"}
+
+    def check(cache, flag=None, policy=None, *, flush_only=True):
+        command = [latcd, "--serve", "--socket", sock,
+                   "--cache-dir", cache, "--latc", latc, "--runner", runner,
+                   "--runtime-dir", runtime]
+        if flush_only:
+            command.append("--flush-only")
+        if flag:
+            command.append(flag)
+        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as daemon:
+            try:
+                if policy is None:
+                    _, error = daemon.communicate(timeout=10)
+                    assert daemon.returncode == 1, error
+                    assert b"different or unreadable publication mode" in error, error
+                    return
+                deadline = time.monotonic() + 10
+                while not sock.is_socket():
+                    assert daemon.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.02)
+                assert (cache / ".latcd.lock").read_bytes()[:2] == policy + b"\n"
+            finally:
+                if daemon.poll() is None:
+                    daemon.terminate()
+                    assert daemon.wait(timeout=10) == 0
+
+    plain = work / "plain-cache"
+    experimental = work / "ranges-cache"
+    check(plain, "--no-exact-pack-ranges", b"M")
+    check(plain, policy=b"M")
+    check(plain, "--exact-pack-ranges")
+    check(experimental, policy=b"R")
+    check(experimental, policy=b"R")
+    check(experimental, "--exact-pack-ranges", b"R")
+    check(experimental, "--no-exact-pack-ranges")
+    check(experimental, flush_only=False)
+    check(work / "no-flush-only", policy=b"M", flush_only=False)
+    legacy = work / "legacy-cache"
+    legacy.mkdir()
+    (legacy / ".tbsets").mkdir()
+    check(legacy, policy=b"M")
 
 
 def main():
@@ -80,6 +131,30 @@ def main():
             [latc, "inspect-native", "--json", str(image)]))
         assert info["tbs"] == len(selected), (info, selected)
 
+        for policy, experiment, cfg_mode in (("exact", "0", b"full"),
+                                             ("exact", "1", b"ranges"),
+                                             ("exact-static", "1", b"full")):
+            sources = work / f"pack-{policy}-{experiment}"
+            result = subprocess.run(
+                [latc, "emit-aot-v2", image, sources, guest, selected_path],
+                env={**environment, "LATC_TBSET_SELECTION": policy,
+                     "LATC_EXACT_PACK_RANGES": experiment},
+                check=True, capture_output=True)
+            assert any(b" role=emit_aot_v2 " in line and
+                       b" mode=" + cfg_mode + b" " in line
+                       for line in result.stderr.splitlines()), result.stderr
+            assert (sources / "module.S").stat().st_size
+
+        module = work / "selected.so"
+        subprocess.run([latc, "compile-module", guest, "-o", module,
+                        "--runner", runner, "--runtime-dir", runtime,
+                        "--tbset", selected_path], check=True, capture_output=True,
+                       env={**environment, "LATC_TBSET_SELECTION": "exact",
+                            "LATC_EXACT_PACK_RANGES": "1"})
+        published = work / "published.tbset"
+        subprocess.run([latc, "emit-module-tbset", module, "-o", published], check=True)
+        assert read_key_set(published)[2] == selected
+
         duplicate = work / "duplicate.tbset"
         duplicate.write_bytes(
             HEADER.pack(b"LATTBKS\0", 3, HEADER.size, digest,
@@ -98,6 +173,12 @@ def main():
         wrong_digest = work / "wrong-digest.tbset"
         write_key_set_digest(bytes([digest[0] ^ 1]) + digest[1:], wrong_digest,
                              selected)
+        invalid_sources = work / "pack-invalid"
+        result = subprocess.run(
+            [latc, "emit-aot-v2", image, invalid_sources, guest, wrong_digest],
+            env={**environment, "LATC_TBSET_SELECTION": "exact",
+                 "LATC_EXACT_PACK_RANGES": "1"}, capture_output=True)
+        assert result.returncode != 0 and not (invalid_sources / "module.S").exists()
         outside = work / "outside.tbset"
         write_key_set(Path(guest), outside, [(0x100, 3)], sequence)
         truncated = work / "truncated.tbset"
@@ -147,6 +228,8 @@ def main():
         result = run_bundle(ranges, one, rejected,
                             {**environment, "LATC_DISABLE_PRETRANSLATE": "1"})
         assert result.returncode != 0 and not rejected.exists(), result.stderr
+
+        check_pack_cache_policy(latc, runner, runtime, work, environment)
 
     print("test-external-tbset-selection: PASS")
 

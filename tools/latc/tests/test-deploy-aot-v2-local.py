@@ -4,11 +4,14 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import subprocess
 import sys
 import time
+
+from tb_key_set import read_key_set
 
 
 def shim():
@@ -67,7 +70,7 @@ def shim():
                        for arg in shlex.split(command)]
             env = dict(os.environ, LD_LIBRARY_PATH=str(case / "usr/lib"),
                        TMPDIR=str(case / "var/lib/lat-aot-v2/tmp"),
-                       LATX_AOT="0", LATX_AOT_V2="0")
+                       LATX_AOT="0", LATX_AOT_V2="0", LATCD_COMPILE_TIMING="1")
             for line in unit.read_text().splitlines():
                 if line.startswith("Environment="):
                     env.update(item.split("=", 1) for item in
@@ -84,11 +87,50 @@ def shim():
     return 0
 
 
+def check_observed(case, cache, guest, settings):
+    env = {os.fsdecode(k): os.fsdecode(v) for k, v in settings.items()}
+    env.update(LD_LIBRARY_PATH=str(case / "usr/lib"), LATX_AOT_V2_REPORT="1")
+    runner = case / "usr/bin/latx-x86_64"
+    latc = case / "usr/bin/latc"
+    previous = None
+    for phase, count, arguments in (("cold", 3, []), ("delta", 4, ["extra"]),
+                                    ("warm", 4, ["extra"])):
+        result = subprocess.run([runner, guest, *arguments], env=env, timeout=20,
+                                capture_output=True, text=True)
+        (case / f"{phase}-guest.log").write_text(result.stdout + result.stderr)
+        assert not result.returncode, result.stderr
+        deadline = time.monotonic() + 30
+        while True:
+            manifests = list(cache.glob("*.current"))
+            current = manifests[0].read_bytes() if len(manifests) == 1 else None
+            if current and (current != previous or phase == "warm"):
+                break
+            assert time.monotonic() < deadline, (phase, case / "daemon.log")
+            time.sleep(0.05)
+        if phase == "warm":
+            assert current == previous, current
+            assert re.search(r"\baot_lookups=[1-9]\d*\b", result.stderr), result.stderr
+            assert " compiler_submissions=0 " in result.stderr, result.stderr
+        manifest = json.loads(current)
+        assert manifest["native"].endswith(".native.zst"), manifest
+        tbset = case / f"{phase}-published.tbset"
+        subprocess.run([latc, "emit-module-tbset", cache / manifest["module"],
+                        "-o", tbset], env=env, check=True, timeout=20)
+        assert len(read_key_set(tbset)[2]) == count, phase
+        previous = current
+
+    log = (case / "daemon.log").read_text()
+    assert re.search(r"mode=ranges .*role=emit_aot_v2", log), log
+    assert re.search(r"mode=incremental status=ok .*input_keys=4 delta_keys=1 ", log), log
+    print("deployed runtime: session-close publication, exact delta and warm hit: PASS")
+
+
 def main():
-    if len(sys.argv) != 3:
-        sys.exit(f"usage: {sys.argv[0]} REPOSITORY WORKDIR")
+    if len(sys.argv) not in (3, 4):
+        sys.exit(f"usage: {sys.argv[0]} REPOSITORY WORKDIR [OBSERVED_X86_GUEST]")
     assert os.geteuid() != 0, "run this isolated test as a non-root user"
-    repo, work = (Path(arg).resolve() for arg in sys.argv[1:])
+    repo, work = (Path(arg).resolve() for arg in sys.argv[1:3])
+    guest = Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 else None
     work.mkdir(mode=0o700, parents=True, exist_ok=False)
     identity = subprocess.check_output([repo / "build64/latc", "build-id"],
                                        text=True).strip()
@@ -141,7 +183,9 @@ def main():
                 path.read_bytes() if path.is_file() else b"")
                 for path in case.rglob("*") if path.suffix != ".log"}
 
-    for scenario in ("fresh", "same", "changed", "failed", "dry-run", "stale", "unsafe"):
+    incompatible = {"single-cache": b"L\n", "cfg-cache": b"M\n", "unmarked-cache": None}
+    for scenario in ("fresh", "same", "changed", "failed", "dry-run", "stale", "unsafe",
+                     *incompatible):
         case = work / scenario
         case.mkdir(mode=0o700)
         envcase = dict(env, DEPLOY_TEST_CASE=str(case))
@@ -149,12 +193,15 @@ def main():
             registry = case / "cache"
             if scenario not in ("fresh", "stale", "unsafe"):
                 registry.mkdir(mode=0o700)
-                previous = identity if scenario == "same" else old
-                for build in {previous, other, identity}:
+                previous = identity if scenario == "same" or scenario in incompatible else old
+                for build in {previous, other}:
                     cache = registry / build / "live"
                     cache.mkdir(mode=0o700, parents=True)
                     cache.parent.chmod(0o700)
                     (cache / "keep").write_text(build)
+                if scenario == "same" or incompatible.get(scenario):
+                    (registry / identity / "live/.latcd.lock").write_bytes(
+                        incompatible.get(scenario, b"R\n"))
                 config = case / "etc/lat-aot-v2"
                 config.mkdir(parents=True)
                 (config / "managed.json").write_text(json.dumps({
@@ -174,6 +221,10 @@ def main():
             elif scenario == "dry-run":
                 run(case, "dry-run", "--dry-run")
                 assert snapshot(case) == before
+            elif scenario in incompatible:
+                run(case, "rejected", expected=1)
+                assert "Incompatible cache publication mode" in (case / "rejected.log").read_text()
+                assert snapshot(case) == before
             else:
                 if scenario == "failed":
                     run(case, "failed", expected=1, DEPLOY_TEST_FAIL="1")
@@ -181,7 +232,7 @@ def main():
                     assert (case / "etc/lat-aot-v2/previous-managed.json").exists()
                 run(case, "deploy")
                 assert (registry / identity / "live").stat().st_mode & 0o777 == 0o700
-                assert (registry / identity / "live/.latcd.lock").read_bytes().startswith(b"L\n")
+                assert (registry / identity / "live/.latcd.lock").read_bytes().startswith(b"R\n")
                 assert (case / "run/lat-aot-v2").stat().st_mode & 0o777 == 0o700
                 assert not (case / "etc/lat-aot-v2/previous-managed.json").exists()
                 assert not (registry / old).exists()
@@ -195,6 +246,8 @@ def main():
                 assert settings[b"LATX_AOT_V2_CACHE_DIR"] == str(registry / identity / "live").encode()
                 assert settings[b"LATX_AOT_V2_LATCD_SOCKET"] == str(case / "run/lat-aot-v2/latcd.sock").encode()
                 if scenario == "fresh":
+                    if guest:
+                        check_observed(case, registry / identity / "live", guest, settings)
                     run(case, "repeat")
             print(f"{scenario}: PASS", flush=True)
         finally:

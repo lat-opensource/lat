@@ -1641,7 +1641,7 @@ test-aot-v2-native-compression-install:
 .PHONY: test-deploy-aot-v2-local
 test-deploy-aot-v2-local:
 	@test -n "$(WORK)" || { echo "usage: make test-deploy-aot-v2-local WORK=/path/to/new-workdir"; exit 2; }
-	python3 tests/test-deploy-aot-v2-local.py ../.. "$(WORK)"
+	python3 tests/test-deploy-aot-v2-local.py ../.. "$(WORK)" $(if $(X86_GUEST),"$(X86_GUEST)",)
 
 .PHONY: test-posix-lock-lifetime
 test-posix-lock-lifetime: $(BUILD)/tests/test-posix-lock-lifetime

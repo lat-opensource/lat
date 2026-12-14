@@ -668,9 +668,14 @@ static gpointer prepare_emit_cfg(gpointer opaque)
     const char *selection = getenv("LATC_TBSET_SELECTION");
     bool exact = !cfg->plan && cfg->tbset && selection &&
         (!strcmp(selection, "exact") || !strcmp(selection, "exact-static"));
+    bool observed_keys = exact && !strcmp(selection, "exact") &&
+        !g_strcmp0(getenv("LATC_EXACT_PACK_RANGES"), "1");
     int fd = exact && !cfg->sealed_pe ? open(cfg->guest, O_RDONLY | O_CLOEXEC) : -1;
     bool pe = fd >= 0 && lat_pe_image_has_magic_fd_v2(fd);
     if (fd >= 0) close(fd);
+    /* Preserve the observed profile without discovering unrequested CFG nodes.
+     * CFG-only layout hints and return guards are optional for this pack. */
+    bool ranges = observed_keys || pe || cfg->sealed_pe;
     int result;
     if (cfg->plan) {
         result = latc_tbplan_load_base_cfg(cfg->guest, cfg->plan, cfg->config,
@@ -680,7 +685,7 @@ static gpointer prepare_emit_cfg(gpointer opaque)
         snprintf(source_fd, sizeof(source_fd), "/proc/self/fd/%d", cfg->guest_fd);
         result = cfg_load_exec_ranges(source_fd, &cfg->program, cfg->error, sizeof(cfg->error));
         memcpy(cfg->digest, cfg->sealed_digest, sizeof(cfg->digest));
-    } else if (pe) {
+    } else if (ranges) {
         result = cfg_load_exec_ranges(cfg->guest, &cfg->program, cfg->error, sizeof(cfg->error));
     } else {
         result = cfg_analyze_elf(cfg->guest, &options, &cfg->program,
@@ -720,7 +725,7 @@ static gpointer prepare_emit_cfg(gpointer opaque)
         char source[65];
         digest_hex(cfg->digest, source);
         latc_cfg_timing_report(source, "emit_aot_v2",
-            cfg->plan ? "artifact" : pe || cfg->sealed_pe ? "ranges" : "full", cfg_us);
+            cfg->plan ? "artifact" : ranges ? "ranges" : "full", cfg_us);
         if (cfg->plan) {
             fprintf(stderr, "latc: compile timing source=%s"
                     " emit_cfg_artifact_read_validate_ms=%"

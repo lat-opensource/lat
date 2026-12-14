@@ -33,9 +33,16 @@ cache identity match. Other users, stale sockets and custom cache registries
 fall back to the existing per-user automatic daemon path. No client
 environment file is required for the default deployment.
 
+`deploy-aot-v2-local.sh` starts the system service in multi-generation
+observed-key `exact` mode. It compiles collected keys after the runtime
+session closes, skips full CFG packing on initial observed ELF modules,
+and keeps native bases for subsequent incremental compilation. An existing
+same-build cache with a different policy is rejected before the service is
+stopped; use a fresh `--cache-registry` rather than editing its owner marker.
+
 The default cache is `${XDG_CACHE_HOME:-$HOME/.cache}/lat-aot-v2/<build-id>/live`.
 
-`latcd` defaults to single generation. It publishes only the `.so` module and
+Standalone `latcd` defaults to single generation. It publishes only the `.so` module and
 version-6 `.current` for each ELF. Once the first publication is durable,
 new runner process trees use that cache read-only without contacting `latcd`.
 No separate cold or warm environment variable is required. Uncovered code
@@ -516,11 +523,20 @@ coverage is checked regardless of these choices.
 
 Exact bundle compilation loads only the guest executable ranges before applying
 the supplied keys. It does not reconstruct the whole-program CFG for each shard.
-ELF discovery and final module packing still perform their full analysis; in
-particular, the final packer's function and edge metadata is not removed.
 Ordinary non-export bundle prewarming consequently has no whole-CFG extents or
 edge metadata in these exact modes; successful execution alone does not prove
 equivalent prewarming coverage or zero runtime JIT compilation.
+
+For `latcd --serve --flush-only` with `LATCD_SINGLE_GENERATION=0` and
+`LATC_TBSET_SELECTION=exact`, ranges packing is the default for fresh caches.
+An existing cache keeps its recorded packing policy. Unplanned ELF module
+packing then uses executable ranges and supplied TB keys instead of whole-CFG
+layout hints and CFG-derived return guards. Native relocation, PC-map and
+coverage validation still run. Configured static plans, PE and native-base
+incremental packing are unchanged. To create a full-CFG control cache, use
+`--no-exact-pack-ranges`; to require ranges, use `--exact-pack-ranges`.
+The daemon refuses an explicit policy that conflicts with an existing cache.
+Standalone compiler testing can select ranges with `LATC_EXACT_PACK_RANGES=1`.
 
 Normal module native compilation now prepares a private discovery plan before
 translation. `plan-tbset ELF TBSET DIRECTORY [--static]` drains the direct/PIC
@@ -764,6 +780,31 @@ bitmap and PE-only diagnostic collection overrides retain their behavior.
 The offline precompile commands and explicit mapping-time
 `LATX_AOT_V2_PRECOMPILE=1` remain separate entry points.
 Setting `LATCD_SINGLE_GENERATION=0` retains runtime key collection.
+
+For a private observed-key ELF test, run the following from `tools/latc`
+on the LoongArch host, with Python 3.10+ and a matching installed toolchain:
+
+```bash
+python3 tests/run-observed-elf-aot.py --prefix "$INSTALL_PREFIX" \
+    --work "$HOME/tmp/observed-elf" --round cold -- @runner@ "$X86_ELF"
+python3 tests/run-observed-elf-aot.py --prefix "$INSTALL_PREFIX" \
+    --work "$HOME/tmp/observed-elf" --round delta -- @runner@ "$X86_ELF" extra
+```
+
+`tests/x86-aot-v2-observed.S` is a two-path fixture for these commands; build
+it on x86-64 with `gcc -nostdlib -static -no-pie`. The launcher starts a
+private `--flush-only` daemon with multi-generation and `exact` selection,
+waits for the successful workload and all its descendants, then flushes.
+It records accepted keys and checks that the compiler input matches the
+keys missing from the previous module. It does not run static discovery,
+switch the system daemon, or guarantee delivery of unsubmitted keys after
+abnormal termination. Use a dedicated work directory and the same effective
+translation configuration across rounds. For multi-process guests, the
+caller must arrange for the matching runner/runtime throughout the exec chain.
+For Linux Chrome, pass a short, private guest `TMPDIR` (for example, put
+`env TMPDIR=/tmp/ch` before `@runner@` when `/tmp/ch` is pre-created inside the
+test's private mount). Do not use a deeply nested evidence directory as Chrome's
+`TMPDIR`: its `SingletonSocket` pathname must fit in Unix `sun_path`.
 
 After a runner session closes, the queued source set is scheduled as a finite
 batch. Priority remains authoritative. At equal priority, interactive requests

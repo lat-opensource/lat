@@ -82,6 +82,7 @@ static long superseded_grace_seconds(void);
 #define LATCD_STATIC_GROUP_BOOST_THREADS 4u
 #define LATCD_COMPETING_NICE 10
 #define LATCD_SUPERSEDED_DIRNAME ".superseded"
+#define LATCD_CACHE_MULTI_EXACT_RANGES 'R'
 #define LATCD_NATIVE_ZSTD_SUFFIX ".native.zst"
 #define LATCD_NATIVE_ZSTD_VERSION 3u
 #define LATCD_NATIVE_ZSTD_LEVEL 3
@@ -130,6 +131,7 @@ typedef struct LatcdConfig {
     uint32_t open_files;
     bool flush_only;
     bool live_cache;
+    bool exact_pack_ranges;
     bool compress_native;
     uint32_t idle_seconds;
     uint32_t session_lease_ms;
@@ -699,8 +701,8 @@ static int ensure_private_directory(const char *path, char *error,
     return 0;
 }
 
-static int acquire_cache_owner(const LatcdConfig *config, char *error,
-                               size_t error_size)
+static int acquire_cache_owner(LatcdConfig *config, bool auto_exact_pack_ranges,
+                               char *error, size_t error_size)
 {
     if (ensure_private_directory(config->cache_dir, error, error_size)) {
         return -1;
@@ -738,19 +740,35 @@ static int acquire_cache_owner(const LatcdConfig *config, char *error,
     }
     char existing[2];
     ssize_t n = pread(fd, existing, sizeof(existing), 0);
-    char policy = config->live_cache ? LATCD_CACHE_SINGLE_LIVE :
-                  single_generation_enabled() ? LATCD_CACHE_SINGLE_COLD : LATCD_CACHE_MULTI;
     bool known = n == sizeof(existing) && existing[1] == '\n' &&
         (existing[0] == LATCD_CACHE_MULTI || existing[0] == LATCD_CACHE_SINGLE_COLD ||
-         existing[0] == LATCD_CACHE_SINGLE_WARM || existing[0] == LATCD_CACHE_SINGLE_LIVE);
+         existing[0] == LATCD_CACHE_SINGLE_WARM || existing[0] == LATCD_CACHE_SINGLE_LIVE ||
+         existing[0] == LATCD_CACHE_MULTI_EXACT_RANGES);
+    /* Keep old multi-generation caches on their original packing policy. */
+    if (auto_exact_pack_ranges && (known ? existing[0] == LATCD_CACHE_MULTI : n > 0)) {
+        config->exact_pack_ranges = false;
+    }
+    char policy = config->live_cache ? LATCD_CACHE_SINGLE_LIVE :
+                  single_generation_enabled() ? LATCD_CACHE_SINGLE_COLD :
+                  config->exact_pack_ranges ? LATCD_CACHE_MULTI_EXACT_RANGES : LATCD_CACHE_MULTI;
     bool incompatible = known &&
         (((existing[0] == LATCD_CACHE_MULTI) != (policy == LATCD_CACHE_MULTI)) ||
+         ((existing[0] == LATCD_CACHE_MULTI_EXACT_RANGES) != config->exact_pack_ranges) ||
          (existing[0] == LATCD_CACHE_SINGLE_LIVE && !config->live_cache));
     if (!known) {
         GDir *cache = g_dir_open(config->cache_dir, 0, NULL);
         const char *name;
         incompatible = !cache;
         while (cache && (name = g_dir_read_name(cache))) {
+            if (config->exact_pack_ranges && strcmp(name, LATCD_CACHE_OWNER_LOCK)) {
+                if (!auto_exact_pack_ranges) {
+                    incompatible = true;
+                    break;
+                }
+                /* A pre-marker cache is not a fresh ranges cache. */
+                config->exact_pack_ranges = false;
+                policy = LATCD_CACHE_MULTI;
+            }
             if (strlen(name) != 72 || !g_str_has_suffix(name, ".current")) continue;
             if (policy != LATCD_CACHE_MULTI) {
                 incompatible = true;
@@ -2117,6 +2135,10 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     environment[environment_count++] = closure_environment;
     environment[environment_count++] = selection_environment;
+    if (config->exact_pack_ranges && tbset && !pe && !static_tbset &&
+        !base_native && !base_module) {
+        environment[environment_count++] = "LATC_EXACT_PACK_RANGES=1";
+    }
     if (pe_config_environment) {
         environment[environment_count++] = pe_config_environment;
     }
@@ -9769,7 +9791,8 @@ static void usage(const char *name)
             " [--x86-rootfs DIR]"
             " [--max-jobs N] [--negative-ms N] [--max-negative N]"
             " [--max-queue-bytes BYTES] [--max-cache-bytes BYTES]"
-            " [--workers N] [--flush-only] [--live-cache] [--idle-seconds N]"
+            " [--workers N] [--flush-only] [--live-cache]"
+            " [--exact-pack-ranges|--no-exact-pack-ranges] [--idle-seconds N]"
             " [--session-lease-ms N] [--session-close-ms N] [--daemonize]"
             " [--cpu-seconds N] [--address-space BYTES]"
             " [--file-size BYTES] [--open-files N]\n"
@@ -9793,6 +9816,7 @@ int main(int argc, char **argv)
     }
     int once = 0, serve = 0, submit = 0, flush_source = 0, flush_all = 0;
     int precompile = 0, precompile_manifest = 0, register_pe = 0, daemonize = 0;
+    enum { EXACT_PACK_AUTO, EXACT_PACK_RANGES, EXACT_PACK_CFG } exact_pack = EXACT_PACK_AUTO;
     uint32_t precompile_jobs = 0;
     const char *source = NULL;
     const char *tbset = NULL;
@@ -9826,6 +9850,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--precompile-manifest")) precompile_manifest = 1;
         else if (!strcmp(argv[i], "--flush-only")) config.flush_only = true;
         else if (!strcmp(argv[i], "--live-cache")) config.live_cache = true;
+        else if (!strcmp(argv[i], "--exact-pack-ranges")) exact_pack = EXACT_PACK_RANGES;
+        else if (!strcmp(argv[i], "--no-exact-pack-ranges")) exact_pack = EXACT_PACK_CFG;
         else if (!strcmp(argv[i], "--idle-seconds") && i + 1 < argc) {
             char *end = NULL;
             uint64_t seconds = g_ascii_strtoull(argv[++i], &end, 10);
@@ -9990,6 +10016,15 @@ int main(int argc, char **argv)
         fprintf(stderr, "latcd: --live-cache requires --serve with single-generation caches\n");
         return 2;
     }
+    bool ranges_supported = serve && config.flush_only && !single_generation_enabled() &&
+        !g_strcmp0(getenv("LATC_TBSET_SELECTION"), "exact");
+    if (exact_pack == EXACT_PACK_RANGES && !ranges_supported) {
+        fprintf(stderr, "latcd: --exact-pack-ranges requires --serve --flush-only, "
+                "LATCD_SINGLE_GENERATION=0 and LATC_TBSET_SELECTION=exact\n");
+        return 2;
+    }
+    bool auto_exact_pack_ranges = exact_pack == EXACT_PACK_AUTO && ranges_supported;
+    config.exact_pack_ranges = exact_pack == EXACT_PACK_RANGES || auto_exact_pack_ranges;
     if (validate_toolchain(&config, error, sizeof(error))) {
         fprintf(stderr, "latcd: %s\n", error);
         return 1;
@@ -10020,7 +10055,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "latcd: --once has no effective runner configuration; use --serve or LATCD_SINGLE_GENERATION=0\n");
         return 1;
     }
-    int cache_owner = acquire_cache_owner(&config, error, sizeof(error));
+    int cache_owner = acquire_cache_owner(&config, auto_exact_pack_ranges, error, sizeof(error));
     if (cache_owner < 0) {
         fprintf(stderr, "latcd: %s\n", error);
         return 1;
