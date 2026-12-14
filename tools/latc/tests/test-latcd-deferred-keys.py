@@ -61,7 +61,10 @@ with (work / "daemon.log").open("w") as log:
     try:
         wait_until(lambda: sock.is_socket() and stats.is_file())
         assert run("cold", [runner, guest], opts) == jit
-        assert any((cache / ".journals").glob("*/keys"))
+        stream, = (cache / ".journals").glob("*/keys")
+        stream = stream.parent
+        assert (stream / "source-path").read_bytes() == os.fsencode(guest)
+        assert not (stream / "source").exists()
         assert not list(cache.glob("*.current"))
         time.sleep(1.2)
         assert counters()["requests"] == counters()["compiled"] == 0
@@ -85,6 +88,38 @@ with (work / "daemon.log").open("w") as log:
             daemon.terminate()
         daemon.wait(timeout=15)
 run("wrong-daemon-mode", command, expected=1)
+
+saved_guest = work / "saved-elf"
+guest.rename(saved_guest)  # Keep the old receipt but make its original path unavailable.
+assert (stream / "received.tbset").is_file()
+with (work / "recovery.log").open("w") as log:
+    stats.unlink()
+    daemon = subprocess.Popen([*command, "--deferred-keys", config], env=env,
+                              stdout=log, stderr=log)
+    try:
+        wait_until(lambda: sock.is_socket() and stats.is_file())
+        changed = work / "changed-elf"
+        good = work / "good-elf"
+        for path in (changed, good):
+            shutil.copy2(saved_guest, path)
+            with path.open("ab") as output:
+                output.write(path.name.encode())
+            assert run("collect-" + path.name, [runner, path], opts) == jit
+        with changed.open("ab") as output:
+            output.write(b"updated on disk")
+        run("recovered-flush", flush)
+        assert (work / "recovery.log").read_text().count(
+            "original ELF unavailable or changed") == 2
+        assert counters()["compiled"] == 1 and counters()["failed"] == 0, counters()
+        assert manifest.read_bytes() == before
+        assert len(list(cache.glob("*.current"))) == 2
+        assert run("recovered-warm", [runner, good], opts) == jit
+        assert re.search(r"aot_lookups=[1-9]\d*", (work / "recovered-warm.stderr").read_text())
+    finally:
+        if daemon.poll() is None:
+            daemon.terminate()
+        daemon.wait(timeout=15)
+        saved_guest.rename(guest)
 
 if lifetime_guest:
     lifetime_guest = Path(shutil.copy2(lifetime_guest, work / "hold-elf"))

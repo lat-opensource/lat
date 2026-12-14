@@ -8259,6 +8259,8 @@ static int journal_queue_receipts(const LatcdConfig *config,
     unsigned skipped = 0;
     unsigned failures = 0;
     uint64_t request_id = response->request_id;
+    g_autoptr(GHashTable) unavailable = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, NULL);
 
     response_init(response, request_id);
     uint8_t deferred_bytes[LATCD_JOURNAL_CONFIG_LIMIT];
@@ -8275,7 +8277,7 @@ static int journal_queue_receipts(const LatcdConfig *config,
         }
     }
     if (latcd_journal_collect(config->cache_dir, build, codegen,
-            config->max_cache_bytes, &count, &received, error, sizeof(error))) {
+            config->max_cache_bytes, &count, &received, unavailable, error, sizeof(error))) {
         response->status = LATCD_STATUS_BAD_REQUEST;
         g_strlcpy(response->message, error, sizeof(response->message));
         return -1;
@@ -8305,12 +8307,26 @@ static int journal_queue_receipts(const LatcdConfig *config,
     const char *name;
     while (root_dir && (name = g_dir_read_name(root_dir))) {
         if (name[0] == '.') continue;
+        if (g_hash_table_contains(unavailable, name)) {
+            skipped++;
+            continue;
+        }
         int directory = openat(root, name,
             O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-        int source = directory >= 0 ? openat(directory, "source",
-            O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
+        int source = -1;
+        bool path_backed = false;
         int receipt = directory >= 0 ? openat(directory, "received.tbset",
             O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
+        if (receipt >= 0) {
+            int opened = latcd_journal_open_receipt_source(directory, &source, &path_backed);
+            if (opened > 0) {
+                fprintf(stderr, "latcd: skipping journal %s: original ELF unavailable\n", name);
+                skipped++;
+            } else if (opened < 0) {
+                snprintf(error, sizeof(error), "cannot reopen journal source %s", name);
+                failures++;
+            }
+        }
         if (source >= 0 && receipt >= 0) {
             char digest[65] = {0};
             if (!receipt_digest(receipt, digest)) {
@@ -8339,11 +8355,15 @@ static int journal_queue_receipts(const LatcdConfig *config,
             g_autofree char *journal_config_path = g_build_filename(
                 root_path, name, "config", NULL);
             int result;
-            if (service->single_generation) {
+            uint8_t registered_source[32] = {0};
+            if (path_backed && !deferred) {
+                response_init(&item, request.request_id);
+                result = fail(item.message, sizeof(item.message),
+                              "original ELF journals require deferred mode");
+            } else if (service->single_generation) {
                 LatcdEffectiveConfig effective = {0};
                 response_init(&item, request.request_id);
                 uint8_t encoded[LATCD_JOURNAL_CONFIG_LIMIT];
-                uint8_t registered_source[32];
                 size_t size;
                 result = latcd_journal_read_config(directory, name, build, codegen,
                     encoded, &size, registered_source, item.message, sizeof(item.message));
@@ -8359,7 +8379,7 @@ static int journal_queue_receipts(const LatcdConfig *config,
                     if (!result && !item.accepted_sequence) result = -1;
                 }
             } else if (deferred) {
-                uint8_t encoded[LATCD_JOURNAL_CONFIG_LIMIT], registered_source[32];
+                uint8_t encoded[LATCD_JOURNAL_CONFIG_LIMIT];
                 size_t size = 0;
                 response_init(&item, request.request_id);
                 result = latcd_journal_read_config(directory, name, build, codegen,
@@ -8380,7 +8400,13 @@ static int journal_queue_receipts(const LatcdConfig *config,
             }
             accepted = MAX(accepted, item.accepted_sequence);
             published = MAX(published, item.published_sequence);
-            if (result) {
+            const uint8_t empty_digest[32] = {0};
+            if (result && path_backed && item.status == LATCD_STATUS_BAD_SOURCE &&
+                memcmp(item.source_sha256, empty_digest, 32) &&
+                memcmp(item.source_sha256, registered_source, 32)) {
+                fprintf(stderr, "latcd: skipping journal %s: original ELF changed\n", name);
+                skipped++;
+            } else if (result) {
                 failures++;
                 snprintf(error, sizeof(error), "%s", item.message);
             } else {

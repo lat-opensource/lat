@@ -420,7 +420,7 @@ static void reject_receipt(const char *cache, int stream,
     g_assert_cmpint(latcd_journal_recover(cache, identity->build_sha256,
         identity->codegen_sha256, 1048576, &count, error, sizeof(error)), ==, -1);
     g_assert_cmpint(latcd_journal_collect(cache, identity->build_sha256,
-        identity->codegen_sha256, 1048576, &count, &received, error, sizeof(error)), ==, -1);
+        identity->codegen_sha256, 1048576, &count, &received, NULL, error, sizeof(error)), ==, -1);
     g_assert_cmpint(fstatat(stream, "received.tbset", &after, AT_SYMLINK_NOFOLLOW), ==, 0);
     g_assert_cmpuint(before.st_ino, ==, after.st_ino);
     g_assert_cmpint(before.st_size, ==, after.st_size);
@@ -492,7 +492,7 @@ static void check_range_edges(const char *parent, const char *source,
     unsigned count;
     uint64_t received;
     g_assert_cmpint(latcd_journal_collect(cache, bound.build_sha256,
-        bound.codegen_sha256, 1048576, &count, &received, error, sizeof(error)), ==, 0);
+        bound.codegen_sha256, 1048576, &count, &received, NULL, error, sizeof(error)), ==, 0);
     g_assert_cmpuint(count, ==, 1);
     g_assert_cmpuint(received, ==, G_N_ELEMENTS(edges));
     int fd = openat(stream, "received.tbset", O_RDONLY | O_CLOEXEC);
@@ -511,7 +511,7 @@ static void check_range_edges(const char *parent, const char *source,
         error, sizeof(error)), ==, 0);
     lat_key_journal_close(&journal);
     g_assert_cmpint(latcd_journal_collect(cache, bound.build_sha256,
-        bound.codegen_sha256, 1048576, &count, &received, error, sizeof(error)), ==, 0);
+        bound.codegen_sha256, 1048576, &count, &received, NULL, error, sizeof(error)), ==, 0);
     g_assert_cmpuint(received, ==, G_N_ELEMENTS(edges));
     g_assert_cmpint(fstatat(stream, "received.tbset", &after, AT_SYMLINK_NOFOLLOW), ==, 0);
     g_assert_cmpuint(before.st_ino, ==, after.st_ino);

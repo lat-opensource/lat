@@ -922,8 +922,16 @@ bool latc_aot_v2_record_journal_epoch(const char *epoch)
                      epoch, entries[i]) :
             snprintf(path, sizeof(path), "%s/%s", protected_journal_root, epoch);
         struct stat st;
-        ok = length > 0 && (size_t)length < sizeof(path) &&
-             !stat(path, &st) && add_protected_object_locked(&st);
+        ok = length > 0 && (size_t)length < sizeof(path);
+        if (ok && stat(path, &st)) {
+            ok = !strcmp(entries[i], "source") && errno == ENOENT;
+            if (ok) {
+                length = snprintf(path, sizeof(path), "%s/%s/%s",
+                    protected_journal_root, epoch, LATCD_JOURNAL_SOURCE_PATH);
+                ok = length > 0 && (size_t)length < sizeof(path) && !stat(path, &st);
+            }
+        }
+        ok = ok && add_protected_object_locked(&st);
     }
     pthread_mutex_unlock(&protected_object_lock);
     return ok;
@@ -7081,6 +7089,19 @@ static void *attach_key_bitmap(void *opaque)
     for (unsigned i = 0; !stats->pe32 && i < stats->key_exec_range_count; i++) {
         span = MAX(span, stats->key_exec_ranges[i].end);
     }
+    char source_path[PATH_MAX];
+    const char *host_path = NULL;
+    if (deferred_keys && !stats->pe_image) {
+        char proc_fd[64];
+        snprintf(proc_fd, sizeof(proc_fd), "/proc/thread-self/fd/%d", stats->source_fd);
+        ssize_t length = readlink(proc_fd, source_path, sizeof(source_path));
+        if (length <= 0 || length >= sizeof(source_path) || source_path[0] != '/') {
+            g_strlcpy(attach->error, "cannot resolve original ELF path", sizeof(attach->error));
+            return NULL;
+        }
+        source_path[length] = 0;
+        host_path = source_path;
+    }
     int config = sealed_config_fd("latc-bitmap-config", single_cold_config,
                                   attach->error, sizeof(attach->error));
     if (config < 0) return NULL;
@@ -7088,7 +7109,7 @@ static void *attach_key_bitmap(void *opaque)
     char epoch[33];
     int fd = -1;
     int result = latcd_journal_register_bitmap_source(lat_aot_cache_path(),
-        stats->source_fd, stats->source_sha256, build, codegen, config, span,
+        stats->source_fd, host_path, stats->source_sha256, build, codegen, config, span,
         LATCD_JOURNAL_DEFAULT_BYTES, stats->pe32, &identity, epoch, &fd,
         attach->error, sizeof(attach->error));
     close(config);

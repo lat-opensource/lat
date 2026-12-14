@@ -2,12 +2,14 @@
 #define LATCD_JOURNAL_STORE_H
 
 #include "lat-key-journal.h"
+#include <glib.h>
 
 #define LATCD_JOURNAL_MAX_STREAMS 128u
 #define LATCD_JOURNAL_MAX_BITMAPS 512u
 #define LATCD_JOURNAL_CONFIG_LIMIT 4096u
 #define LATCD_JOURNAL_DEFAULT_BYTES (UINT64_C(16) << 30)
 #define LATCD_JOURNAL_MAX_SOURCE_BYTES (UINT64_C(1) << 30)
+#define LATCD_JOURNAL_SOURCE_PATH "source-path"
 
 /* snapshot is a daemon-owned verified copy, never the producer's original.
  * Functions perform I/O; callers must not hold translation/service/cache locks.
@@ -32,10 +34,11 @@ int latcd_journal_register_bitmap(const char *cache, const char *snapshot,
     const uint8_t source_sha[32], const uint8_t build[32], const uint8_t codegen[32],
     int config_fd, uint64_t span, uint64_t max_bytes,
     char stream[33], int *bitmap_fd, char *error, size_t error_size);
-/* Local host producer entry. On first registration, copy and verify the
- * read-only source inside protected staging; reuse needs no second copy.
+/* Local host producer entry. A non-null host_path records the original ELF
+ * path instead of copying the read-only source into protected staging.
  */
 int latcd_journal_register_bitmap_source(const char *cache, int source_fd,
+    const char *host_path,
     const uint8_t source_sha[32], const uint8_t build[32], const uint8_t codegen[32],
     int config_fd, uint64_t span, uint64_t max_bytes, bool pe32, LatKeyJournalIdentity *identity,
     char stream[33], int *bitmap_fd, char *error, size_t error_size);
@@ -63,7 +66,12 @@ int latcd_journal_map_bitmap(int directory, const char *stream,
  */
 int latcd_journal_collect(const char *cache, const uint8_t build[32],
     const uint8_t codegen[32], uint64_t max_bytes, unsigned *count,
-    uint64_t *received_keys, char *error, size_t error_size);
+    uint64_t *received_keys, GHashTable *unavailable, char *error,
+    size_t error_size);
+/* Open a collected stream's source: 0 with fd, 1 if the original path is no
+ * longer usable, -1 on error. The caller owns the fd on success.
+ */
+int latcd_journal_open_receipt_source(int directory, int *source, bool *path_backed);
 /* Append one executable key to the unique live epoch selected by journal_id.
  * source_fd and sealed config_fd must match the persisted registration.
  */
