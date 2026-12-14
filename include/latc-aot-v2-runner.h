@@ -104,6 +104,8 @@ void latc_aot_v2_note_jit_key(target_ulong guest_pc, uint32_t cflags);
 void latc_aot_v2_key_scope_enter(CPUState *cpu, uint32_t cflags, bool atomic_step);
 void latc_aot_v2_key_scope_leave(void);
 void latc_aot_v2_key_gate(CPUState *cpu, target_ulong pc, uint32_t cflags);
+/* Prepare the local key log before the tunnel takes mmap_lock. */
+void latc_aot_v2_prepare_tunnel_key(target_ulong pc, uint32_t cflags);
 void latc_aot_v2_key_publish_check(CPUState *cpu, target_ulong pc, uint32_t cflags);
 bool latc_aot_v2_key_retry_pending(void);
 bool latc_aot_v2_key_retry_service(CPUState *cpu);

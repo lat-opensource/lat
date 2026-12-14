@@ -683,6 +683,35 @@ than freeze an incomplete generation. This mode does not support startup
 precompile or the diagnostic collection overrides; it is not needed for
 the default file-only cold run described below.
 
+For experimental post-exit collection with a multi-generation ELF cache, use
+a **new private cache** and capture an effective runner configuration before
+starting the daemon. For example, with matched installed tools and an x86-64
+ELF application:
+
+```sh
+export LATX_AOT=0 LATX_AOT_V2=1 LATX_KZT=0
+export LATX_AOT_V2_CACHE_DIR="$cache" LATX_AOT_V2_AUTOSTART=0
+latx-x86_64 --latc-translation-config-single \
+    --latc-translation-config-out "$config" "$guest"
+LATCD_SINGLE_GENERATION=0 LATC_TBSET_SELECTION=exact \
+    latcd --serve --flush-only --exact-pack-ranges --deferred-keys "$config" \
+    --socket "$socket" --cache-dir "$cache" --latc /usr/bin/latc \
+    --runner /usr/bin/latx-x86_64 --runtime-dir /usr/lib
+```
+
+Once the daemon is ready, launch the application with the same effective
+settings and `LATX_AOT_V2_DEFERRED_KEYS=1`. The runner writes local bitmaps
+instead of sending runtime TB sets. After the application and its **entire**
+process tree exit, call `latcd --flush-all --socket "$socket"`. The daemon
+does not ingest these journals on a timer or on daemon restart; active bitmap
+leases reject collection. Further runs use the same opt-in and cache. Each
+completed flush publishes exact new keys through the normal incremental
+pipeline. This initial mode rejects effective configuration changes and is
+not interchangeable with ordinary or single-generation caches. It is not a
+power-loss guarantee or a replacement for the default deployment behavior.
+Previously registered bitmaps are mapped before sandboxing; a new source
+that cannot register its bitmap in a restricted process fails explicitly.
+
 Configured `latcd --precompile-manifest` defaults to reusing the largest root's
 offline discovery CFG for shard planning on a single-generation, flush-only
 daemon. With `--jobs` and online CPU count both at least four, the client

@@ -159,6 +159,10 @@ void latc_aot_v2_key_gate(CPUState *cpu, target_ulong pc, uint32_t cflags)
 {
     (void)cpu; (void)pc; (void)cflags;
 }
+void latc_aot_v2_prepare_tunnel_key(target_ulong pc, uint32_t cflags)
+{
+}
+
 void latc_aot_v2_key_publish_check(CPUState *cpu, target_ulong pc, uint32_t cflags)
 {
     (void)cpu; (void)pc; (void)cflags;

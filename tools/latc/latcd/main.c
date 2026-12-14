@@ -116,6 +116,7 @@ typedef struct LatcdConfig {
     const char *runtime_dir;
     const char *x86_rootfs;
     const char *stats_path;
+    const char *deferred_config;
     uint64_t max_input;
     uint64_t address_space_limit;
     uint64_t file_size_limit;
@@ -743,17 +744,21 @@ static int acquire_cache_owner(LatcdConfig *config, bool auto_exact_pack_ranges,
     bool known = n == sizeof(existing) && existing[1] == '\n' &&
         (existing[0] == LATCD_CACHE_MULTI || existing[0] == LATCD_CACHE_SINGLE_COLD ||
          existing[0] == LATCD_CACHE_SINGLE_WARM || existing[0] == LATCD_CACHE_SINGLE_LIVE ||
-         existing[0] == LATCD_CACHE_MULTI_EXACT_RANGES);
+         existing[0] == LATCD_CACHE_MULTI_EXACT_RANGES ||
+         existing[0] == LATCD_CACHE_DEFERRED);
     /* Keep old multi-generation caches on their original packing policy. */
     if (auto_exact_pack_ranges && (known ? existing[0] == LATCD_CACHE_MULTI : n > 0)) {
         config->exact_pack_ranges = false;
     }
-    char policy = config->live_cache ? LATCD_CACHE_SINGLE_LIVE :
+    char policy = config->deferred_config ? LATCD_CACHE_DEFERRED :
+                  config->live_cache ? LATCD_CACHE_SINGLE_LIVE :
                   single_generation_enabled() ? LATCD_CACHE_SINGLE_COLD :
                   config->exact_pack_ranges ? LATCD_CACHE_MULTI_EXACT_RANGES : LATCD_CACHE_MULTI;
     bool incompatible = known &&
         (((existing[0] == LATCD_CACHE_MULTI) != (policy == LATCD_CACHE_MULTI)) ||
-         ((existing[0] == LATCD_CACHE_MULTI_EXACT_RANGES) != config->exact_pack_ranges) ||
+         (((existing[0] == LATCD_CACHE_MULTI_EXACT_RANGES ||
+            existing[0] == LATCD_CACHE_DEFERRED)) != config->exact_pack_ranges) ||
+         ((existing[0] == LATCD_CACHE_DEFERRED) != (config->deferred_config != NULL)) ||
          (existing[0] == LATCD_CACHE_SINGLE_LIVE && !config->live_cache));
     if (!known) {
         GDir *cache = g_dir_open(config->cache_dir, 0, NULL);
@@ -761,7 +766,7 @@ static int acquire_cache_owner(LatcdConfig *config, bool auto_exact_pack_ranges,
         incompatible = !cache;
         while (cache && (name = g_dir_read_name(cache))) {
             if (config->exact_pack_ranges && strcmp(name, LATCD_CACHE_OWNER_LOCK)) {
-                if (!auto_exact_pack_ranges) {
+                if (!auto_exact_pack_ranges || config->deferred_config) {
                     incompatible = true;
                     break;
                 }
@@ -1965,6 +1970,11 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     if (validate_toolchain(config, error, error_size)) {
         return -1;
     }
+    g_autofree char *deferred_config = config->deferred_config ?
+        g_build_filename(config->cache_dir, LATCD_DEFERRED_CONFIG, NULL) : NULL;
+    if (deferred_config) {
+        effective_path = deferred_config;
+    }
     int fd = open(source, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return fail(error, error_size, "cannot open compiler input: %s",
@@ -2062,7 +2072,8 @@ static int run_compiler(const LatcdConfig *config, uint32_t worker_index,
     }
     char *closure_environment = g_strdup_printf(
         "LATC_TBSET_CLOSURE_LIMIT=%s", closure_limit);
-    const char *selection = pe ? (single_static_requests ? "exact-static" : "exact") :
+    const char *selection = deferred_config ? "exact" :
+                          pe ? (single_static_requests ? "exact-static" : "exact") :
                                  getenv("LATC_TBSET_SELECTION");
     char *selection_environment = g_strdup_printf("LATC_TBSET_SELECTION=%s",
         selection && *selection ? selection : "bounded");
@@ -6982,6 +6993,37 @@ static int decode_single_config(const void *bytes, size_t size,
     return 0;
 }
 
+static int prepare_deferred_config(const LatcdConfig *config, char *error, size_t size)
+{
+    uint8_t bytes[LATCD_JOURNAL_CONFIG_LIMIT], previous[LATCD_JOURNAL_CONFIG_LIMIT];
+    ssize_t length = read_pe_config(config->deferred_config, bytes, sizeof(bytes));
+    if (length < 0) {
+        return fail(error, size, "cannot read deferred key configuration");
+    }
+    LatcdEffectiveConfig effective = {0};
+    if (decode_single_config(bytes, length, &effective, error, size)) {
+        return -1;
+    }
+    g_bytes_unref(effective.bytes);
+    g_autofree char *path = g_build_filename(config->cache_dir, LATCD_DEFERRED_CONFIG, NULL);
+    ssize_t saved = read_pe_config(path, previous, sizeof(previous));
+    if (saved >= 0 || errno != ENOENT) {
+        return saved == length && !memcmp(bytes, previous, length) ? 0 :
+            fail(error, size, "deferred key cache is bound to a different configuration");
+    }
+    g_autofree char *tmp = g_build_filename(config->cache_dir, ".deferred-config-XXXXXX", NULL);
+    int fd = g_mkstemp_full(tmp, O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return fail(error, size, "cannot stage deferred key configuration");
+    }
+    bool written = write(fd, bytes, length) == length && !fchmod(fd, 0400) && !fsync(fd);
+    if (close(fd) || !written || rename(tmp, path)) {
+        unlink(tmp);
+        return fail(error, size, "cannot store deferred key configuration");
+    }
+    return sync_directory(config->cache_dir, error, size);
+}
+
 static int read_single_request_config(int fd, LatcdEffectiveConfig *effective,
                                       char *error, size_t error_size)
 {
@@ -8217,6 +8259,18 @@ static int journal_queue_receipts(const LatcdConfig *config,
     uint64_t request_id = response->request_id;
 
     response_init(response, request_id);
+    uint8_t deferred_bytes[LATCD_JOURNAL_CONFIG_LIMIT];
+    ssize_t deferred_size = 0;
+    if (config->deferred_config) {
+        g_autofree char *path = g_build_filename(config->cache_dir, LATCD_DEFERRED_CONFIG, NULL);
+        deferred_size = read_pe_config(path, deferred_bytes, sizeof(deferred_bytes));
+        if (deferred_size < 0) {
+            response->status = LATCD_STATUS_IO_ERROR;
+            g_strlcpy(response->message, "cannot read bound deferred configuration",
+                      sizeof(response->message));
+            return -1;
+        }
+    }
     if (latcd_journal_collect(config->cache_dir, build, codegen,
             config->max_cache_bytes, &count, &received, error, sizeof(error))) {
         response->status = LATCD_STATUS_BAD_REQUEST;
@@ -8300,6 +8354,22 @@ static int journal_queue_receipts(const LatcdConfig *config,
                         &item);
                     g_bytes_unref(effective.bytes);
                     if (!result && !item.accepted_sequence) result = -1;
+                }
+            } else if (config->deferred_config) {
+                uint8_t encoded[LATCD_JOURNAL_CONFIG_LIMIT], registered_source[32];
+                size_t size = 0;
+                response_init(&item, request.request_id);
+                result = latcd_journal_read_config(directory, name, build, codegen,
+                    encoded, &size, registered_source, item.message, sizeof(item.message));
+                if (!result && (size != (size_t)deferred_size ||
+                    memcmp(encoded, deferred_bytes, size) ||
+                    lat_pe_image_has_magic_fd_v2(source))) {
+                    result = fail(item.message, sizeof(item.message),
+                                  "incompatible deferred ELF journal");
+                }
+                if (!result) {
+                    result = service_queue_request_configured(service, source, receipt,
+                        NULL, &request, NULL, registered_source, &item);
                 }
             } else {
                 result = service_queue_request(service, source, receipt,
@@ -9269,7 +9339,7 @@ static int run_service(const LatcdConfig *config)
     pthread_mutex_lock(&service.lock);
     write_stats_locked(&service);
     pthread_mutex_unlock(&service.lock);
-    if (recovered_journals && !service.single_generation) {
+    if (recovered_journals && !service.single_generation && !config->deferred_config) {
         LatcdResponseV2 recovered = {0};
         response_init(&recovered, 1);
         if (journal_queue_receipts(config, &service, journal_build,
@@ -9318,7 +9388,7 @@ static int run_service(const LatcdConfig *config)
         }
         if (offline_pool) offline_reap(&service, false);
         finish_flush_requests(&service, pending_flushes, false);
-        if (!service.single_generation) {
+        if (!service.single_generation && !config->deferred_config) {
             admit_journal_receipts_periodically(
                 config, &service, journal_build, journal_codegen,
                 &last_journal_admission, &journal_admission_error);
@@ -9435,6 +9505,12 @@ static int run_service(const LatcdConfig *config)
                     &tbset, &effective, NULL, error, sizeof(error))) {
             response.status = LATCD_STATUS_BAD_REQUEST;
             g_strlcpy(response.message, error, sizeof(response.message));
+        } else if (config->deferred_config && request.operation != LATCD_OP_HELLO &&
+                   request.operation != LATCD_OP_FLUSH_ALL) {
+            response_init(&response, request.request_id);
+            response.status = LATCD_STATUS_BAD_REQUEST;
+            g_strlcpy(response.message, "deferred key cache only accepts flush-all",
+                      sizeof(response.message));
         } else if (request.operation == LATCD_OP_HELLO ||
                    request.operation == LATCD_OP_OPEN_CHANNEL) {
             response.request_id = request.request_id;
@@ -9568,7 +9644,7 @@ static int run_service(const LatcdConfig *config)
                 response.status = LATCD_STATUS_QUEUE_FULL;
                 g_strlcpy(response.message, "too many pending flush requests",
                           sizeof(response.message));
-            } else if (service.single_generation &&
+            } else if ((service.single_generation || config->deferred_config) &&
                        journal_queue_receipts(config, &service, journal_build,
                                               journal_codegen, true, &response)) {
                 /* Never freeze a generation that missed a committed journal. */
@@ -9793,6 +9869,7 @@ static void usage(const char *name)
             " [--max-queue-bytes BYTES] [--max-cache-bytes BYTES]"
             " [--workers N] [--flush-only] [--live-cache]"
             " [--exact-pack-ranges|--no-exact-pack-ranges] [--idle-seconds N]"
+            " [--deferred-keys CONFIG]"
             " [--session-lease-ms N] [--session-close-ms N] [--daemonize]"
             " [--cpu-seconds N] [--address-space BYTES]"
             " [--file-size BYTES] [--open-files N]\n"
@@ -9849,6 +9926,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--register-pe-source")) register_pe = 1;
         else if (!strcmp(argv[i], "--precompile-manifest")) precompile_manifest = 1;
         else if (!strcmp(argv[i], "--flush-only")) config.flush_only = true;
+        else if (!strcmp(argv[i], "--deferred-keys") && i + 1 < argc)
+            config.deferred_config = argv[++i];
         else if (!strcmp(argv[i], "--live-cache")) config.live_cache = true;
         else if (!strcmp(argv[i], "--exact-pack-ranges")) exact_pack = EXACT_PACK_RANGES;
         else if (!strcmp(argv[i], "--no-exact-pack-ranges")) exact_pack = EXACT_PACK_CFG;
@@ -10025,6 +10104,10 @@ int main(int argc, char **argv)
     }
     bool auto_exact_pack_ranges = exact_pack == EXACT_PACK_AUTO && ranges_supported;
     config.exact_pack_ranges = exact_pack == EXACT_PACK_RANGES || auto_exact_pack_ranges;
+    if (config.deferred_config && !config.exact_pack_ranges) {
+        fprintf(stderr, "latcd: --deferred-keys requires exact multi-generation flush-only mode\n");
+        return 2;
+    }
     if (validate_toolchain(&config, error, sizeof(error))) {
         fprintf(stderr, "latcd: %s\n", error);
         return 1;
@@ -10061,6 +10144,11 @@ int main(int argc, char **argv)
         return 1;
     }
     config.cache_owner = cache_owner;
+    if (config.deferred_config && prepare_deferred_config(&config, error, sizeof(error))) {
+        fprintf(stderr, "latcd: %s\n", error);
+        close(cache_owner);
+        return 1;
+    }
     sweep_compiler_scratch();
     int result = serve ? run_service(&config) : run_once(&config);
     close(cache_owner);

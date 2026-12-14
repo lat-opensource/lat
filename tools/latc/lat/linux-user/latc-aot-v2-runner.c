@@ -412,6 +412,8 @@ static bool aot_v2_reject_miss;
 static bool aot_v2_collect_only;
 static bool key_journal_enabled;
 static bool key_bitmap_enabled;
+static bool deferred_keys;
+static GHashTable *deferred_bitmaps;
 static bool pe_source_only_cold;
 static bool cold_path_marks;
 static char *auto_pe_manifest_env;
@@ -758,6 +760,7 @@ static bool single_env_reserved(const char *entry)
            g_str_has_prefix(entry, "LATX_AOT_V2_LATCD_SOCKET=") ||
            g_str_has_prefix(entry, "LATX_AOT_V2_MODULE=") ||
            g_str_has_prefix(entry, "LATX_AOT_V2_KEY_BITMAP=") ||
+           g_str_has_prefix(entry, "LATX_AOT_V2_DEFERRED_KEYS=") ||
            g_str_has_prefix(entry, "LATX_AOT_V2_SINGLE_GEN_READ_ONLY=") ||
            g_str_has_prefix(entry, "LATX_AOT_V2_SINGLE_GEN_COLD=");
 }
@@ -772,17 +775,17 @@ char **latc_aot_v2_prepare_exec_env(char **envp)
 {
     bool warm = lat_aot_read_only(), cold = lat_aot_single_generation_cold();
     bool session = !warm && atomic_load_explicit(&session_active, memory_order_acquire);
-    if (!warm && !cold && !session && !coverage_window_path &&
+    if (!warm && !cold && !deferred_keys && !session && !coverage_window_path &&
         !auto_pe_manifest_env) {
         return envp;
     }
     size_t count = 0;
     while (envp && envp[count]) count++;
-    char **prepared = g_new0(char *, count + (warm || cold ? 10 : 5) +
+    char **prepared = g_new0(char *, count + (warm || cold || deferred_keys ? 10 : 5) +
                              (coverage_window_path ? 2 : 0));
     size_t used = 0;
     for (size_t i = 0; i < count; i++) {
-        if (((warm || cold) && single_env_reserved(envp[i])) ||
+        if (((warm || cold || deferred_keys) && single_env_reserved(envp[i])) ||
             coverage_env_reserved(envp[i]) ||
             session_env_reserved(envp[i]) ||
             (auto_pe_manifest_env && !strcmp(envp[i], auto_pe_manifest_env))) continue;
@@ -794,7 +797,11 @@ char **latc_aot_v2_prepare_exec_env(char **envp)
         prepared[used++] = g_strdup_printf(LATC_COVERAGE_PREVIOUS_ENV "=%llu",
             (unsigned long long)coverage_window_image);
     }
-    if (warm || cold) {
+    if (deferred_keys) {
+        prepared[used++] = g_strdup("LATX_AOT_V2=1");
+        prepared[used++] = g_strdup_printf("LATX_AOT_V2_CACHE_DIR=%s", lat_aot_cache_path());
+        prepared[used++] = g_strdup("LATX_AOT_V2_DEFERRED_KEYS=1");
+    } else if (warm || cold) {
         prepared[used++] = g_strdup("LATX_AOT_V2=1");
         prepared[used++] = g_strdup_printf("LATX_AOT_V2_CACHE_DIR=%s", lat_aot_cache_path());
         if (warm || !lat_aot_single_generation_live()) {
@@ -836,7 +843,7 @@ void latc_aot_v2_release_exec_env(char **original, char **prepared)
 {
     if (!prepared || prepared == original) return;
     for (size_t i = 0; prepared[i]; i++) {
-        if (((lat_aot_read_only() || lat_aot_single_generation_cold()) &&
+        if (((lat_aot_read_only() || lat_aot_single_generation_cold() || deferred_keys) &&
              single_env_reserved(prepared[i])) || session_env_reserved(prepared[i]) ||
             coverage_env_reserved(prepared[i])) {
             g_free(prepared[i]);
@@ -1235,8 +1242,10 @@ void latc_aot_v2_consume_environment(void)
     key_journal_enabled = !lat_aot_read_only() &&
                           !lat_aot_single_generation_cold() &&
                           getenv("LATX_AOT_V2_KEY_JOURNAL") != NULL;
-    key_bitmap_enabled = lat_aot_single_generation_cold() &&
-                         g_strcmp0(getenv("LATX_AOT_V2_KEY_BITMAP"), "1") == 0;
+    deferred_keys = lat_aot_cache_path() &&
+        !g_strcmp0(getenv("LATX_AOT_V2_DEFERRED_KEYS"), "1");
+    key_bitmap_enabled = deferred_keys || (lat_aot_single_generation_cold() &&
+                         !g_strcmp0(getenv("LATX_AOT_V2_KEY_BITMAP"), "1"));
     pe_source_only_cold = lat_aot_single_generation_cold() && !key_bitmap_enabled &&
                           !getenv("LATX_AOT_V2_COLLECT_PE_ONLY");
     cold_path_marks = pe_source_only_cold && !lat_aot_single_generation_live() &&
@@ -2580,6 +2589,10 @@ static LatAotV2ModuleStats *bitmap_candidate(uint64_t pc, uint32_t cflags,
 {
     if (cflags & CF_INVALID) return NULL;
     LatAotV2ModuleStats *stats = module_stats_for_pc(pc);
+    if (deferred_keys && stats && stats->pe_image) {
+        fprintf(stderr, "latx: deferred key collection only supports x86-64 ELF\n");
+        _exit(125);
+    }
     if (!stats || stats->pe32) return NULL;
     uint64_t base = atomic_load(&stats->source_base);
     if (pc < base || !key_in_exact_ranges(stats, pc - base) ||
@@ -7031,6 +7044,24 @@ typedef struct LatBitmapAttach {
     char error[256];
 } LatBitmapAttach;
 
+static bool bitmap_build_identity(uint8_t build[32], uint8_t codegen[32])
+{
+    const char *build_id = LATC_BUILD_ID;
+    if (strlen(build_id) != 64) {
+        return false;
+    }
+    for (unsigned i = 0; i < 32; i++) {
+        int hi = g_ascii_xdigit_value(build_id[2*i]);
+        int lo = g_ascii_xdigit_value(build_id[2*i+1]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        build[i] = (hi << 4) | lo;
+    }
+    digest_bytes(build_id, 64, codegen);
+    return true;
+}
+
 static void *attach_key_bitmap(void *opaque)
 {
     LatBitmapAttach *attach = opaque;
@@ -7041,21 +7072,10 @@ static void *attach_key_bitmap(void *opaque)
         return NULL;
     }
     uint8_t build[32], codegen[32];
-    const char *build_id = LATC_BUILD_ID;
-    if (strlen(build_id) != 64) {
+    if (!bitmap_build_identity(build, codegen)) {
         g_strlcpy(attach->error, "invalid journal build identity", sizeof(attach->error));
         return NULL;
     }
-    for (unsigned i = 0; i < sizeof(build); i++) {
-        int hi = g_ascii_xdigit_value(build_id[2*i]);
-        int lo = g_ascii_xdigit_value(build_id[2*i+1]);
-        if (hi < 0 || lo < 0) {
-            g_strlcpy(attach->error, "invalid journal build identity", sizeof(attach->error));
-            return NULL;
-        }
-        build[i] = (hi << 4) | lo;
-    }
-    digest_bytes(build_id, 64, codegen);
     uint64_t span = stats->pe32_image_size;
     for (unsigned i = 0; !stats->pe32 && i < stats->key_exec_range_count; i++) {
         span = MAX(span, stats->key_exec_ranges[i].end);
@@ -7091,27 +7111,84 @@ static void *attach_key_bitmap(void *opaque)
     return NULL;
 }
 
+static int run_bitmap_worker(void *(*worker_fn)(void *), void *data)
+{
+    pthread_t worker;
+    sigset_t blocked, previous;
+    sigfillset(&blocked);
+    sigdelset(&blocked, SIGSEGV);
+    sigdelset(&blocked, SIGBUS);
+    sigdelset(&blocked, SIGFPE);
+    sigdelset(&blocked, SIGILL);
+    int error = pthread_sigmask(SIG_SETMASK, &blocked, &previous);
+    if (!error) {
+        error = pthread_create(&worker, NULL, worker_fn, data);
+        pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    }
+    return error ? error : pthread_join(worker, NULL);
+}
+
+static void *map_deferred_bitmaps(void *opaque)
+{
+    char *error = opaque;
+    uint8_t build[32], codegen[32];
+    if (unshare(CLONE_FILES | CLONE_FS) || !bitmap_build_identity(build, codegen)) {
+        g_strlcpy(error, "cannot isolate deferred bitmap loader", 256);
+        return NULL;
+    }
+    int root = open(protected_journal_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (root < 0) {
+        g_strlcpy(error, "cannot open recorded bitmap directory", 256);
+        return NULL;
+    }
+    GDir *dir = g_dir_open(protected_journal_root, 0, NULL);
+    if (!dir) {
+        close(root);
+        g_strlcpy(error, "cannot enumerate recorded bitmaps", 256);
+        return NULL;
+    }
+    const char *name;
+    while ((name = g_dir_read_name(dir))) {
+        if (!strcmp(name, ".staging")) {
+            continue;
+        }
+        int stream = openat(root, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        LatKeyBitmap *bitmap = g_new0(LatKeyBitmap, 1);
+        uint8_t source[32];
+        int result = stream < 0 ? -1 : latcd_journal_map_bitmap(stream, name,
+            build, codegen, single_config_digest, bitmap, source, error, 256);
+        if (stream >= 0) {
+            close(stream);
+        }
+        if (result || !latc_aot_v2_record_journal_epoch(name)) {
+            lat_key_bitmap_close(bitmap);
+            g_free(bitmap);
+            if (!*error) g_strlcpy(error, "cannot protect recorded bitmap", 256);
+            break;
+        }
+        g_hash_table_insert(deferred_bitmaps, g_bytes_new(source, 32), bitmap);
+    }
+    g_dir_close(dir);
+    close(root);
+    return NULL;
+}
+
 static LatKeyBitmap *ensure_key_bitmap(LatAotV2ModuleStats *stats,
                                        char *message, size_t size)
 {
     /* Pin the tracked source fd across the worker's private-table copy. */
     pthread_mutex_lock(&submission_lock);
     LatKeyBitmap *bitmap = atomic_load_explicit(&stats->key_bitmap, memory_order_acquire);
+    if (!bitmap && deferred_bitmaps) {
+        g_autoptr(GBytes) source = g_bytes_new_static(stats->source_sha256, 32);
+        bitmap = g_hash_table_lookup(deferred_bitmaps, source);
+        if (bitmap) {
+            atomic_store_explicit(&stats->key_bitmap, bitmap, memory_order_release);
+        }
+    }
     if (!bitmap) {
         LatBitmapAttach attach = { .stats = stats };
-        pthread_t worker;
-        sigset_t blocked, previous;
-        sigfillset(&blocked);
-        sigdelset(&blocked, SIGSEGV);
-        sigdelset(&blocked, SIGBUS);
-        sigdelset(&blocked, SIGFPE);
-        sigdelset(&blocked, SIGILL);
-        int error = pthread_sigmask(SIG_SETMASK, &blocked, &previous);
-        if (!error) {
-            error = pthread_create(&worker, NULL, attach_key_bitmap, &attach);
-            pthread_sigmask(SIG_SETMASK, &previous, NULL);
-        }
-        if (!error) error = pthread_join(worker, NULL);
+        int error = run_bitmap_worker(attach_key_bitmap, &attach);
         bitmap = attach.bitmap;
         if (error) bitmap = NULL;
         if (bitmap) {
@@ -7124,19 +7201,28 @@ static LatKeyBitmap *ensure_key_bitmap(LatAotV2ModuleStats *stats,
     return bitmap;
 }
 
-static void service_bitmap_retry(void)
+static void prepare_bitmap_key(target_ulong pc, uint32_t cflags)
 {
     LatTbKey key;
-    LatAotV2ModuleStats *stats = bitmap_candidate(key_retry.pc, key_retry.cflags, &key);
+    LatAotV2ModuleStats *stats = bitmap_candidate(pc, cflags, &key);
     if (!stats) return;
     char error[256];
     LatKeyBitmap *bitmap = ensure_key_bitmap(stats, error, sizeof(error));
     if (!bitmap) {
         fprintf(stderr, "latx: local journal attachment failed at pc=0x%llx: %s\n",
-                (unsigned long long)key_retry.pc, error);
+                (unsigned long long)pc, error);
         _exit(125);
     }
     commit_bitmap_key(bitmap, &key);
+}
+
+void latc_aot_v2_prepare_tunnel_key(target_ulong pc, uint32_t cflags)
+{
+    if (!deferred_keys || have_mmap_lock()) {
+        return;
+    }
+    drain_mappings();
+    prepare_bitmap_key(pc, cflags);
 }
 
 bool latc_aot_v2_key_retry_service(CPUState *cpu)
@@ -7146,7 +7232,7 @@ bool latc_aot_v2_key_retry_service(CPUState *cpu)
     drain_mappings();
     if (key_bitmap_enabled) {
         sync_lookup_pe_manifest(key_retry.pc);
-        service_bitmap_retry();
+        prepare_bitmap_key(key_retry.pc, key_retry.cflags);
         goto resume;
     }
     char error[256] = {0};
@@ -7222,13 +7308,55 @@ static int prepare_explicit_module_slots(const LatAotModuleV2 *descriptor,
 
 int latc_aot_v2_prepare(CPUArchState *env)
 {
+    const char *cache = lat_aot_cache_path();
+    if (cache && !lat_aot_read_only() && !lat_aot_single_generation_cold()) {
+        g_autofree char *path = g_build_filename(cache, LATCD_DEFERRED_CONFIG, NULL);
+        struct stat st;
+        bool configured = !lstat(path, &st);
+        if (configured != deferred_keys) {
+            fprintf(stderr, "latx: deferred key mode and cache must match\n");
+            _exit(125);
+        }
+        if (deferred_keys) {
+            LatTranslationConfig config;
+            uint8_t digest[32];
+            g_autoptr(GBytes) encoded = NULL;
+            g_autofree char *expected = NULL;
+            gsize size = 0;
+            g_autofree char *owner = g_build_filename(cache, LATCD_CACHE_OWNER_LOCK, NULL);
+            int fd = open(owner, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+            char policy = 0;
+            if (fd >= 0) {
+                if (read(fd, &policy, 1) != 1) policy = 0;
+                close(fd);
+            }
+            if (key_journal_enabled || (lat_aot_module_path() && *lat_aot_module_path()) ||
+                policy != LATCD_CACHE_DEFERRED ||
+                aot_v2_strict || aot_v2_reject_miss || getenv("LATC_STRICT_FILE_AOT") ||
+                !latx_single_generation_config(env, env_cpu(env)->tcg_cflags, false, &config) ||
+                lat_translation_config_digest(&config, digest, NULL, 0) ||
+                lat_translation_config_encode(&config, &encoded, NULL, 0) ||
+                !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
+                (st.st_mode & 0377) || st.st_size <= 0 ||
+                st.st_size > LATCD_JOURNAL_CONFIG_LIMIT ||
+                !g_file_get_contents(path, &expected, &size, NULL) ||
+                size != g_bytes_get_size(encoded) ||
+                memcmp(expected, g_bytes_get_data(encoded, NULL), size)) {
+                fprintf(stderr, "latx: incompatible deferred key configuration\n");
+                _exit(125);
+            }
+            latc_aot_v2_set_single_config(digest, encoded);
+        }
+    } else if (deferred_keys) {
+        fprintf(stderr, "latx: deferred key collection requires a multi-generation cache\n");
+        _exit(125);
+    }
     if (cold_path_marks) {
         session_initialize();
         latc_aot_v2_drain_mmaps();
         return 0;
     }
     if (key_bitmap_enabled) {
-        const char *cache = lat_aot_cache_path();
         if (getenv("LATX_AOT_V2_PRECOMPILE") || getenv("LATC_STRICT_AOT_COLLECT") ||
             getenv("LATX_AOT_V2_COLLECT_PE_ONLY") || getenv("LATX_AOT_V2_COLLECT_ONLY")) {
             fprintf(stderr, "latx: local journal cannot be combined with precompile or collection overrides\n");
@@ -7243,6 +7371,17 @@ int latc_aot_v2_prepare(CPUArchState *env)
         bool initialized = initialize_protected_journal_root_locked();
         pthread_mutex_unlock(&protected_object_lock);
         if (!initialized) _exit(125);
+        if (deferred_keys) {
+            char error[256] = {0};
+            deferred_bitmaps = g_hash_table_new_full(g_bytes_hash, g_bytes_equal,
+                                                    (GDestroyNotify)g_bytes_unref, NULL);
+            int status = run_bitmap_worker(map_deferred_bitmaps, error);
+            if (status || *error) {
+                fprintf(stderr, "latx: cannot preload deferred keys: %s\n",
+                        status ? strerror(status) : error);
+                _exit(125);
+            }
+        }
     }
     if (latc_aot_v2_mapping_enabled() && lat_aot_socket_path() &&
         !pe_submission_config) {

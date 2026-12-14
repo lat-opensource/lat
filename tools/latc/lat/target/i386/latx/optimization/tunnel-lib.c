@@ -536,6 +536,7 @@ static void create_tunnel_tb(
         &state_info.cs_base,
         &state_info.flags);
 
+    latc_aot_v2_prepare_tunnel_key(target_pc, state_info.cflags);
     mmap_lock();
 
     /* check tb whether exists */

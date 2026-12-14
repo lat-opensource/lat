@@ -10,6 +10,8 @@
 /* Persistent first byte of the existing cache owner lock. */
 #define LATCD_CACHE_OWNER_LOCK ".latcd.lock"
 #define LATCD_CACHE_MULTI 'M'
+#define LATCD_CACHE_DEFERRED 'D'
+#define LATCD_DEFERRED_CONFIG ".deferred-config"
 #define LATCD_CACHE_SINGLE_COLD 'S'
 #define LATCD_CACHE_SINGLE_WARM 'W'
 #define LATCD_CACHE_SINGLE_LIVE 'L'

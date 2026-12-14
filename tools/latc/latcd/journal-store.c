@@ -439,6 +439,35 @@ int latcd_journal_read_config(int directory, const char *stream,
     return result;
 }
 
+int latcd_journal_map_bitmap(int directory, const char *stream,
+    const uint8_t build[32], const uint8_t codegen[32], const uint8_t config_digest[32],
+    LatKeyBitmap *bitmap, uint8_t source_sha[32], char *error, size_t error_size)
+{
+    Registration record;
+    uint8_t config[LATCD_JOURNAL_CONFIG_LIMIT];
+    size_t size;
+    if (read_stream_config(directory, stream, build, codegen, &record, config,
+                           &size, error, error_size)) {
+        return -1;
+    }
+    if (memcmp(record.magic, "LATJREG2", 8) ||
+        memcmp(record.identity.config_sha256, config_digest, 32)) {
+        return fail(error, error_size, "incompatible recorded bitmap");
+    }
+    int fd = lat_key_bitmap_open_at(directory, "keys", record.capacity,
+                                    &record.identity, true, error, error_size);
+    if (fd < 0) {
+        return -1;
+    }
+    int result = lat_key_bitmap_map(fd, record.capacity, &record.identity, bitmap,
+                                   error, error_size);
+    close(fd);
+    if (!result) {
+        memcpy(source_sha, record.identity.source_sha256, 32);
+    }
+    return result;
+}
+
 static int recover_stream(int root, const char *name, const uint8_t build[32],
                            const uint8_t codegen[32], uint64_t max_bytes,
                            JournalInventory *inventory, bool metadata_only,

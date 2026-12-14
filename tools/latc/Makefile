@@ -1693,6 +1693,12 @@ test-latcd-single-generation:
 	  { echo "usage: make test-latcd-single-generation INSTALL_PREFIX=... X86_GUEST=... WORK=..."; exit 2; }
 	python3 tests/test-latcd-single-generation.py "$(INSTALL_PREFIX)" "$(X86_GUEST)" "$(WORK)"
 
+.PHONY: test-latcd-deferred-keys
+test-latcd-deferred-keys:
+	@test -n "$(INSTALL_PREFIX)" -a -n "$(X86_GUEST)" -a -n "$(WORK)" || \
+	  { echo "usage: make test-latcd-deferred-keys INSTALL_PREFIX=... X86_GUEST=... WORK=..."; exit 2; }
+	python3 tests/test-latcd-deferred-keys.py "$(INSTALL_PREFIX)" "$(X86_GUEST)" "$(WORK)"
+
 sync-aot-v2-sources:
 	python3 scripts/sync-aot-v2-sources.py
 
