@@ -10863,12 +10863,26 @@ static abi_long do_fcntl(CPUArchState *env, int fd, int cmd, abi_ulong arg)
         ret = get_errno(safe_fcntl(fd, host_cmd, &fl64));
         break;
 
-    case TARGET_F_GETFL:
+    case TARGET_F_GETFL: {
+#ifdef TARGET_I386
+        TaskState *ts = env_cpu(env)->opaque;
+
+        /* Match the guest /proc/self/fd view of the private descriptor. */
+        mmap_lock();
+        if (fd == ts->info->prctl_mm_exe_fd) {
+            mmap_unlock();
+            return -TARGET_EBADF;
+        }
+#endif
         ret = get_errno(safe_fcntl(fd, host_cmd, arg));
+#ifdef TARGET_I386
+        mmap_unlock();
+#endif
         if (ret >= 0) {
             ret = host_to_target_bitmask(ret, fcntl_flags_tbl);
         }
         break;
+    }
 
     case TARGET_F_SETFL:
         ret = get_errno(safe_fcntl(fd, host_cmd,

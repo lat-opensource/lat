@@ -1952,6 +1952,22 @@ int main(int argc, char **argv, char **envp)
                      strerror(errno));
         _exit(EXIT_FAILURE);
     }
+    /*
+     * Keep the lower slot for the process-lifetime reference. The loader
+     * releases its descriptor after mapping the image. Leaving a hole below
+     * the identity makes a sequence of dup2 calls chase it up to EMFILE.
+     */
+    if (execfd < initial_guest_exe_fd) {
+        int loader_fd = initial_guest_exe_fd;
+
+        if (fcntl(execfd, F_SETFD, FD_CLOEXEC) < 0) {
+            error_report("Unable to mark executable close-on-exec: %s",
+                         strerror(errno));
+            _exit(EXIT_FAILURE);
+        }
+        initial_guest_exe_fd = execfd;
+        execfd = loader_fd;
+    }
 #endif
     ret = loader_exec(execfd, exec_path, target_argv, target_environ, regs,
         info, &bprm);
