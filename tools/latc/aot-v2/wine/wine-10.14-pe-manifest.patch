@@ -1,0 +1,142 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -92,6 +92,8 @@
+ #include "unix_private.h"
+ #include "wine/debug.h"
+
++extern NTSTATUS ntdll_get_unix_file_name( const WCHAR *dos, char **unix_name, UINT disposition );
++
+ WINE_DEFAULT_DEBUG_CHANNEL(virtual);
+ WINE_DECLARE_DEBUG_CHANNEL(module);
+ WINE_DECLARE_DEBUG_CHANNEL(virtual_ranges);
+@@ -3278,6 +3280,93 @@
+     return status;
+ }
+
++/* Optional LATX PE observation side channel. It is disabled by default. */
++static void latx_aot_v2_note_pe_image( int fd, const WCHAR *filename,
++                                       void *base, SIZE_T size )
++{
++    const char *manifest = getenv( "LATX_AOT_V2_PE_MANIFEST" );
++    const char *trace = getenv( "LATX_AOT_V2_PE_MANIFEST_TRACE" );
++    char fd_path[64], path[4096], magic[2];
++    char line[4608];
++    ssize_t path_len, bytes;
++    char *unix_name = NULL;
++    int source_fd = fd, out, remaining, saved_errno;
++    NTSTATUS path_status;
++
++    if (!manifest || !*manifest)
++        return;
++    if (trace)
++        fprintf( stderr, "latx-wine: PE manifest candidate base=0x%llx size=0x%llx fd=%d filename=%d\n",
++                 (unsigned long long)(ULONG_PTR)base, (unsigned long long)size,
++                 fd, filename != NULL );
++    if (source_fd < 0 || pread( source_fd, magic, sizeof(magic), 0 ) != sizeof(magic) ||
++        magic[0] != 'M' || magic[1] != 'Z' )
++    {
++        if (!filename)
++        {
++            if (trace) fprintf( stderr, "latx-wine: PE manifest has no filename\n" );
++            return;
++        }
++        path_status = ntdll_get_unix_file_name( filename, &unix_name, 0 );
++        if (path_status)
++        {
++            if (trace) fprintf( stderr, "latx-wine: PE manifest path lookup failed status=0x%x\n", path_status );
++            return;
++        }
++        if (trace) fprintf( stderr, "latx-wine: PE manifest fallback path=%s\n", unix_name );
++        source_fd = open( unix_name, O_RDONLY | O_CLOEXEC );
++        if (source_fd < 0)
++        {
++            saved_errno = errno;
++            if (trace) fprintf( stderr, "latx-wine: PE manifest open failed errno=%d\n", saved_errno );
++            goto done;
++        }
++        if (pread( source_fd, magic, sizeof(magic), 0 ) != sizeof(magic) ||
++            magic[0] != 'M' || magic[1] != 'Z' )
++        {
++            if (trace) fprintf( stderr, "latx-wine: PE manifest source is not MZ\n" );
++            goto done;
++        }
++    }
++
++    snprintf( fd_path, sizeof(fd_path), "/proc/self/fd/%d", source_fd );
++    path_len = readlink( fd_path, path, sizeof(path) - 1 );
++    if (path_len <= 0)
++    {
++        saved_errno = errno;
++        if (trace) fprintf( stderr, "latx-wine: PE manifest readlink failed errno=%d\n", saved_errno );
++        goto done;
++    }
++    path[path_len] = 0;
++
++    snprintf( line, sizeof(line), "%llx\t%llx\t%s\n",
++              (unsigned long long)(ULONG_PTR)base,
++              (unsigned long long)size, path );
++    out = open( manifest, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600 );
++    if (out < 0)
++    {
++        saved_errno = errno;
++        if (trace) fprintf( stderr, "latx-wine: PE manifest output open failed errno=%d\n", saved_errno );
++        goto done;
++    }
++    remaining = strlen( line );
++    while (remaining)
++    {
++        bytes = write( out, line + strlen(line) - remaining, remaining );
++        if (bytes <= 0)
++        {
++            saved_errno = errno;
++            if (trace) fprintf( stderr, "latx-wine: PE manifest write failed errno=%d\n", saved_errno );
++            break;
++        }
++        remaining -= bytes;
++    }
++    close( out );
++done:
++    if (source_fd != fd && source_fd >= 0) close( source_fd );
++    free( unix_name );
++}
++
+
+ /***********************************************************************
+  *             get_mapping_info
+@@ -3403,10 +3492,15 @@
+     struct file_view *view;
+     unsigned int status;
+     sigset_t sigset;
++    BOOL note_pe_image = FALSE;
+
+     if ((status = server_get_unix_fd( mapping, 0, &unix_fd, &needs_close, NULL, NULL )))
+         return status;
+
++    if (getenv( "LATX_AOT_V2_PE_MANIFEST_TRACE" ))
++        fprintf( stderr, "latx-wine: map image enter filename=%s fd=%d shared_fd=%d\n",
++                 debugstr_w(filename), unix_fd, shared_fd );
++
+     if (shared_file && ((status = server_get_unix_fd( shared_file, FILE_READ_DATA|FILE_WRITE_DATA,
+                                                       &shared_fd, &shared_needs_close, NULL, NULL ))))
+     {
+@@ -3448,6 +3542,7 @@
+     }
+     if (NT_SUCCESS(status))
+     {
++        note_pe_image = TRUE;
+         if (is_builtin) add_builtin_module( view->base, NULL );
+         *addr_ptr = view->base;
+         *size_ptr = size;
+@@ -3457,6 +3552,12 @@
+
+ done:
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    if (getenv( "LATX_AOT_V2_PE_MANIFEST_TRACE" ))
++        fprintf( stderr, "latx-wine: map image done filename=%s status=0x%x base=%p size=0x%llx note=%d\n",
++                 debugstr_w(filename), status, image_info->base,
++                 (unsigned long long)size, note_pe_image );
++    if (note_pe_image)
++        latx_aot_v2_note_pe_image( unix_fd, filename, view->base, size );
+     if (needs_close) close( unix_fd );
+     if (shared_needs_close) close( shared_fd );
+     return status;

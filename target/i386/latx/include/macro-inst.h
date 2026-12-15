@@ -12,6 +12,7 @@
 void li_d(IR2_OPND opnd2, int64_t value);
 void li_w(IR2_OPND opnd2, uint32_t lo32);
 void li_wu(IR2_OPND opnd2, uint32_t lo32);
+void li_numeric_wu(IR2_OPND opnd2, uint32_t lo32);
 
 #define li_host_addr(opnd2, value)   li_d(opnd2, (ADDR)value)
 #ifdef TARGET_X86_64
@@ -51,7 +52,7 @@ la_jump_epilogue(target, base);
             (uintptr_t)&rel_table[rel_index], inst_off);                   \
         TB_SET_REL(tb, rel_index);                                         \
     } while (0)
-#define do_aot_load_guest_addr(opnd2, value, aot_rel_kind, addend)         \
+#define do_aot_load_guest_addr_at(opnd2, value, aot_rel_kind, field, addend) \
     TranslationBlock *tb = lsenv->tr_data->curr_tb;                        \
     do {                                                                   \
         uint32_t *prev_off, *diff_off;                                     \
@@ -63,7 +64,7 @@ la_jump_epilogue(target, base);
         load_ireg_from_guest_addr(opnd2, (ADDR)value);                      \
         la_label(cur_label);                                               \
         int rel_index =                                                    \
-            add_rel_entry(aot_rel_kind, &prev_off, &diff_off, -1, addend); \
+            add_rel_entry(aot_rel_kind, &prev_off, &diff_off, field, addend); \
         la_inst_diff(inst_off, cur_label, pre_label);                      \
         la_data_st_rel_table(rel_index, (uintptr_t)prev_off -              \
             (uintptr_t)&rel_table[rel_index], pre_label);                  \
@@ -71,6 +72,8 @@ la_jump_epilogue(target, base);
             (uintptr_t)&rel_table[rel_index], inst_off);                   \
         TB_SET_REL(tb, rel_index);                                         \
     } while (0)
+#define do_aot_load_guest_addr(opnd2, value, aot_rel_kind, addend)          \
+    do_aot_load_guest_addr_at(opnd2, value, aot_rel_kind, UINT32_MAX, addend)
 #define aot_load_host_addr(opnd2, value, aot_rel_kind, addend)          \
     do {                                                                \
         if (option_aot && in_pre_translate) {                           \

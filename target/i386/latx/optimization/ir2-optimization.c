@@ -263,6 +263,7 @@ static void ir2_opt_redundant_xvldi(void)
     }
 }
 
+#ifdef CONFIG_LATX_OPT_PUSH_POP
 static int ir2_get_addi_rsp_offs(IR2_INST *ir2)
 {
     int rsp = reg_gpr_map[esp_index];
@@ -483,7 +484,6 @@ static void ir2_opt_push_pop(TranslationBlock *tb)
     }
     IR2_INST *curr;
     int curr_id, end_id, off, patch_off;
-    //int branch_id = 0;
     bool insert;
     IR2_OPCODE op;
 
@@ -573,6 +573,7 @@ static void ir2_opt_push_pop(TranslationBlock *tb)
                     "patch_off = %-5d\n", curr_id, 0);
     }
 }
+#endif
 
 void tr_ir2_optimize(TranslationBlock *tb)
 {
@@ -594,6 +595,7 @@ void tr_ir2_optimize(TranslationBlock *tb)
     } */
 }
 
+#ifdef CONFIG_LATX_OPT_PUSH_POP
 extern void ir1_optimization(TranslationBlock *tb);
 
 void ir2_opt_push_pop_fix(TranslationBlock *tb, CPUState *cpu, int i)
@@ -603,6 +605,7 @@ void ir2_opt_push_pop_fix(TranslationBlock *tb, CPUState *cpu, int i)
     }
     TranslationBlock *ntb = tcg_tb_alloc(tcg_ctx);
     memcpy(ntb, tb, sizeof(TranslationBlock));
+    ntb->numeric_provenance_words = NULL;
 
     tr_disasm(ntb, TCG_MAX_INSNS);
     ir1_optimization(ntb);
@@ -754,3 +757,4 @@ void ir2_opt_push_pop_fix(TranslationBlock *tb, CPUState *cpu, int i)
     env->regs[R_ESP] += patch_off;
     tr_fini(false);
 }
+#endif

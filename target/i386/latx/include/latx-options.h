@@ -80,6 +80,9 @@ extern char *option_wine_pe_fixed_base;
 extern char *option_wine_pe_fixed_address;
 extern int option_aot_pe_profile;
 
+/* Wine x86_64 UserSharedData syscall dispatcher pointer slot. */
+#define LATX_WINE_DISPATCHER_PTR_ADDR 0x7ffe1000ULL
+
 extern uint64_t debug_tb_pc;
 extern uint64_t latx_trace_mem;
 extern uint64_t latx_break_insn;
