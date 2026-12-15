@@ -524,6 +524,58 @@ static void check_range_edges(const char *parent, const char *source,
     g_free(root); g_free(cache);
 }
 
+static void check_packed_registration(const char *parent, const char *source,
+                                      const LatKeyJournalIdentity *identity, int config)
+{
+    g_autofree char *cache = g_build_filename(parent, "packed-cache", NULL);
+    g_assert_cmpint(mkdir(cache, 0700), ==, 0);
+    int input = open(source, O_RDONLY | O_CLOEXEC);
+    g_assert_cmpint(input, >=, 0);
+    LatKeyJournalIdentity bound;
+    char name[33], error[256];
+    int keys;
+    uint64_t quota = 1048576;
+    for (unsigned i = 0; i < 2; i++) {
+        g_assert_cmpint(latcd_journal_register_bitmap_source(cache, input, source,
+            identity->source_sha256, identity->build_sha256, identity->codegen_sha256,
+            config, 320, quota, false, &bound, name, &keys, error, sizeof(error)), ==, 0);
+        close(keys);
+    }
+    close(input);
+
+    unsigned count;
+    g_assert_cmpint(latcd_journal_recover(cache, bound.build_sha256, bound.codegen_sha256,
+        quota, &count, error, sizeof(error)), ==, 0);
+    g_assert_cmpuint(count, ==, 1);
+    g_autofree char *stream = g_build_filename(cache, ".journals", name, NULL);
+    int fd = open(stream, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    g_assert_cmpint(fd, >=, 0);
+    LatKeyBitmap bitmap;
+    uint8_t source_sha[32];
+    bool packed;
+    g_assert_cmpint(latcd_journal_map_bitmap(fd, name, bound.build_sha256,
+        bound.codegen_sha256, bound.config_sha256, &bitmap, source_sha,
+        &packed, error, sizeof(error)), ==, 0);
+    g_assert_true(packed);
+    g_assert_cmpmem(source_sha, sizeof(source_sha), identity->source_sha256, 32);
+    lat_key_bitmap_close(&bitmap);
+    close(fd);
+
+    g_autofree char *path = g_build_filename(stream, "registration", NULL);
+    g_autofree char *bytes = NULL;
+    gsize size;
+    g_assert_true(g_file_get_contents(path, &bytes, &size, NULL));
+    size_t sizes[] = {160, 164, size};
+    for (size_t i = 0; i < G_N_ELEMENTS(sizes); i++) {
+        if (sizes[i] == size) memset(bytes + 160, 0xff, 4);
+        g_assert_true(g_file_set_contents(path, bytes, sizes[i], NULL));
+        g_assert_cmpint(chmod(path, 0400), ==, 0);
+        g_assert_cmpint(latcd_journal_recover(cache, bound.build_sha256,
+            bound.codegen_sha256, quota, &count, error, sizeof(error)), ==, -1);
+    }
+    remove_tree(cache);
+}
+
 static void check_bitmap_inventory(const char *parent, const char *source,
                                    const LatKeyJournalIdentity *identity, int config)
 {
@@ -890,6 +942,7 @@ int main(void)
     lat_key_journal_close(&reader);
     char *retained_source = g_build_filename(stream, "source", NULL);
     check_range_edges(directory, retained_source, &identity, configuration);
+    check_packed_registration(directory, retained_source, &identity, configuration);
     check_limits(directory, retained_source, &identity, configuration, size);
     check_bitmap_inventory(directory, retained_source, &identity, configuration);
     g_free(retained_source);

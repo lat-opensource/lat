@@ -902,7 +902,7 @@ static bool protected_path_prefix(const char *path)
         (path[length] == '\0' || path[length] == '/');
 }
 
-bool latc_aot_v2_record_journal_epoch(const char *epoch)
+bool latc_aot_v2_record_journal_epoch(const char *epoch, bool packed)
 {
     const char *cache = lat_aot_cache_path();
     char path[PATH_MAX + 1];
@@ -915,8 +915,11 @@ bool latc_aot_v2_record_journal_epoch(const char *epoch)
         ok = !stat(protected_journal_root, &st) &&
              add_protected_object_locked(&st);
     }
-    const char *entries[] = { "", "keys", "source", "config", "registration" };
+    const char *entries[] = { "", "keys", "registration", "config", "source" };
     for (size_t i = 0; ok && i < G_N_ELEMENTS(entries); i++) {
+        if (packed && i == 3) {
+            break;
+        }
         int length = entries[i][0] ?
             snprintf(path, sizeof(path), "%s/%s/%s", protected_journal_root,
                      epoch, entries[i]) :
@@ -7011,7 +7014,7 @@ static int register_broker_journal(LatAotV2ModuleStats *stats, char *error,
         snprintf(error, size, "invalid journal epoch response");
         return -1;
     }
-    if (!result && !latc_aot_v2_record_journal_epoch(stats->journal_epoch)) {
+    if (!result && !latc_aot_v2_record_journal_epoch(stats->journal_epoch, false)) {
         stats->journal_epoch[0] = 0;
         stats->journal_id = 0;
         snprintf(error, size, "cannot protect journal epoch objects");
@@ -7116,7 +7119,7 @@ static void *attach_key_bitmap(void *opaque)
     if (result) return NULL;
     LatKeyBitmap *bitmap = g_new0(LatKeyBitmap, 1);
     if (memcmp(identity.config_sha256, single_config_digest, 32) ||
-        !latc_aot_v2_record_journal_epoch(epoch)) {
+        !latc_aot_v2_record_journal_epoch(epoch, host_path != NULL)) {
         g_strlcpy(attach->error, "cannot bind or protect journal bitmap", sizeof(attach->error));
     } else if (!lat_key_bitmap_map(fd, span, &identity, bitmap,
                                    attach->error, sizeof(attach->error))) {
@@ -7177,12 +7180,13 @@ static void *map_deferred_bitmaps(void *opaque)
         int stream = openat(root, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         LatKeyBitmap *bitmap = g_new0(LatKeyBitmap, 1);
         uint8_t source[32];
+        bool packed;
         int result = stream < 0 ? -1 : latcd_journal_map_bitmap(stream, name,
-            build, codegen, single_config_digest, bitmap, source, error, 256);
+            build, codegen, single_config_digest, bitmap, source, &packed, error, 256);
         if (stream >= 0) {
             close(stream);
         }
-        if (result || !latc_aot_v2_record_journal_epoch(name)) {
+        if (result || !latc_aot_v2_record_journal_epoch(name, packed)) {
             lat_key_bitmap_close(bitmap);
             g_free(bitmap);
             if (!*error) g_strlcpy(error, "cannot protect recorded bitmap", 256);

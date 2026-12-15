@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import select
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -63,8 +64,12 @@ with (work / "daemon.log").open("w") as log:
         assert run("cold", [runner, guest], opts) == jit
         stream, = (cache / ".journals").glob("*/keys")
         stream = stream.parent
-        assert (stream / "source-path").read_bytes() == os.fsencode(guest)
-        assert not (stream / "source").exists()
+        assert {p.name for p in stream.iterdir()} == {"registration", "keys"}
+        registration = (stream / "registration").read_bytes()
+        assert registration[:8] == b"LATJREG5"
+        config_size, = struct.unpack_from("<I", registration, 160)
+        assert registration[164:164 + config_size] == config.read_bytes()
+        assert registration[164 + config_size:] == os.fsencode(guest)
         assert not list(cache.glob("*.current"))
         time.sleep(1.2)
         assert counters()["requests"] == counters()["compiled"] == 0

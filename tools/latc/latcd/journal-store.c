@@ -32,6 +32,23 @@ typedef struct Registration {
 
 _Static_assert(sizeof(Registration) == 160, "registration layout");
 
+typedef struct PackedRegistration {
+    Registration record;
+    uint32_t config_size;
+    uint8_t data[LATCD_JOURNAL_CONFIG_LIMIT + PATH_MAX - 1];
+} PackedRegistration;
+
+typedef struct StreamMetadata {
+    Registration record;
+    size_t config_size;
+    size_t stored_size;
+    uint8_t config[LATCD_JOURNAL_CONFIG_LIMIT];
+    char path[PATH_MAX];
+} StreamMetadata;
+
+#define PACKED_REGISTRATION_HEADER offsetof(PackedRegistration, data)
+_Static_assert(PACKED_REGISTRATION_HEADER == 164, "packed registration layout");
+
 typedef struct JournalInventory {
     unsigned slots;
     unsigned bitmaps;
@@ -282,9 +299,14 @@ static bool pe32_registration(const Registration *record)
     return !memcmp(record->magic, "LATJREG3", 8);
 }
 
+static bool packed_registration(const Registration *record)
+{
+    return !memcmp(record->magic, "LATJREG5", 8);
+}
+
 static bool path_registration(const Registration *record)
 {
-    return !memcmp(record->magic, "LATJREG4", 8);
+    return !memcmp(record->magic, "LATJREG4", 8) || packed_registration(record);
 }
 
 static bool bitmap_registration(const Registration *record)
@@ -293,19 +315,59 @@ static bool bitmap_registration(const Registration *record)
            path_registration(record);
 }
 
-static int open_path_source(int directory, int *source)
+static bool valid_source_path(const char *path, size_t size)
 {
-    char path[PATH_MAX];
+    return size && size < PATH_MAX && path[0] == '/' && !memchr(path, 0, size);
+}
+
+static bool read_stream_record(int directory, StreamMetadata *meta)
+{
+    PackedRegistration packed;
     struct stat st;
-    int fd = readonly_file(directory, LATCD_JOURNAL_SOURCE_PATH,
-                           sizeof(path) - 1, true, &st);
-    if (fd < 0) return -1;
-    bool valid = read_exact(fd, path, st.st_size) && path[0] == '/' &&
-                 !memchr(path, 0, st.st_size);
+    int fd = readonly_file(directory, "registration",
+        PACKED_REGISTRATION_HEADER + sizeof(packed.data), true, &st);
+    if (fd < 0) return false;
+    size_t size = st.st_size;
+    bool ok = size >= sizeof(packed.record) && read_exact(fd, &packed, size);
     close(fd);
-    if (!valid) return -1;
-    path[st.st_size] = 0;
-    fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (!ok) return false;
+    meta->record = packed.record;
+    meta->stored_size = size;
+    meta->path[0] = 0;
+    size_t path_size;
+    if (packed_registration(&meta->record)) {
+        if (size <= PACKED_REGISTRATION_HEADER ||
+            !packed.config_size || packed.config_size > sizeof(meta->config) ||
+            packed.config_size >= size - PACKED_REGISTRATION_HEADER) {
+            return false;
+        }
+        path_size = size - PACKED_REGISTRATION_HEADER - packed.config_size;
+        const char *path = (const char *)packed.data + packed.config_size;
+        if (!valid_source_path(path, path_size)) return false;
+        memcpy(meta->path, path, path_size);
+        memcpy(meta->config, packed.data, packed.config_size);
+        meta->config_size = packed.config_size;
+    } else {
+        if (size != sizeof(meta->record)) return false;
+        if (!path_registration(&meta->record)) return true;
+        fd = readonly_file(directory, LATCD_JOURNAL_SOURCE_PATH,
+                           sizeof(meta->path) - 1, true, &st);
+        if (fd < 0) return false;
+        path_size = st.st_size;
+        ok = read_exact(fd, meta->path, path_size) &&
+             valid_source_path(meta->path, path_size);
+        close(fd);
+        if (!ok) return false;
+        meta->stored_size += path_size;
+    }
+    meta->path[path_size] = 0;
+    return true;
+}
+
+static int open_path_source(const char *path, int *source)
+{
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         return errno == ENOENT || errno == ENOTDIR || errno == ELOOP ||
                errno == EACCES || errno == EPERM ? 1 : -1;
@@ -320,16 +382,11 @@ static int open_path_source(int directory, int *source)
 
 int latcd_journal_open_receipt_source(int directory, int *source, bool *path_backed)
 {
-    Registration record;
+    StreamMetadata meta;
     struct stat st;
-    int fd = readonly_file(directory, "registration", sizeof(record), true, &st);
-    if (fd < 0) return -1;
-    bool valid = st.st_size == sizeof(record) &&
-                 read_exact(fd, &record, sizeof(record));
-    close(fd);
-    if (!valid) return -1;
-    *path_backed = path_registration(&record);
-    if (*path_backed) return open_path_source(directory, source);
+    if (!read_stream_record(directory, &meta)) return -1;
+    *path_backed = path_registration(&meta.record);
+    if (*path_backed) return open_path_source(meta.path, source);
     *source = readonly_file(directory, "source", UINT64_MAX, false, &st);
     return *source < 0 ? -1 : 0;
 }
@@ -503,38 +560,40 @@ out:
 }
 
 static int read_stream_config(int directory, const char *name,
-    const uint8_t build[32], const uint8_t codegen[32], Registration *record,
-    uint8_t config[LATCD_JOURNAL_CONFIG_LIMIT], size_t *config_size,
+    const uint8_t build[32], const uint8_t codegen[32], StreamMetadata *meta,
     char *error, size_t error_size)
 {
-    struct stat st;
-    int fd = readonly_file(directory, "registration", sizeof(*record), true, &st);
-    bool ok = fd >= 0 && st.st_size == sizeof(*record) &&
-              read_exact(fd, record, sizeof(*record));
-    if (fd >= 0) close(fd);
+    const Registration *record = &meta->record;
+    if (!read_stream_record(directory, meta)) {
+        return fail(error, error_size, "invalid journal registration");
+    }
     char epoch[33];
-    if (ok) hex(record->identity.epoch, 16, epoch);
-    bool bitmap = ok && bitmap_registration(record);
-    if (!ok || (!bitmap && memcmp(record->magic, "LATJREG1", 8)) || strcmp(epoch, name) ||
+    hex(record->identity.epoch, 16, epoch);
+    bool bitmap = bitmap_registration(record);
+    if ((!bitmap && memcmp(record->magic, "LATJREG1", 8)) || strcmp(epoch, name) ||
         memcmp(record->identity.build_sha256, build, 32) ||
         memcmp(record->identity.codegen_sha256, codegen, 32) ||
         !record->capacity || record->capacity > (bitmap ? LAT_KEY_BITMAP_MAX_SPAN :
                                                         LAT_KEY_JOURNAL_MAX_SLOTS)) {
         return fail(error, error_size, "invalid journal registration");
     }
-    fd = readonly_file(directory, "config", LATCD_JOURNAL_CONFIG_LIMIT, true, &st);
-    ok = fd >= 0 && read_exact(fd, config, st.st_size);
-    if (fd >= 0) close(fd);
-    if (!ok) return fail(error, error_size, "cannot read journal configuration");
+    if (!packed_registration(record)) {
+        struct stat st;
+        int fd = readonly_file(directory, "config", sizeof(meta->config), true, &st);
+        bool ok = fd >= 0 && read_exact(fd, meta->config, st.st_size);
+        if (fd >= 0) close(fd);
+        if (!ok) return fail(error, error_size, "cannot read journal configuration");
+        meta->config_size = st.st_size;
+        meta->stored_size += st.st_size;
+    }
     LatTranslationConfig decoded;
     uint8_t digest[32];
-    if (lat_translation_config_decode(config, st.st_size, build, &decoded,
+    if (lat_translation_config_decode(meta->config, meta->config_size, build, &decoded,
                                        error, error_size) ||
         lat_translation_config_digest(&decoded, digest, error, error_size)) return -1;
     if (memcmp(digest, record->identity.config_sha256, sizeof(digest))) {
         return fail(error, error_size, "journal configuration identity mismatch");
     }
-    *config_size = st.st_size;
     return 0;
 }
 
@@ -543,24 +602,26 @@ int latcd_journal_read_config(int directory, const char *stream,
     uint8_t config[LATCD_JOURNAL_CONFIG_LIMIT], size_t *config_size,
     uint8_t source_sha[32], char *error, size_t error_size)
 {
-    Registration record;
-    int result = read_stream_config(directory, stream, build, codegen, &record,
-                                    config, config_size, error, error_size);
-    if (!result) memcpy(source_sha, record.identity.source_sha256, 32);
+    StreamMetadata meta;
+    int result = read_stream_config(directory, stream, build, codegen, &meta, error, error_size);
+    if (!result) {
+        memcpy(source_sha, meta.record.identity.source_sha256, 32);
+        memcpy(config, meta.config, meta.config_size);
+        *config_size = meta.config_size;
+    }
     return result;
 }
 
 int latcd_journal_map_bitmap(int directory, const char *stream,
     const uint8_t build[32], const uint8_t codegen[32], const uint8_t config_digest[32],
-    LatKeyBitmap *bitmap, uint8_t source_sha[32], char *error, size_t error_size)
+    LatKeyBitmap *bitmap, uint8_t source_sha[32], bool *packed,
+    char *error, size_t error_size)
 {
-    Registration record;
-    uint8_t config[LATCD_JOURNAL_CONFIG_LIMIT];
-    size_t size;
-    if (read_stream_config(directory, stream, build, codegen, &record, config,
-                           &size, error, error_size)) {
+    StreamMetadata meta;
+    if (read_stream_config(directory, stream, build, codegen, &meta, error, error_size)) {
         return -1;
     }
+    const Registration record = meta.record;
     if ((!path_registration(&record) && memcmp(record.magic, "LATJREG2", 8)) ||
         memcmp(record.identity.config_sha256, config_digest, 32)) {
         return fail(error, error_size, "incompatible recorded bitmap");
@@ -575,6 +636,7 @@ int latcd_journal_map_bitmap(int directory, const char *stream,
     close(fd);
     if (!result) {
         memcpy(source_sha, record.identity.source_sha256, 32);
+        *packed = packed_registration(&record);
     }
     return result;
 }
@@ -587,28 +649,25 @@ static int recover_stream(int root, const char *name, const uint8_t build[32],
 {
     if (error && error_size) error[0] = 0;
     int directory = directory_at(root, name, false);
-    Registration record;
-    uint8_t config[LATCD_JOURNAL_CONFIG_LIMIT], digest[32];
-    size_t config_size;
+    StreamMetadata meta = {0};
+    uint8_t digest[32];
     bool ok = directory >= 0 && !read_stream_config(directory, name, build,
-        codegen, &record, config, &config_size, error, error_size);
+        codegen, &meta, error, error_size);
+    const Registration record = meta.record;
     bool bitmap = ok && bitmap_registration(&record);
     if (ok) {
         ok = bitmap ? inventory->bitmaps < LATCD_JOURNAL_MAX_BITMAPS :
                       inventory->slots < LATCD_JOURNAL_MAX_STREAMS;
     }
-    uint64_t size = ok ? sizeof(record) + config_size + stream_storage(&record) : 0;
+    uint64_t size = ok ? meta.stored_size + stream_storage(&record) : 0;
     struct stat st;
     bool path = ok && path_registration(&record);
     int fd = -1;
-    if (ok) {
-        int metadata = readonly_file(directory, path ? LATCD_JOURNAL_SOURCE_PATH : "source",
-                                     path ? PATH_MAX - 1 : max_bytes, path, &st);
-        ok = metadata >= 0;
+    if (ok && !path) {
+        fd = readonly_file(directory, "source", max_bytes, false, &st);
+        ok = fd >= 0;
         if (ok) size += st.st_size;
-        if (path && metadata >= 0) close(metadata);
-        else fd = metadata;
-        if (ok && !path && !metadata_only) {
+        if (ok && !metadata_only) {
             ok = hash_fd(fd, digest) && !memcmp(digest, record.identity.source_sha256, 32);
         }
     }
@@ -626,7 +685,7 @@ static int recover_stream(int root, const char *name, const uint8_t build[32],
     }
     bool skip = false;
     if (ok && path && received) {
-        int result = open_path_source(directory, &fd);
+        int result = open_path_source(meta.path, &fd);
         ok = result >= 0 && (result > 0 || hash_fd(fd, digest));
         skip = ok && (result > 0 || memcmp(digest, record.identity.source_sha256, 32));
         if (skip) {
@@ -883,28 +942,45 @@ static int reuse_bitmap(int directory, const char *name, const Registration *exp
                          uint64_t source_size, uint64_t max_bytes,
                          char *error, size_t error_size)
 {
-    Registration record;
-    uint8_t config[LATCD_JOURNAL_CONFIG_LIMIT];
-    size_t config_size;
+    StreamMetadata meta;
     if (read_stream_config(directory, name, expected->identity.build_sha256,
-            expected->identity.codegen_sha256, &record, config, &config_size,
+            expected->identity.codegen_sha256, &meta,
             error, error_size)) return -1;
+    const Registration record = meta.record;
     if (memcmp(&record, expected, sizeof(record))) {
         return fail(error, error_size, "bitmap registration identity/span mismatch");
     }
-    uint64_t overhead = sizeof(record) + config_size + stream_storage(&record);
-    struct stat st;
-    bool path = path_registration(&record);
-    int source = readonly_file(directory, path ? LATCD_JOURNAL_SOURCE_PATH : "source",
-                               path ? PATH_MAX - 1 : source_size, path, &st);
-    if (source < 0 || (!path && (uint64_t)st.st_size != source_size) ||
-        (uint64_t)st.st_size > max_bytes || overhead > max_bytes - st.st_size) {
-        if (source >= 0) close(source);
+    uint64_t overhead = meta.stored_size + stream_storage(&record);
+    if (!path_registration(&record)) {
+        struct stat st;
+        int source = readonly_file(directory, "source", source_size, false, &st);
+        if (source < 0) {
+            return fail(error, error_size, "invalid shared bitmap source");
+        }
+        close(source);
+        if ((uint64_t)st.st_size != source_size || source_size > max_bytes ||
+            overhead > max_bytes - source_size) {
+            return fail(error, error_size, "invalid or over-quota shared bitmap source");
+        }
+        overhead += source_size;
+    }
+    if (overhead > max_bytes) {
         return fail(error, error_size, "invalid or over-quota shared bitmap source");
     }
-    close(source);
     return lat_key_bitmap_open_at(directory, "keys", record.capacity,
                                   &record.identity, true, error, error_size);
+}
+
+static bool write_packed_registration(int directory, const Registration *record,
+    const uint8_t *config, size_t config_size, const char *path, size_t path_size)
+{
+    PackedRegistration packed;
+    packed.record = *record;
+    packed.config_size = config_size;
+    memcpy(packed.data, config, config_size);
+    memcpy(packed.data + config_size, path, path_size);
+    return write_file(directory, "registration", &packed,
+                      PACKED_REGISTRATION_HEADER + config_size + path_size);
 }
 
 static int register_stream(const char *cache, const char *snapshot, int source_fd,
@@ -930,7 +1006,7 @@ static int register_stream(const char *cache, const char *snapshot, int source_f
     LatTranslationConfig decoded;
     Registration record = { .magic = "LATJREG1", .capacity = capacity };
     if (bitmap_fd) {
-        memcpy(record.magic, host_path ? "LATJREG4" : pe32 ? "LATJREG3" : "LATJREG2", 8);
+        memcpy(record.magic, host_path ? "LATJREG5" : pe32 ? "LATJREG3" : "LATJREG2", 8);
     }
     memcpy(record.identity.build_sha256, build, 32);
     memcpy(record.identity.codegen_sha256, codegen, 32);
@@ -981,7 +1057,8 @@ static int register_stream(const char *cache, const char *snapshot, int source_f
         close(root);
         return fail(error, error_size, "journal store invalid or full");
     }
-    uint64_t needed = sizeof(record) + config_size + stream_storage(&record);
+    uint64_t needed = (host_path ? PACKED_REGISTRATION_HEADER : sizeof(record)) +
+                      config_size + stream_storage(&record);
     uint64_t bound_size = host_path ? strlen(host_path) : (uint64_t)st.st_size;
     if (bound_size > max_bytes || needed > max_bytes - bound_size ||
         inventory.bytes > max_bytes - bound_size - needed) {
@@ -1010,13 +1087,12 @@ static int register_stream(const char *cache, const char *snapshot, int source_f
     }
     int directory = directory_at(parent, temporary, false);
     bool ok = directory >= 0;
-    /* Local deferred ELF sources are verified after the producer exits. */
-    ok = ok && (host_path ? write_file(directory, LATCD_JOURNAL_SOURCE_PATH, host_path,
-                                       bound_size) :
-        source_fd >= 0 ? copy_bound_source(source_fd, &st, directory, source_sha) :
-        !linkat(AT_FDCWD, snapshot, directory, "source", 0) &&
-        !fchmodat(directory, "source", 0400, 0)) &&
-        write_file(directory, "config", config, config_size);
+    if (ok && !host_path) {
+        ok = (source_fd >= 0 ? copy_bound_source(source_fd, &st, directory, source_sha) :
+            !linkat(AT_FDCWD, snapshot, directory, "source", 0) &&
+            !fchmodat(directory, "source", 0400, 0)) &&
+            write_file(directory, "config", config, config_size);
+    }
     int bitmap = -1;
     if (ok && bitmap_fd) {
         bitmap = lat_key_bitmap_create_mode_at(directory, "keys", capacity,
@@ -1031,7 +1107,11 @@ static int register_stream(const char *cache, const char *snapshot, int source_f
             lat_key_journal_close(&journal);
         }
     }
-    ok = ok && write_file(directory, "registration", &record, sizeof(record)) &&
+    /* Deferred ELF metadata needs one durable file, even before keys arrive. */
+    ok = ok && (host_path ?
+        write_packed_registration(directory, &record, config, config_size,
+                                  host_path, bound_size) :
+        write_file(directory, "registration", &record, sizeof(record))) &&
         !fsync(directory);
     bool published = bitmap_fd && ok && !renameat(parent, temporary, root, name);
     ok = ok && (!bitmap_fd || published) && !fsync(root) &&
@@ -1039,7 +1119,6 @@ static int register_stream(const char *cache, const char *snapshot, int source_f
     if (!ok && !published && directory >= 0) {
         unlinkat(directory, "registration", 0); unlinkat(directory, "keys", 0);
         unlinkat(directory, "config", 0); unlinkat(directory, "source", 0);
-        unlinkat(directory, LATCD_JOURNAL_SOURCE_PATH, 0);
     }
     if (ok && directory_fd) *directory_fd = directory;
     else if (directory >= 0) close(directory);

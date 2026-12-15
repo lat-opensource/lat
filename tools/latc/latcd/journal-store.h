@@ -59,7 +59,8 @@ int latcd_journal_read_config(int directory, const char *stream,
 /* Map a previously registered source using a host-private fd table. */
 int latcd_journal_map_bitmap(int directory, const char *stream,
     const uint8_t build[32], const uint8_t codegen[32], const uint8_t config_digest[32],
-    LatKeyBitmap *bitmap, uint8_t source_sha[32], char *error, size_t error_size);
+    LatKeyBitmap *bitmap, uint8_t source_sha[32], bool *packed,
+    char *error, size_t error_size);
 /* Copy committed records into per-stream received.tbset, atomically preserving
  * prior received keys. This is quarantined receipt, NOT compile admission or a
  * protocol accepted/published sequence. Sources and executable RVAs are checked.
