@@ -236,6 +236,7 @@ static _Atomic int64_t pe_manifest_empty_until;
 #define LAT_AOT_V2_PE_MANIFEST_EMPTY_RETRY_US 1000
 static bool prepared;
 static _Atomic bool active;
+_Atomic LatcAotV2DispatchState latc_aot_v2_dispatch_state;
 /* Invalidates cached registry misses when module membership changes. */
 static _Atomic uint64_t registry_generation = 1;
 static const char tracked_nonfile_miss;
@@ -4292,6 +4293,8 @@ void latc_aot_v2_note_pe_mmap(int fd, uint64_t guest_start,
         close(fd);
         return;
     }
+    atomic_store_explicit(&latc_aot_v2_dispatch_state, LATC_AOT_V2_DISPATCH_NORMAL,
+                          memory_order_release);
     note_pe_image(fd, guest_start, mapping_size, file_offset, false);
     if (!file_offset) {
         note_pe_header(fd, guest_start, mapping_size);
@@ -5226,6 +5229,8 @@ static int register_module_instance(LatAotV2RuntimeModule *module,
         return -1;
     }
     runtime_instance->guest_slot_count = context_slot_count;
+    atomic_store_explicit(&latc_aot_v2_dispatch_state, LATC_AOT_V2_DISPATCH_NORMAL,
+                          memory_order_release);
     if (lat_aot_v2_registry_register(&registry,
                                      &runtime_instance->instance)) {
         release_unused_runtime_instance_locked(runtime_instance);
@@ -7457,6 +7462,15 @@ int latc_aot_v2_prepare(CPUArchState *env)
         if (!mmap_held) mmap_lock();
         sync_pe_manifest(0, false);
         if (!mmap_held) mmap_unlock();
+    }
+    if (deferred_keys && registry_initialized && !latx_wine &&
+        !cached_pe_manifest && !auto_pe_manifest_path && !cached_disable_exec &&
+        !cached_trace_lookup && !cached_trace_wine_dispatcher &&
+        !cached_trace_dispatch_misses && !dispatch_miss_tracking_enabled()) {
+        /* Never override a module registration or PE mapping seen at startup. */
+        LatcAotV2DispatchState expected = LATC_AOT_V2_DISPATCH_UNDECIDED;
+        atomic_compare_exchange_strong_explicit(&latc_aot_v2_dispatch_state, &expected,
+            LATC_AOT_V2_DISPATCH_EMPTY_ELF, memory_order_release, memory_order_relaxed);
     }
     if (prepared || !module_path || !*module_path) {
         return 0;

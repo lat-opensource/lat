@@ -3,6 +3,8 @@
 #include "qemu.h"
 #include "latc-aot-v2-runner.h"
 
+_Atomic LatcAotV2DispatchState latc_aot_v2_dispatch_state;
+
 void latc_aot_v2_fork_start(void)
 {
 }

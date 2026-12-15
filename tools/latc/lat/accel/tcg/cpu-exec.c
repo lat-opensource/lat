@@ -839,7 +839,9 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
 retry_guest_lookup:
 #endif
 #ifdef CONFIG_LATX
-    if (aot_target) {
+    if (aot_target &&
+        atomic_load_explicit(&latc_aot_v2_dispatch_state, memory_order_acquire) !=
+            LATC_AOT_V2_DISPATCH_EMPTY_ELF) {
         uint32_t hash = tb_jmp_cache_hash_func(pc);
 #ifdef TARGET_X86_64
         bool code64 = flags & HF_CS64_MASK;

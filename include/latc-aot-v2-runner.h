@@ -36,6 +36,14 @@ typedef enum LatcAotV2InvalidationReason {
     LATC_AOT_V2_INVALIDATE_CODE_WRITE,
 } LatcAotV2InvalidationReason;
 
+typedef enum LatcAotV2DispatchState {
+    LATC_AOT_V2_DISPATCH_UNDECIDED,
+    LATC_AOT_V2_DISPATCH_EMPTY_ELF,
+    LATC_AOT_V2_DISPATCH_NORMAL,
+} LatcAotV2DispatchState;
+
+extern _Atomic LatcAotV2DispatchState latc_aot_v2_dispatch_state;
+
 /* Serialize AOT state across fork and retain registered modules in the child. */
 void latc_aot_v2_consume_environment(void);
 #define LATX_AOT_V2_PE_MANIFEST_ENV "LATX_AOT_V2_PE_MANIFEST"
