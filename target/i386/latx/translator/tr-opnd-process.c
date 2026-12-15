@@ -1763,12 +1763,13 @@ void set_high128_xreg_to_zero(IR2_OPND opnd)
     }
 
     index = mapped_ymm_index(opnd);
-    if (index >= 0) {
+    /* The exported AOT PC map only carries the stack delta. */
+    if (index >= 0 && !in_pre_translate) {
         lsenv->tr_data->ymmh_zero_pending |= UINT16_C(1) << index;
         return;
     }
 
-    /* Floating-point temporaries can be consumed as 256-bit values now. */
+    /* Temporaries and pretranslated code need the physical zero immediately. */
     emit_high128_clear(opnd);
 }
 

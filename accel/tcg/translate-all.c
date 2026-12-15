@@ -489,7 +489,7 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
     }
     restore_state_to_opc(env, tb, data);
 #ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
-    target_long sp_delta = (target_long)data[1];
+    target_long sp_delta = (int16_t)data[1];
 #ifdef TARGET_X86_64
     if (tb->bool_flags & IS_CODE64) {
         env->regs[R_ESP] += sp_delta;

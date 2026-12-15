@@ -1884,7 +1884,9 @@ static bool apply_implicit_semantic(TranslationBlock *tb, IR1_INST *ir1,
     case WRAP(FXSAVE):
     case WRAP(FXSAVE64):
     case WRAP(XSAVE):
+    case WRAP(XSAVE64):
     case WRAP(XSAVEOPT):
+    case WRAP(XSAVEOPT64):
         ir1->shbr_read |= SHBR_XMM_ALL;
         for (int i = 0; i < XMM_NUM; i++) {
             ir1->xmm_use |= xmm[i];
@@ -1898,6 +1900,7 @@ static bool apply_implicit_semantic(TranslationBlock *tb, IR1_INST *ir1,
         }
         return true;
     case WRAP(XRSTOR):
+    case WRAP(XRSTOR64):
         /* XRSTOR preserves XMM when EDX:EAX does not request SSE state. */
         ir1->shbr_read |= SHBR_XMM_ALL;
         ir1->shbr_def |= SHBR_XMM_ALL;
@@ -1932,10 +1935,13 @@ static bool has_implicit_semantic(IR1_INST *ir1)
     case WRAP(FXSAVE):
     case WRAP(FXSAVE64):
     case WRAP(XSAVE):
+    case WRAP(XSAVE64):
     case WRAP(XSAVEOPT):
+    case WRAP(XSAVEOPT64):
     case WRAP(FXRSTOR):
     case WRAP(FXRSTOR64):
     case WRAP(XRSTOR):
+    case WRAP(XRSTOR64):
     case WRAP(VZEROALL):
     case WRAP(BLENDVPD):
     case WRAP(BLENDVPS):
@@ -1996,6 +2002,20 @@ static bool shbr_can_defer_known_zero_high64(IR1_INST *ir1)
 #include "tu.h"
 typedef bool (*xmm_analyse_func)(TranslationBlock *, IR1_INST *, uint32_t *);
 
+static bool tb_has_ymm_operand(TranslationBlock *tb)
+{
+    for (int i = 0; i < tb_ir1_num(tb); ++i) {
+        IR1_INST *ir1 = tb_ir1_inst(tb, i);
+
+        for (int j = 0; j < ir1_get_opnd_num(ir1); ++j) {
+            if (ir1_opnd_is_ymm(ir1_get_opnd(ir1, j))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* static int xcount, scount, ncount; */
 static void tb_xmm_analyse(TranslationBlock *tb,
         xmm_analyse_func analyse_func, uint32_t *xmm)
@@ -2005,6 +2025,23 @@ static void tb_xmm_analyse(TranslationBlock *tb,
     tb->s_data->xmm_use = 0;
     tb->s_data->xmm_def = 0;
     IR1_INST *ir1 = NULL;
+
+    /*
+     * SHBR models the low 128-bit XMM value only.  Optimizing an XMM
+     * instruction in a TB that also uses YMM can leave the upper half in a
+     * different physical register state across TU-internal entries.  Keep all
+     * vector registers live and skip SHBR for these mixed-width TBs.
+     */
+    if (tb_has_ymm_operand(tb)) {
+        tb->s_data->xmm_use = SHBR_XMM_ALL;
+        for (int i = 0; i < tb_ir1_num(tb); ++i) {
+            ir1 = tb_ir1_inst(tb, i);
+            ir1->xmm_def = 0;
+            ir1->xmm_use = 0;
+        }
+        return;
+    }
+
     for (int i = 0; i < tb_ir1_num(tb); ++i) {
         ir1 = tb_ir1_inst(tb, i);
         ir1->xmm_def = 0;

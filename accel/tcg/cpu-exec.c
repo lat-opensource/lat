@@ -1058,7 +1058,14 @@ TranslationBlock * kzt_tb_find_exp(
             TranslationBlock *last_tb,
             int tb_exit, uint32_t cflags)
 {
-    return tb_find(cpu, last_tb, tb_exit, cflags, NULL);
+    CPUArchState *env = cpu->env_ptr;
+    target_ulong pc, cs_base;
+    uint32_t flags;
+
+    /* The callback installer owns mmap_lock and explicitly generates a fresh
+     * JIT TB when necessary; do not load AOT or publish unpatched code here. */
+    cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
+    return tb_lookup(cpu, pc, cs_base, flags, cflags);
 }
 
 #endif

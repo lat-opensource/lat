@@ -140,6 +140,7 @@ void tr_init(void *tb)
 #ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
     t->sp_delta = 0;
 #endif
+    t->ymmh_zero_pending = 0;
 
     /* Each TB must establish its own native SSE rounding mode. */
     t->sse_rounding_prepared = false;
@@ -2595,12 +2596,13 @@ int tr_ir2_generate(struct TranslationBlock *tb)
          * at the end of TB translate cache.
          */
         tcg_ctx->gen_insn_data[i][0] = pir1->info->address;
+        target_ulong state = 0;
 #ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
-        tcg_ctx->gen_insn_data[i][1] =
-            (target_ulong)(target_long)lsenv->tr_data->sp_delta;
-#else
-        tcg_ctx->gen_insn_data[i][1] = 0;
+        state = (target_ulong)(target_long)lsenv->tr_data->sp_delta;
 #endif
+        /* XOR keeps the signed stack delta when no zeros are pending. */
+        tcg_ctx->gen_insn_data[i][1] =
+            state ^ ((target_ulong)lsenv->tr_data->ymmh_zero_pending << 16);
 
 #ifdef CONFIG_LATX_IMM_REG
         imm_cache->curr_ir1_index = i;
@@ -2655,12 +2657,17 @@ int tr_ir2_generate(struct TranslationBlock *tb)
 
         pir1++;
     }
-    if (x87_fcsr_active) {
-        gen_softfpu_x87_fcsr_exit();
-    }
 #ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
     latx_sp_merge_flush();
 #endif
+    /*
+     * AOT can split overlapping TBs after an ordinary instruction. Such a
+     * TB falls through without translating a branch or generating an exit,
+     * but the next TB starts with an empty pending mask. Materialize the
+     * remaining upper zeros before leaving this TB's instruction body.
+     */
+    emit_ymmh_zeros();
+    lsenv->tr_data->ymmh_zero_pending = 0;
 #ifdef CONFIG_LATX_DEBUG
     if (option_dump_ir1) {
         pir1 = tb_ir1_inst(tb, 0);

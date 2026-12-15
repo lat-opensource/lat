@@ -8754,8 +8754,11 @@ void restore_state_to_opc(CPUX86State *env, TranslationBlock *tb,
 {
 #ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
     int cc_op = CC_OP_DYNAMIC;
+    target_ulong stack_state = (target_ulong)(target_long)(int16_t)data[1];
+    uint16_t ymmh_zero_pending = (data[1] ^ stack_state) >> 16;
 #else
-    int cc_op = data[1];
+    int cc_op = data[1] & 0xffff;
+    uint16_t ymmh_zero_pending = data[1] >> 16;
 #endif
 
     /* env->eip = data[0] - tb->cs_base; */
@@ -8791,5 +8794,15 @@ void restore_state_to_opc(CPUX86State *env, TranslationBlock *tb,
     env->regs[R_R15] = UC_GR(uc)[reg_gpr_map[r15_index]];
 #endif
     restore_extcontext(env, uc);
+    /* The saved host registers can still contain stale upper halves for
+     * completed VEX.128 instructions whose clears were deferred. */
+    if (option_enable_lasx) {
+        for (int i = 0; i < CPU_NB_REGS; ++i) {
+            if (ymmh_zero_pending & (UINT16_C(1) << i)) {
+                env->xmm_regs[i].ZMM_Q(2) = 0;
+                env->xmm_regs[i].ZMM_Q(3) = 0;
+            }
+        }
+    }
 }
 #endif

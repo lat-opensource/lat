@@ -25,6 +25,9 @@
 #ifdef CONFIG_LATX
 #include "latc-aot-v2-runner.h"
 #endif
+#if defined(CONFIG_LATX_KZT)
+#include "callback.h"
+#endif
 #include <linux/audit.h>
 
 /***********************************************************/
@@ -233,7 +236,8 @@ void cpu_loop(CPUX86State *env)
 #endif
 #if defined(CONFIG_LATX_KZT)
         kzt_reclaim_unloaded_headers();
-        if (latx_kzt_runtime_enabled() && trapnr == 0xCC)
+        if (latx_kzt_runtime_enabled() && trapnr == 0xCC &&
+            env->eip == (uintptr_t)&RunFunctionWithState)
             break;
 #endif
         switch(trapnr) {
@@ -399,7 +403,11 @@ void cpu_loop(CPUX86State *env)
                       (long)pc, trapnr);
             abort();
         }
-        process_pending_signals(env);
+        if (unlikely(qatomic_read(&ts->signal_pending))) {
+            process_pending_signals(env);
+        } else {
+            ts->in_sigsuspend = 0;
+        }
     }
 }
 

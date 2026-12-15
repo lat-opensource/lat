@@ -239,7 +239,8 @@ bool latx_single_generation_config(CPUX86State *env, uint32_t cflags,
         option_real_maps || option_begin_trace_addr || option_end_trace_addr ||
         imm_skip_pc || option_debug_imm_reg || option_debug_lative ||
         latx_trace_mem || latx_break_insn || option_lative || option_jr_ra ||
-        option_anonym || option_mem_test || option_minke_16k_page_check ||
+        option_anonym || option_mem_test || option_masked_memory ||
+        option_minke_16k_page_check ||
         option_softfpu || option_aot_wine
 #ifdef CONFIG_LATX_KZT
         || option_kzt

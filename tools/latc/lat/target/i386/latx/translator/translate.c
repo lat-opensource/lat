@@ -140,6 +140,7 @@ void tr_init(void *tb)
 #ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
     t->sp_delta = 0;
 #endif
+    t->ymmh_zero_pending = 0;
 
     /* Each TB must establish its own native SSE rounding mode. */
     t->sse_rounding_prepared = false;
@@ -189,7 +190,9 @@ void tr_init(void *tb)
     }
 
     if (t->imm_cache == NULL) {
-        t->imm_cache = (IMM_CACHE *)mm_malloc(sizeof(IMM_CACHE));
+        /* Context-switch generation can clear the cache before the first TB
+         * initializes it.  An empty cache must have cache_count == 0. */
+        t->imm_cache = (IMM_CACHE *)mm_calloc(1, sizeof(IMM_CACHE));
         t->imm_cache->bucket = (IMM_CACHE_BUCKET *)mm_calloc(
             CACHE_MAX_CAPACITY, sizeof(IMM_CACHE_BUCKET));
     }
@@ -1865,8 +1868,11 @@ static bool (*translate_functions[])(IR1_INST *) = {
     TRANS_FUNC_GEN(XGETBV, xgetbv_wrap),
     TRANS_FUNC_GEN(XSETBV, xsetbv_wrap),
     TRANS_FUNC_GEN(XSAVE, xsave_wrap),
+    TRANS_FUNC_GEN(XSAVE64, xsave_wrap),
     TRANS_FUNC_GEN(XSAVEOPT, xsaveopt_wrap),
+    TRANS_FUNC_GEN(XSAVEOPT64, xsaveopt_wrap),
     TRANS_FUNC_GEN(XRSTOR, xrstor_wrap),
+    TRANS_FUNC_GEN(XRSTOR64, xrstor_wrap),
     TRANS_FUNC_GEN(VPBROADCASTD, vpbroadcastd),
     //TRANS_FUNC_GEN(VPMAXSD, vpmaxsd),
     //TRANS_FUNC_GEN(VPMINSD, vpminsd),
@@ -1986,6 +1992,54 @@ bool ir1_translate(IR1_INST *ir1)
     /* Pattern translators also overwrite the cached table's temporary GPR. */
     reset_aes_table_cache_for_non_aes(ir1);
 
+    bool instptn_skips_instruction = false;
+    bool instptn_ends_tb_early = false;
+
+#ifdef CONFIG_LATX_INSTS_PATTERN
+    instptn_skips_instruction = ir1->instptn.opc == INSTPTN_OPC_NOP ||
+                               ir1->instptn.opc == INSTPTN_OPC_NOP_DIV;
+    /* A folded branch is emitted by this instruction; its original Jcc
+     * is marked NOP and cannot be relied on to clear before a TU jump. */
+    instptn_ends_tb_early = ir1->instptn.opc != INSTPTN_OPC_NONE &&
+                            !instptn_skips_instruction &&
+                            ir1->instptn.next &&
+                            ir1->instptn.next->instptn.opc == INSTPTN_OPC_NOP &&
+                            ir1_is_tb_ending(ir1->instptn.next);
+#endif
+
+    /* Keep the clear in the TB body; TU/AOT may replace generated exits. */
+    if (ir1_is_tb_ending(ir1) || instptn_ends_tb_early) {
+        emit_ymmh_zeros();
+        lsenv->tr_data->ymmh_zero_pending = 0;
+    }
+
+    if (option_enable_lasx && !instptn_skips_instruction) {
+        int opnd_num = ir1_get_opnd_num(ir1);
+
+        /* Materialize only YMM registers that this instruction reads. */
+        for (int i = 1; i < opnd_num; ++i) {
+            IR1_OPND *opnd = ir1_get_opnd(ir1, i);
+
+            if (ir1_opnd_is_ymm(opnd)) {
+                /* A high insert reads only src1's low 128 bits. */
+                if (i == 1 &&
+                    (ir1_opcode(ir1) == dt_X86_INS_VINSERTF128 ||
+                     ir1_opcode(ir1) == dt_X86_INS_VINSERTI128) &&
+                    (ir1_opnd_uimm(ir1_get_opnd(ir1, 3)) & 1)) {
+                    continue;
+                }
+                flush_pending_ymmh_zero(
+                    ra_alloc_xmm(ir1_opnd_base_reg_num(opnd)));
+            } else if (ir1_opnd_is_mem(opnd) &&
+                       ir1_opnd_has_index(opnd) &&
+                       ir1_index_reg_is_ymm(opnd)) {
+                /* Gather reads YMM indices embedded in the memory address. */
+                flush_pending_ymmh_zero(
+                    ra_alloc_xmm(ir1_opnd_vsib_index_reg_num(opnd)));
+            }
+        }
+    }
+
 #ifdef CONFIG_LATX_INSTS_PATTERN
     if (try_translate_instptn(ir1)) {
         ra_free_all();
@@ -2075,6 +2129,17 @@ bool ir1_translate(IR1_INST *ir1)
     /*restore h128 bit of ymm after translating sse instructions*/
     if (option_lative && option_enable_lasx && temp._type != IR2_OPND_NONE) {
         restore_h128_of_ymm(ir1, temp);
+    }
+
+    /*
+     * Only a full-width destination overwrites a deferred clear.  YMM reads
+     * were materialized before translation; a narrowing instruction may now
+     * have created a new clear for an XMM destination aliasing that source.
+     */
+    if (option_enable_lasx && ir1_get_opnd_num(ir1) > 0 &&
+        ir1_opnd_is_ymm(ir1_get_opnd(ir1, 0))) {
+        cancel_pending_ymmh_zero(
+            ra_alloc_xmm(ir1_opnd_base_reg_num(ir1_get_opnd(ir1, 0))));
     }
 
 #ifdef CONFIG_LATX_DEBUG
@@ -2224,108 +2289,6 @@ typedef enum SoftFPURegionClass {
     SOFTFPU_REGION_TRANSPARENT,
 } SoftFPURegionClass;
 
-static bool is_softfpu_x87_insn(IR1_OPCODE opcode)
-{
-    switch (opcode) {
-    case dt_X86_INS_WAIT:
-    case dt_X86_INS_F2XM1:
-    case dt_X86_INS_FABS:
-    case dt_X86_INS_FADD:
-    case dt_X86_INS_FADDP:
-    case dt_X86_INS_FBLD:
-    case dt_X86_INS_FBSTP:
-    case dt_X86_INS_FCHS:
-    case dt_X86_INS_FCMOVB:
-    case dt_X86_INS_FCMOVBE:
-    case dt_X86_INS_FCMOVE:
-    case dt_X86_INS_FCMOVNB:
-    case dt_X86_INS_FCMOVNBE:
-    case dt_X86_INS_FCMOVNE:
-    case dt_X86_INS_FCMOVNU:
-    case dt_X86_INS_FCMOVU:
-    case dt_X86_INS_FCOM:
-    case dt_X86_INS_FCOMI:
-    case dt_X86_INS_FCOMIP:
-    case dt_X86_INS_FCOMP:
-    case dt_X86_INS_FCOMPP:
-    case dt_X86_INS_FCOS:
-    case dt_X86_INS_FDECSTP:
-    case dt_X86_INS_FDIV:
-    case dt_X86_INS_FDIVP:
-    case dt_X86_INS_FDIVR:
-    case dt_X86_INS_FDIVRP:
-    case dt_X86_INS_FFREE:
-    case dt_X86_INS_FFREEP:
-    case dt_X86_INS_FIADD:
-    case dt_X86_INS_FICOM:
-    case dt_X86_INS_FICOMP:
-    case dt_X86_INS_FIDIV:
-    case dt_X86_INS_FIDIVR:
-    case dt_X86_INS_FILD:
-    case dt_X86_INS_FIMUL:
-    case dt_X86_INS_FINCSTP:
-    case dt_X86_INS_FIST:
-    case dt_X86_INS_FISTP:
-    case dt_X86_INS_FISTTP:
-    case dt_X86_INS_FISUB:
-    case dt_X86_INS_FISUBR:
-    case dt_X86_INS_FLD1:
-    case dt_X86_INS_FLD:
-    case dt_X86_INS_FLDCW:
-    case dt_X86_INS_FLDENV:
-    case dt_X86_INS_FLDL2E:
-    case dt_X86_INS_FLDL2T:
-    case dt_X86_INS_FLDLG2:
-    case dt_X86_INS_FLDLN2:
-    case dt_X86_INS_FLDPI:
-    case dt_X86_INS_FLDZ:
-    case dt_X86_INS_FMUL:
-    case dt_X86_INS_FMULP:
-    case dt_X86_INS_FNCLEX:
-    case dt_X86_INS_FNINIT:
-    case dt_X86_INS_FNOP:
-    case dt_X86_INS_FNSAVE:
-    case dt_X86_INS_FNSTCW:
-    case dt_X86_INS_FNSTENV:
-    case dt_X86_INS_FNSTSW:
-    case dt_X86_INS_FPATAN:
-    case dt_X86_INS_FPREM1:
-    case dt_X86_INS_FPREM:
-    case dt_X86_INS_FPTAN:
-    case dt_X86_INS_FRNDINT:
-    case dt_X86_INS_FRSTOR:
-    case dt_X86_INS_FSCALE:
-    case dt_X86_INS_FSETPM:
-    case dt_X86_INS_FSIN:
-    case dt_X86_INS_FSINCOS:
-    case dt_X86_INS_FSQRT:
-    case dt_X86_INS_FST:
-    case dt_X86_INS_FSTP:
-    case dt_X86_INS_FSUB:
-    case dt_X86_INS_FSUBP:
-    case dt_X86_INS_FSUBR:
-    case dt_X86_INS_FSUBRP:
-    case dt_X86_INS_FTST:
-    case dt_X86_INS_FUCOM:
-    case dt_X86_INS_FUCOMI:
-    case dt_X86_INS_FUCOMIP:
-    case dt_X86_INS_FUCOMP:
-    case dt_X86_INS_FUCOMPP:
-    case dt_X86_INS_FXAM:
-    case dt_X86_INS_FXCH:
-    case dt_X86_INS_FXRSTOR:
-    case dt_X86_INS_FXRSTOR64:
-    case dt_X86_INS_FXSAVE:
-    case dt_X86_INS_FXSAVE64:
-    case dt_X86_INS_FXTRACT:
-    case dt_X86_INS_FYL2X:
-    case dt_X86_INS_FYL2XP1:
-        return true;
-    default:
-        return false;
-    }
-}
-
 static uint32_t softfpu_fast_mask(IR1_OPCODE opcode)
 {
     switch (opcode) {
@@ -2460,8 +2423,11 @@ static SoftFPURegionClass softfpu_region_class(IR1_OPCODE opcode)
     case dt_X86_INS_XGETBV:
     case dt_X86_INS_XSETBV:
     case dt_X86_INS_XSAVE:
+    case dt_X86_INS_XSAVE64:
     case dt_X86_INS_XSAVEOPT:
+    case dt_X86_INS_XSAVEOPT64:
     case dt_X86_INS_XRSTOR:
+    case dt_X86_INS_XRSTOR64:
 #endif
         return SOFTFPU_REGION_REQUIRED;
     case dt_X86_INS_FILD:
@@ -2535,7 +2501,6 @@ int tr_ir2_generate(struct TranslationBlock *tb)
     IR1_INST *pir1 = tb_ir1_inst(tb, 0);
 
     bool reduce_proepo = false;
-    bool x87_fcsr_active = false;
     int softfpu_region_end = -1;
 
     lsenv->tr_data->softfpu_region_active = false;
@@ -2631,12 +2596,13 @@ int tr_ir2_generate(struct TranslationBlock *tb)
          * at the end of TB translate cache.
          */
         tcg_ctx->gen_insn_data[i][0] = pir1->info->address;
+        target_ulong state = 0;
 #ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
-        tcg_ctx->gen_insn_data[i][1] =
-            (target_ulong)(target_long)lsenv->tr_data->sp_delta;
-#else
-        tcg_ctx->gen_insn_data[i][1] = 0;
+        state = (target_ulong)(target_long)lsenv->tr_data->sp_delta;
 #endif
+        /* XOR keeps the signed stack delta when no zeros are pending. */
+        tcg_ctx->gen_insn_data[i][1] =
+            state ^ ((target_ulong)lsenv->tr_data->ymmh_zero_pending << 16);
 
 #ifdef CONFIG_LATX_IMM_REG
         imm_cache->curr_ir1_index = i;
@@ -2654,16 +2620,6 @@ int tr_ir2_generate(struct TranslationBlock *tb)
             gen_ins_context_in_helper(pir1);
         }
 #endif
-
-        bool x87_insn = option_softfpu &&
-                         is_softfpu_x87_insn(ir1_opcode(pir1));
-        if (x87_insn && !x87_fcsr_active) {
-            gen_softfpu_x87_fcsr_enter();
-            x87_fcsr_active = true;
-        } else if (!x87_insn && x87_fcsr_active) {
-            gen_softfpu_x87_fcsr_exit();
-            x87_fcsr_active = false;
-        }
 
         if (option_softfpu == 2 && !reduce_proepo &&
             softfpu_region_class(ir1_opcode(pir1)) ==
@@ -2701,12 +2657,17 @@ int tr_ir2_generate(struct TranslationBlock *tb)
 
         pir1++;
     }
-    if (x87_fcsr_active) {
-        gen_softfpu_x87_fcsr_exit();
-    }
 #ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
     latx_sp_merge_flush();
 #endif
+    /*
+     * AOT can split overlapping TBs after an ordinary instruction. Such a
+     * TB falls through without translating a branch or generating an exit,
+     * but the next TB starts with an empty pending mask. Materialize the
+     * remaining upper zeros before leaving this TB's instruction body.
+     */
+    emit_ymmh_zeros();
+    lsenv->tr_data->ymmh_zero_pending = 0;
 #ifdef CONFIG_LATX_DEBUG
     if (option_dump_ir1) {
         pir1 = tb_ir1_inst(tb, 0);
@@ -3178,6 +3139,7 @@ static void tr_generate_single_step_exit(IR2_OPND next_pc)
 {
     IR2_OPND helper_addr = ra_alloc_itemp();
 
+    emit_ymmh_zeros();
     la_store_addrx(next_pc, env_ir2_opnd, lsenv_offset_of_eip(lsenv));
     tr_save_registers_to_env(0xff, 0xff, option_save_xmm,
                              options_to_save());
@@ -3197,6 +3159,7 @@ void tr_generate_exit_tb_to_next(IR1_INST *ir1)
     target_ulong call_offset __attribute__((unused)) =
             aot_get_call_offset(ir1_addr_next(ir1));
 
+    emit_ymmh_zeros();
     aot_load_guest_addr(next_pc, ir1_addr_next(ir1), LOAD_CALL_TARGET,
                         call_offset);
 
@@ -3225,6 +3188,7 @@ void tr_generate_exit_stub_tb(IR1_INST *branch, int succ_id, void *func, IR1_INS
 void tr_generate_exit_tb(IR1_INST *branch, int succ_id)
 #endif
 {
+    emit_ymmh_zeros();
     TRANSLATION_DATA *t_data = lsenv->tr_data;
     (void)t_data;
     TranslationBlock *tb = lsenv->tr_data->curr_tb;
@@ -4156,6 +4120,7 @@ void tr_save_xmm_to_env(uint8 xmm_to_save)
 #ifndef TARGET_X86_64
     for (int i = 0; i < 8; i++) {
         if (BITS_ARE_SET(xmm_to_save, 1 << i)) {
+            flush_pending_ymmh_zero(ra_alloc_xmm(i));
             if (option_enable_lasx) {
                 la_xvst(ra_alloc_xmm(i),
                                      env_ir2_opnd, lsenv_offset_of_xmm(lsenv, i));
@@ -4171,6 +4136,7 @@ void tr_save_xmm_to_env(uint8 xmm_to_save)
     la_addi_d(tmp_env_opnd, env_ir2_opnd, 0x7f0);
     for (int i = 0; i < 8; i++) {
         if (BITS_ARE_SET(xmm_to_save, 1 << i)) {
+            flush_pending_ymmh_zero(ra_alloc_xmm(i));
             if (option_enable_lasx) {
                 la_xvst(ra_alloc_xmm(i),
                                      tmp_env_opnd, lsenv_offset_of_xmm(lsenv, i) - 0x7f0);
@@ -4222,6 +4188,7 @@ void tr_save_xmm64_to_env(uint8 xmm_to_save)
     la_addi_d(tmp_env_opnd, env_ir2_opnd, 0x7f0);
     for (int i = 0; i < 8; i++) {
         if (BITS_ARE_SET(xmm_to_save, 1 << i)) {
+            flush_pending_ymmh_zero(ra_alloc_xmm(i + 8));
             if (option_enable_lasx) {
                 la_xvst(ra_alloc_xmm(i + 8), tmp_env_opnd,
                     lsenv_offset_of_xmm(lsenv, i + 8) - 0x7f0);
@@ -4776,42 +4743,76 @@ void gen_test_page_flag(IR2_OPND mem_opnd, int mem_imm, uint32_t flag,
          * guest read and write permissions.
          */
         if (option_mem_test != 2) {
-            li_d(itemp0, (ADDR)latx_16k_page_mixed);
-            la_bstrpick_d(itemp1, mem_addr, TARGET_ABI_BITS - 1,
-                          LATX_HOST_16K_PAGE_BITS);
-            la_ldx_bu(itemp2, itemp0, itemp1);
-            la_andi(itemp2, itemp2, required_flag);
-            la_beq(itemp2, zero_ir2_opnd,
-                   mem_size > 1 ? label_check_end : label_exit);
-        }
-        li_d(itemp0, (ADDR)latx_4k_page_flags);
-        la_bstrpick_d(itemp1, mem_addr, TARGET_ABI_BITS - 1,
-                      TARGET_PAGE_BITS);
-        la_ldx_bu(itemp2, itemp0, itemp1);
-        la_andi(itemp2, itemp2, required_flag);
-        la_bne(itemp2, zero_ir2_opnd,
-               mem_size > 1 ? label_check_end : label_exit);
-        la_b(label_fault);
-        if (mem_size > 1) {
-            la_label(label_check_end);
-            la_addi_d(mem_addr, mem_addr, mem_size - 1);
-            if (option_mem_test != 2) {
-                li_d(itemp0, (ADDR)latx_16k_page_mixed);
-                la_bstrpick_d(itemp1, mem_addr, TARGET_ABI_BITS - 1,
-                              LATX_HOST_16K_PAGE_BITS);
-                la_ldx_bu(itemp2, itemp0, itemp1);
-                la_andi(itemp2, itemp2, required_flag);
-                la_beq(itemp2, zero_ir2_opnd, label_exit);
-            }
+            /* Prove permission for this access before checking host mixing. */
             li_d(itemp0, (ADDR)latx_4k_page_flags);
             la_bstrpick_d(itemp1, mem_addr, TARGET_ABI_BITS - 1,
                           TARGET_PAGE_BITS);
             la_ldx_bu(itemp2, itemp0, itemp1);
-            la_andi(itemp2, itemp2, required_flag);
-            la_bne(itemp2, zero_ir2_opnd, label_exit);
-            /* The first inaccessible byte is the start of the final page. */
-            la_bstrins_d(mem_addr, zero_ir2_opnd, TARGET_PAGE_BITS - 1, 0);
-            /* Fall through to label_fault. */
+            if (mem_size > 1) {
+                la_addi_d(itemp1, mem_addr, mem_size - 1);
+                la_bstrpick_d(itemp1, itemp1, TARGET_ABI_BITS - 1,
+                              TARGET_PAGE_BITS);
+                la_ldx_bu(itemp1, itemp0, itemp1);
+                la_and(itemp0, itemp2, itemp1);
+                la_andi(itemp0, itemp0, required_flag);
+                la_bne(itemp0, zero_ir2_opnd, label_exit);
+
+                /* Keep each endpoint's permission for the failed proof. */
+                la_slli_d(itemp1, itemp1, 8);
+                la_or(itemp2, itemp2, itemp1);
+                la_andi(itemp1, itemp2, required_flag);
+                la_bne(itemp1, zero_ir2_opnd, label_check_end);
+            } else {
+                la_andi(itemp1, itemp2, required_flag);
+                la_bne(itemp1, zero_ir2_opnd, label_exit);
+            }
+
+            /*
+             * A denied cached permission faults only on a mixed host page.
+             * Unmixed pages retain the hardware permission check.
+             */
+            li_d(itemp0, (ADDR)latx_16k_page_mixed);
+            la_bstrpick_d(itemp1, mem_addr, TARGET_ABI_BITS - 1,
+                          LATX_HOST_16K_PAGE_BITS);
+            la_ldx_bu(itemp1, itemp0, itemp1);
+            la_andi(itemp1, itemp1, required_flag);
+            if (mem_size > 1) {
+                la_bne(itemp1, zero_ir2_opnd, label_fault);
+                la_label(label_check_end);
+                la_addi_d(mem_addr, mem_addr, mem_size - 1);
+                la_andi(itemp1, itemp2, required_flag << 8);
+                la_bne(itemp1, zero_ir2_opnd, label_exit);
+                li_d(itemp0, (ADDR)latx_16k_page_mixed);
+                la_bstrpick_d(itemp1, mem_addr, TARGET_ABI_BITS - 1,
+                              LATX_HOST_16K_PAGE_BITS);
+                la_ldx_bu(itemp1, itemp0, itemp1);
+                la_andi(itemp1, itemp1, required_flag);
+            }
+            la_beq(itemp1, zero_ir2_opnd, label_exit);
+            if (mem_size > 1) {
+                /* The first inaccessible byte is in the final guest page. */
+                la_bstrins_d(mem_addr, zero_ir2_opnd, TARGET_PAGE_BITS - 1, 0);
+            }
+        } else {
+            li_d(itemp0, (ADDR)latx_4k_page_flags);
+            la_bstrpick_d(itemp1, mem_addr, TARGET_ABI_BITS - 1,
+                          TARGET_PAGE_BITS);
+            la_ldx_bu(itemp1, itemp0, itemp1);
+            la_andi(itemp1, itemp1, required_flag);
+            la_bne(itemp1, zero_ir2_opnd,
+                   mem_size > 1 ? label_check_end : label_exit);
+            la_b(label_fault);
+            if (mem_size > 1) {
+                la_label(label_check_end);
+                la_addi_d(mem_addr, mem_addr, mem_size - 1);
+                li_d(itemp0, (ADDR)latx_4k_page_flags);
+                la_bstrpick_d(itemp1, mem_addr, TARGET_ABI_BITS - 1,
+                              TARGET_PAGE_BITS);
+                la_ldx_bu(itemp1, itemp0, itemp1);
+                la_andi(itemp1, itemp1, required_flag);
+                la_bne(itemp1, zero_ir2_opnd, label_exit);
+                la_bstrins_d(mem_addr, zero_ir2_opnd, TARGET_PAGE_BITS - 1, 0);
+            }
         }
     } else
 #endif

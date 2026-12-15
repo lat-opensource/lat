@@ -25,6 +25,9 @@
 #ifdef CONFIG_LATX
 #include "latc-aot-v2-runner.h"
 #endif
+#if defined(CONFIG_LATX_KZT)
+#include "callback.h"
+#endif
 #include <linux/audit.h>
 
 /***********************************************************/

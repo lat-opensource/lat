@@ -1628,8 +1628,24 @@ IR2_OPND convert_gpr_opnd(IR1_OPND *, EXTENSION_MODE);
 IR2_OPND load_freg128_from_ir1(IR1_OPND *);
 void load_imm_to_ir1_opnd_gpr(IR1_OPND *opnd0, uint64_t imm);
 IR2_OPND load_freg256_from_ir1(IR1_OPND *opnd1);
+void gen_masked_vector_memory(IR2_OPND value, IR2_OPND mask,
+                              IR2_OPND address, int bytes, int element_bytes,
+                              bool store);
 void clear_xmm_high64(IR2_OPND opnd);
+/* Request a logical upper zero: defer guest registers, clear temporaries now. */
 void set_high128_xreg_to_zero(IR2_OPND opnd);
+/* Cancel an obsolete pending clear after an overwrite; emit no instructions. */
+void cancel_pending_ymmh_zero(IR2_OPND opnd);
+/* Emit a pending register clear and consume its pending bit. */
+void flush_pending_ymmh_zero(IR2_OPND opnd);
+/* Emit pending clears without changing pending state (e.g. separate exits). */
+void emit_ymmh_zeros(void);
+typedef struct BorrowedXmm {
+    IR2_OPND saved;
+    IR2_OPND reg;
+} BorrowedXmm;
+BorrowedXmm borrow_guest_xmm(int index);
+void restore_guest_xmm(BorrowedXmm borrowed);
 IR2_OPND load_ymm_high128_shadow(int index);
 void store_ymm_high128_shadow(IR2_OPND src, int index);
 void clear_ymm_high128_shadow(int index);
@@ -1763,8 +1779,7 @@ void tr_lat_spin_unlock(IR2_OPND lat_lock_addr);
 
 void gen_softfpu_helper_prologue(IR1_INST *pir1);
 void gen_softfpu_helper_epilogue(IR1_INST *pir1);
-void gen_softfpu_x87_fcsr_enter(void);
-void gen_softfpu_x87_fcsr_exit(void);
+void update_fcsr_rm_from_mxcsr(void);
 void update_fcsr_rm(IR2_OPND control_word, IR2_OPND fcsr);
 
 bool ir1_need_reserve_h128(IR1_INST *ir1);

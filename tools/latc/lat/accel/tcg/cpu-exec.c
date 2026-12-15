@@ -199,7 +199,7 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
         Dl_info dl_info;
         uintptr_t function;
         if (latx_kzt_runtime_enabled() &&
-            kzt_registered_onebridge_snapshot(itb->pc, NULL, &function) &&
+            kzt_registered_onebridge_snapshot(itb->pc, NULL, &function, NULL) &&
             dladdr((const void *)function, &dl_info)) {
             qemu_log_mask_and_addr(CPU_LOG_EXEC, itb->pc,
                    "pid(%d) - tid(%" PRIuPTR ") Trace cpu%d: %p [ "
@@ -274,8 +274,18 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
     latc_aot_v2_drain_signal_recovery(cpu);
 
     int tbexit = ret & TB_EXIT_MASK;
-    ret = (ret & ~TB_EXIT_MASK) - 4;
-    TranslationBlock *rettb = tcg_tb_lookup(ret);
+    uintptr_t tc_ptr = ret & ~TB_EXIT_MASK;
+    TranslationBlock *rettb = NULL;
+    if (likely(tc_ptr != 0)) {
+        uintptr_t ret_pc = tc_ptr - 4;
+        uintptr_t tc_start = (uintptr_t)itb->tc.ptr;
+
+        if (ret_pc >= tc_start && ret_pc < tc_start + itb->tc.size) {
+            rettb = itb;
+        } else {
+            rettb = tcg_tb_lookup(ret_pc);
+        }
+    }
     ret = tbexit;
     if (rettb) {
         uint64_t lazypc = 0;
@@ -588,10 +598,14 @@ TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
     desc.cflags = cflags;
     desc.trace_vcpu_dstate = *cpu->trace_dstate;
     desc.pc = pc;
+#ifdef CONFIG_USER_ONLY
+    phys_pc = pc;
+#else
     phys_pc = get_page_addr_code(desc.env, pc);
     if (phys_pc == -1) {
         return NULL;
     }
+#endif
     desc.page_addr0 = phys_pc;
     h = tb_hash_func(phys_pc, pc, flags, cflags, *cpu->trace_dstate);
     return qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
@@ -756,6 +770,20 @@ inline void tb_add_jump(TranslationBlock *tb, int n,
 
     qemu_thread_jit_write();
     assert(n < ARRAY_SIZE(tb->jmp_list_next));
+#ifdef CONFIG_LATX_KZT
+    /* The KZT callback owns this entry slot; never relink over its patch. */
+    if (!tb->canlink[n] && tb->jmp_target_arg[n] == 0 &&
+        tb->jmp_reset_offset[n] == TB_JMP_RESET_OFFSET_INVALID) {
+        return;
+    }
+#endif
+#ifdef CONFIG_LATX
+    /* Inlined CALL-to-next and PC thunks have no host patch slot. */
+    if (!use_tu_jmp(tb) &&
+        tb->jmp_target_arg[n] == TB_JMP_RESET_OFFSET_INVALID) {
+        return;
+    }
+#endif
     qemu_spin_lock(&tb_next->jmp_lock);
 
     /* make sure the destination TB is valid */
@@ -1030,7 +1058,14 @@ TranslationBlock * kzt_tb_find_exp(
             TranslationBlock *last_tb,
             int tb_exit, uint32_t cflags)
 {
-    return tb_find(cpu, last_tb, tb_exit, cflags, NULL);
+    CPUArchState *env = cpu->env_ptr;
+    target_ulong pc, cs_base;
+    uint32_t flags;
+
+    /* The callback installer owns mmap_lock and explicitly generates a fresh
+     * JIT TB when necessary; do not load AOT or publish unpatched code here. */
+    cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
+    return tb_lookup(cpu, pc, cs_base, flags, cflags);
 }
 
 #endif

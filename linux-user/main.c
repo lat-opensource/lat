@@ -125,6 +125,7 @@ char *exec_path;
 static bool explicit_legacy_aot;
 static int requested_legacy_aot;
 #endif
+char *latx_host_argv0;
 char *real_path;
 #ifdef CONFIG_LATX_AOT
 char *aot_file_path;
@@ -729,7 +730,7 @@ static bool native_translation_config_domain(void)
     return !option_real_maps && !option_begin_trace_addr &&
            !option_end_trace_addr && !imm_skip_pc && !option_softfpu &&
            !option_jr_ra && !option_anonym && !option_mem_test &&
-           !option_minke_16k_page_check;
+           !option_masked_memory && !option_minke_16k_page_check;
 #endif
 }
 
@@ -1191,7 +1192,7 @@ static void handle_arg_latx_aot(const char *arg)
     explicit_legacy_aot = true;
     option_aot = strtol(arg, NULL, 0);
     requested_legacy_aot = option_aot;
-    if (option_softfpu || option_mem_test) {
+    if (option_softfpu || option_mem_test || option_masked_memory) {
         option_aot = 0;
     }
 }
@@ -2083,8 +2084,10 @@ int main(int argc, char **argv, char **envp)
 #ifdef TARGET_X86_64
     char aot_config_error[256];
     int aot_selection = explicit_legacy_aot ? requested_legacy_aot : option_aot;
-    int aot_config_status;
-    if (translation_config_requested) {
+    int aot_config_status = 0;
+    if (option_masked_memory) {
+        aot_selection = 0;
+    } else if (translation_config_requested) {
         aot_config_status = lat_aot_config_select(
             &aot_selection, explicit_legacy_aot, &query_aot_v2,
             aot_config_error, sizeof(aot_config_error));

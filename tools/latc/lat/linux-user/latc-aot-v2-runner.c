@@ -2796,7 +2796,8 @@ void latc_aot_v2_trace_generated_file_tb(target_ulong guest_pc,
 bool latc_aot_v2_mapping_enabled(void)
 {
     const char *enabled = getenv("LATX_AOT_V2");
-    if (enabled && (!*enabled || !strcmp(enabled, "0"))) {
+    if (option_masked_memory ||
+        (enabled && (!*enabled || !strcmp(enabled, "0")))) {
         return false;
     }
     const char *cache = lat_aot_cache_path();
@@ -7368,6 +7369,9 @@ static bool lease_deferred_cache(const char *cache, GBytes *encoded)
 
 int latc_aot_v2_prepare(CPUArchState *env)
 {
+    if (option_masked_memory) {
+        return 0;
+    }
     const char *cache = lat_aot_cache_path();
     if (cache && !lat_aot_read_only() && !lat_aot_single_generation_cold()) {
         bool configured = lat_aot_deferred_cache();

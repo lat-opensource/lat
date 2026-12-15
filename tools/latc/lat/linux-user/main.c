@@ -55,6 +55,7 @@
 #include "cpu_loop-common.h"
 #include "crypto/init.h"
 #ifdef CONFIG_LATX
+#include "qemu/steam.h"
 #include "steam.h"
 #endif
 int mydebug = 1;
@@ -83,6 +84,8 @@ int mydebug = 1;
 #include "wrapper.h"
 #if defined(CONFIG_LATX_KZT)
 #include "kzt-groups.h"
+#include "kzt-guest-tls.h"
+#include "kzt-libc-semantic.h"
 #include "wrappertbbridge.h"
 box64context_t* my_context = NULL;
 elfheader_t* elf_header = NULL;
@@ -122,6 +125,7 @@ char *exec_path;
 static bool explicit_legacy_aot;
 static int requested_legacy_aot;
 #endif
+char *latx_host_argv0;
 char *real_path;
 #ifdef CONFIG_LATX_AOT
 char *aot_file_path;
@@ -349,10 +353,9 @@ void init_task_state(TaskState *ts)
 #endif
 }
 
-CPUArchState *cpu_copy(CPUArchState *env)
+static CPUArchState *cpu_copy_into(CPUArchState *env, CPUState *new_cpu)
 {
     CPUState *cpu = env_cpu(env);
-    CPUState *new_cpu = cpu_create(cpu_type);
     CPUArchState *new_env = new_cpu->env_ptr;
     CPUBreakpoint *bp;
     CPUWatchpoint *wp;
@@ -362,6 +365,14 @@ CPUArchState *cpu_copy(CPUArchState *env)
 
     new_cpu->tcg_cflags = cpu->tcg_cflags;
     memcpy(new_env, env, sizeof(CPUArchState));
+#ifdef CONFIG_LATX_KZT
+    /* Managed resources belong to one CPU and must not be inherited. */
+    new_env->kzt_guest_stack_base = 0;
+    new_env->kzt_guest_tls_allocation = NULL;
+    new_env->kzt_guest_tls_parent_snapshot = NULL;
+    new_env->kzt_guest_thread_state = NULL;
+    new_env->kzt_libc_semantic_state = NULL;
+#endif
 
     /*
      * NOTE: Current QEMU only has one and only one gdt_table ptr.
@@ -393,6 +404,11 @@ CPUArchState *cpu_copy(CPUArchState *env)
     new_env->tb_jmp_cache_ptr = new_cpu->tb_jmp_cache;
 #endif
     return new_env;
+}
+
+CPUArchState *cpu_copy(CPUArchState *env)
+{
+    return cpu_copy_into(env, cpu_create(cpu_type));
 }
 
 #if defined(CONFIG_LATX_DEBUG) || defined(CONFIG_DEBUG_TCG)
@@ -461,6 +477,7 @@ static void handle_arg_latx_disassemble_trace_cmp(const char *arg)
 }
 
 #endif
+#endif /* CONFIG_LATX_DEBUG || CONFIG_DEBUG_TCG */
 
 static void handle_arg_imm_skip_pc(const char *arg) {
   imm_skip_pc = strtol(arg, NULL, 16);
@@ -637,7 +654,6 @@ static void handle_arg_plugin(const char *arg)
     qemu_plugin_opt_parse(arg, &plugins);
 }
 #endif
-#endif
 
 static void handle_arg_help(const char *arg)
 {
@@ -714,7 +730,7 @@ static bool native_translation_config_domain(void)
     return !option_real_maps && !option_begin_trace_addr &&
            !option_end_trace_addr && !imm_skip_pc && !option_softfpu &&
            !option_jr_ra && !option_anonym && !option_mem_test &&
-           !option_minke_16k_page_check;
+           !option_masked_memory && !option_minke_16k_page_check;
 #endif
 }
 
@@ -860,8 +876,35 @@ static int load_translation_config(void)
 
 static void handle_arg_ld_prefix(const char *arg)
 {
+    g_autofree char *setting = g_strdup_printf(
+        LATX_GUEST_LD_PREFIX_ENV "=%s", arg);
+    g_autofree char *abi_setting = g_strdup_printf(
+        LATX_GUEST_LD_PREFIX_ABI_ENV "=%s", latx_runtime_guest_abi());
+
+    if (!setting || !abi_setting ||
+        envlist_setenv(envlist, setting) != 0 ||
+        envlist_setenv(envlist, abi_setting) != 0) {
+        usage(EXIT_FAILURE);
+    }
     interp_prefix = strdup(arg);
     latx_runtime_prefix_selected();
+}
+
+static void sanitize_inherited_ld_prefix(void)
+{
+    const char *inherited_abi = getenv(LATX_GUEST_LD_PREFIX_ABI_ENV);
+
+    /* Steam mixed-ABI children must not inherit their parent's runtime. */
+    if (!latx_steam_context_active() || !inherited_abi ||
+        !strcmp(inherited_abi,
+                                  latx_runtime_guest_abi())) {
+        return;
+    }
+
+    unsetenv(LATX_GUEST_LD_PREFIX_ENV);
+    unsetenv(LATX_GUEST_LD_PREFIX_ABI_ENV);
+    (void)envlist_unsetenv(envlist, LATX_GUEST_LD_PREFIX_ENV);
+    (void)envlist_unsetenv(envlist, LATX_GUEST_LD_PREFIX_ABI_ENV);
 }
 
 static void handle_arg_optimize(const char *arg)
@@ -893,6 +936,20 @@ static void handle_arg_latx_softfpu_fast(const char *arg)
     option_softfpu_fast = strtol(arg, NULL, 0);
 }
 
+static void handle_arg_latx_masked_memory(const char *arg)
+{
+    int value;
+
+    if (qemu_strtoi(arg, NULL, 0, &value) || (value != 0 && value != 1)) {
+        fprintf(stderr, "LATX_MASKED_MEMORY must be 0 or 1\n");
+        exit(EXIT_FAILURE);
+    }
+    option_masked_memory = value;
+    if (option_masked_memory) {
+        option_aot = 0;
+    }
+}
+
 static void handle_arg_latx_prlimit(const char *arg)
 {
     option_prlimit = strtol(arg, NULL, 0);
@@ -919,6 +976,26 @@ static void handle_arg_latx_kzt(const char *arg)
         return;
     }
     option_kzt = value;
+}
+
+static void handle_arg_latx_kzt_guest_tls(const char *arg)
+{
+    g_clear_pointer(&option_kzt_guest_tls_error, g_free);
+    if (!strcmp(arg, "0") || !strcmp(arg, "1")) {
+#ifndef TARGET_X86_64
+        if (arg[0] == '1') {
+            option_kzt_guest_tls = 0;
+            option_kzt_guest_tls_error =
+                g_strdup("LATX_KZT_GUEST_TLS requires an x86-64 Guest");
+            return;
+        }
+#endif
+        option_kzt_guest_tls = arg[0] == '1';
+        return;
+    }
+    option_kzt_guest_tls = 0;
+    option_kzt_guest_tls_error = g_strdup_printf(
+        "LATX_KZT_GUEST_TLS must be exactly 0 or 1 (got '%s')", arg);
 }
 
 static void handle_arg_latx_kzt_libs(const char *arg)
@@ -1065,6 +1142,19 @@ static void handle_arg_latx_monitor_shared_mem(const char *arg)
     option_monitor_shared_mem = strtol(arg, NULL, 0);
 }
 
+#ifndef TARGET_X86_64
+static void handle_arg_i386_shared_mmap_shadow(const char *arg)
+{
+    long value;
+
+    if (qemu_strtol(arg, NULL, 0, &value) || (value != 0 && value != 1)) {
+        error_report("LATX_I386_SHARED_MMAP_SHADOW must be 0 or 1");
+        exit(EXIT_FAILURE);
+    }
+    option_i386_shared_mmap_shadow = value;
+}
+#endif
+
 static void handle_arg_latx_private_mmap_shadow(const char *arg)
 {
     option_private_mmap_shadow = strtol(arg, NULL, 0);
@@ -1102,7 +1192,7 @@ static void handle_arg_latx_aot(const char *arg)
     explicit_legacy_aot = true;
     option_aot = strtol(arg, NULL, 0);
     requested_legacy_aot = option_aot;
-    if (option_softfpu || option_mem_test) {
+    if (option_softfpu || option_mem_test || option_masked_memory) {
         option_aot = 0;
     }
 }
@@ -1211,6 +1301,9 @@ static const struct qemu_argument arg_table[] = {
 #if defined(CONFIG_LATX_KZT)
     {"latx-kzt",    "LATX_KZT",     true,  handle_arg_latx_kzt,
     "",           "enable kuzhitong"},
+    {"latx-kzt-guest-tls", "LATX_KZT_GUEST_TLS", true,
+     handle_arg_latx_kzt_guest_tls, "0|1",
+     "Enable Guest TLS for native-thread callbacks (default: 0)"},
     {"latx-kzt-libs", "LATX_KZT_LIBS", true, handle_arg_latx_kzt_libs,
     "group,...",  "select KZT library groups"},
     {"latx-kzt-log", "LATX_KZT_LOG", true, handle_arg_latx_kzt_log,
@@ -1228,6 +1321,9 @@ static const struct qemu_argument arg_table[] = {
     "",           "enable imm reg optimization"},
     {"latx-mem-test",    "LATX_MT",     true,  handle_arg_latx_mem_test,
     "0|1|2",      "16K checks: sparse fast or strict fast"},
+    {"latx-masked-memory", "LATX_MASKED_MEMORY", true,
+    handle_arg_latx_masked_memory, "0|1",
+    "access only selected masked-memory elements; disable AOT (default: 0)"},
     {"latx-minke-16k-page-check", "LATX_MINKE_16K_PAGE_CHECK", true,
     handle_arg_latx_minke_16k_page_check, "0|1",
     "enable Minke-specific mixed 16K write checks"},
@@ -1235,6 +1331,11 @@ static const struct qemu_argument arg_table[] = {
     "",           "enable get real self maps"},
     {"latx-monitor-shared-mem",    "LATX_MONITOR_SHARED_MEM",     true,  handle_arg_latx_monitor_shared_mem,
     "",           "monitor shared memory, retranslate self modifying page"},
+#ifndef TARGET_X86_64
+    {"latx-i386-shared-mmap-shadow", "LATX_I386_SHARED_MMAP_SHADOW", true,
+    handle_arg_i386_shared_mmap_shadow, "0|1",
+    "enable i386 misaligned shared file shadows (default: 0)"},
+#endif
     {"latx-private-mmap-shadow", "LATX_PRIVATE_MMAP_SHADOW", true,
     handle_arg_latx_private_mmap_shadow, "",
     "shadow writable private SQLite file mapping fragments"},
@@ -1302,6 +1403,7 @@ static const struct qemu_argument arg_table[] = {
         true, handle_arg_latx_disassemble_trace_cmp,
         "", "LATX Compare different disassemble."},
 #endif
+#endif /* CONFIG_LATX_DEBUG || CONFIG_DEBUG_TCG */
     {"g",          "LAT_GDB",         true,  handle_arg_gdb,
      "port",       "wait gdb connection to 'port'"},
     {"s",          "LAT_STACK_SIZE",  true,  handle_arg_stack_size,
@@ -1344,7 +1446,6 @@ static const struct qemu_argument arg_table[] = {
 #ifdef CONFIG_PLUGIN
     {"plugin",     "LAT_PLUGIN",      true,  handle_arg_plugin,
      "",           "[file=]<file>[,arg=<string>]"},
-#endif
 #endif
     {"h",          NULL,               false, handle_arg_help,
      "",           "print this help"},
@@ -1763,6 +1864,16 @@ int main(int argc, char **argv, char **envp)
     bool inherited_guest_tsc_disabled = false;
 #endif
 
+    /*
+     * The kernel launches translated programs through the binfmt_misc
+     * interpreter and passes its registered path as argv[0].  Keep a copy
+     * so the syscall layer can filter that path out of other tasks'
+     * command lines even when binfmt_misc is not visible.
+     */
+    if (argv[0] && argv[0][0]) {
+        latx_host_argv0 = g_strdup(argv[0]);
+    }
+
 #if defined(CONFIG_LATX) && defined(__loongarch__)
     /* Lets check hwcap */
     #include <asm/hwcap.h>
@@ -1838,6 +1949,16 @@ int main(int argc, char **argv, char **envp)
 
     /* extracting environment variables */
     optind = parse_args(argc, argv);
+
+    latx_steam_context_configure(
+        envlist,
+        latx_steam_program(exec_path) ||
+        envlist_getenv(envlist, LATX_STEAM_RUNTIME_FILES_ENV) != NULL);
+    if (latx_steam_context_active()) {
+        (void)g_setenv(LATX_STEAM_CONTEXT_ENV, "1", true);
+        (void)envlist_setenv(envlist, LATX_STEAM_CONTEXT_ENV "=1");
+    }
+    sanitize_inherited_ld_prefix();
 
     if (argc >= 5 && !strcmp(argv[1], argv[2])) {
         long long hash = 0;
@@ -1963,8 +2084,10 @@ int main(int argc, char **argv, char **envp)
 #ifdef TARGET_X86_64
     char aot_config_error[256];
     int aot_selection = explicit_legacy_aot ? requested_legacy_aot : option_aot;
-    int aot_config_status;
-    if (translation_config_requested) {
+    int aot_config_status = 0;
+    if (option_masked_memory) {
+        aot_selection = 0;
+    } else if (translation_config_requested) {
         aot_config_status = lat_aot_config_select(
             &aot_selection, explicit_legacy_aot, &query_aot_v2,
             aot_config_error, sizeof(aot_config_error));
@@ -2184,6 +2307,9 @@ int main(int argc, char **argv, char **envp)
     }
 #endif
     thread_cpu = cpu;
+#ifdef CONFIG_LATX
+    latx_register_host_thread_template(env);
+#endif
 
     /*
      * Reserving too much vm space via mmap can run into problems

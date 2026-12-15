@@ -2429,7 +2429,17 @@ bool translate_phaddsw(IR1_INST *pir1)
 }
 
 
-/* sse 4.1 fp */
+/* Merge a legacy SSE result without clobbering YMMH. Without LASX,
+ * callers generate the result directly in dest and need no writeback. */
+static void store_sse_result128(IR2_OPND dest, IR2_OPND result)
+{
+    if (option_enable_lasx) {
+        la_xvpermi_q(dest, result, XVPERMI_Q_4_0(3, 0));
+    }
+    /* An earlier AVX upper-zero request remains valid across legacy writes. */
+}
+
+/* Legacy SSE4.1 must never request an architectural YMM upper zero. */
 bool translate_dpps(IR1_INST *pir1)
 {
     IR1_OPND *opnd0 = ir1_get_opnd(pir1, 0);
@@ -2441,6 +2451,7 @@ bool translate_dpps(IR1_INST *pir1)
     prepare_sse_rounding_mode();
     IR2_OPND temp1 = ra_alloc_ftemp();
     IR2_OPND temp2 = ra_alloc_ftemp();
+    IR2_OPND result = option_enable_lasx ? ra_alloc_ftemp() : dest;
     uint8_t imm = ir1_opnd_uimm(opnd2);
     la_vxor_v(temp1, temp1, temp1);
     la_vxor_v(temp2, temp2, temp2);
@@ -2468,20 +2479,20 @@ bool translate_dpps(IR1_INST *pir1)
     la_vpackev_d(temp1, temp1, temp1);
     la_vfadd_s(temp1, temp1, temp2);
 
-    la_vxor_v(dest, dest, dest);
+    la_vxor_v(result, result, result);
     if(imm & 0x1){
-        la_vextrins_w(dest, temp1, 0x00);
+        la_vextrins_w(result, temp1, 0x00);
     }
     if(imm & 0x2){
-        la_vextrins_w(dest, temp1, 0x11);
+        la_vextrins_w(result, temp1, 0x11);
     }
     if(imm & 0x4){
-        la_vextrins_w(dest, temp1, 0x22);
+        la_vextrins_w(result, temp1, 0x22);
     }
     if(imm & 0x8){
-        la_vextrins_w(dest, temp1, 0x33);
+        la_vextrins_w(result, temp1, 0x33);
     }
-    set_high128_xreg_to_zero(dest);
+    store_sse_result128(dest, result);
     return true;
 }
 
@@ -2496,6 +2507,7 @@ bool translate_dppd(IR1_INST *pir1)
     prepare_sse_rounding_mode();
     IR2_OPND temp1 = ra_alloc_ftemp();
     IR2_OPND temp2 = ra_alloc_ftemp();
+    IR2_OPND result = option_enable_lasx ? ra_alloc_ftemp() : dest;
     uint8_t imm = ir1_opnd_uimm(opnd2);
 
     if (option_enable_lasx) {
@@ -2519,25 +2531,25 @@ bool translate_dppd(IR1_INST *pir1)
     la_vpackev_d(temp1, temp1, temp1);
     la_vfadd_d(temp1, temp1, temp2);
     if (option_enable_lasx) {
-        la_xvxor_v(dest, dest, dest);
+        la_xvxor_v(result, result, result);
     } else {
-        la_vxor_v(dest, dest, dest);
+        la_vxor_v(result, result, result);
     }
     if(imm & 0x1){
         if (option_enable_lasx) {
-            la_xvextrins_d(dest, temp1, 0x00);
+            la_xvextrins_d(result, temp1, 0x00);
         } else {
-            la_vextrins_d(dest, temp1, 0x00);
+            la_vextrins_d(result, temp1, 0x00);
         }
     }
     if(imm & 0x2){
         if (option_enable_lasx) {
-            la_xvextrins_d(dest, temp1, 0x11);
+            la_xvextrins_d(result, temp1, 0x11);
         } else {
-            la_vextrins_d(dest, temp1, 0x11);
+            la_vextrins_d(result, temp1, 0x11);
         }
     }
-    set_high128_xreg_to_zero(dest);
+    store_sse_result128(dest, result);
     return true;
 }
 
@@ -2613,6 +2625,7 @@ bool translate_roundps(IR1_INST *pir1)
     lsassert(ir1_opnd_is_xmm(opnd0));
     IR2_OPND dest = load_freg128_from_ir1(opnd0);
     IR2_OPND src = load_freg128_from_ir1(opnd1);
+    IR2_OPND result = option_enable_lasx ? ra_alloc_ftemp() : dest;
     uint8_t imm = ir1_opnd_uimm(opnd2);
 
     IR2_OPND temp = ra_alloc_ftemp();
@@ -2640,8 +2653,8 @@ bool translate_roundps(IR1_INST *pir1)
         la_label(label1);
         la_bstrins_w(fcsr, temp, 9, 8);
         la_movgr2fcsr(fcsr_ir2_opnd, fcsr);
-        la_vfrint_s(dest, src);
-        set_high128_xreg_to_zero(dest);
+        la_vfrint_s(result, src);
+        store_sse_result128(dest, result);
         la_movgr2fcsr(fcsr_ir2_opnd, fcsr_save);
 
         ra_free_temp(temp);
@@ -2652,15 +2665,15 @@ bool translate_roundps(IR1_INST *pir1)
     }
     la_movgr2fcsr(fcsr_ir2_opnd, fcsr);
     if ((imm & 0x3) == 0x0) {
-        la_vfrintrne_s(dest, src);
+        la_vfrintrne_s(result, src);
     } else if ((imm & 0x3) == 0x1) {
-        la_vfrintrm_s(dest, src);
+        la_vfrintrm_s(result, src);
     } else if ((imm & 0x3) == 0x2) {
-        la_vfrintrp_s(dest, src);
+        la_vfrintrp_s(result, src);
     } else if ((imm & 0x3) == 0x3) {
-        la_vfrintrz_s(dest, src);
+        la_vfrintrz_s(result, src);
 	}
-    set_high128_xreg_to_zero(dest);
+    store_sse_result128(dest, result);
     la_movgr2fcsr(fcsr_ir2_opnd, fcsr_save);
 
     ra_free_temp(temp);
@@ -2679,7 +2692,8 @@ bool translate_roundss(IR1_INST *pir1)
     IR2_OPND dest = load_freg128_from_ir1(opnd0);
     IR2_OPND src1 = load_freg128_from_ir1(opnd1);
     uint8_t imm = ir1_opnd_uimm(opnd2);
-    bool dead_high = SHBR_ON_32(pir1);
+    /* SHBR proves only XMM lanes dead, not the physical YMM upper half. */
+    bool dead_high = SHBR_ON_32(pir1) && !option_enable_lasx;
 
     IR2_OPND temp = ra_alloc_ftemp();
     IR2_OPND temp_dest = dead_high ? dest : ra_alloc_ftemp();
@@ -2722,7 +2736,6 @@ bool translate_roundss(IR1_INST *pir1)
                 la_vextrins_w(dest, temp_dest, 0);
             }
         }
-        set_high128_xreg_to_zero(dest);
         la_movgr2fcsr(fcsr_ir2_opnd, fcsr_save);
 
         ra_free_temp(temp);
@@ -2748,7 +2761,6 @@ bool translate_roundss(IR1_INST *pir1)
             la_vextrins_w(dest, temp_dest, 0);
         }
     }
-    set_high128_xreg_to_zero(dest);
     la_movgr2fcsr(fcsr_ir2_opnd, fcsr_save);
 
     ra_free_temp(temp);
@@ -2766,6 +2778,7 @@ bool translate_roundpd(IR1_INST *pir1)
     lsassert(ir1_opnd_is_xmm(opnd0));
     IR2_OPND dest = load_freg128_from_ir1(opnd0);
     IR2_OPND src = load_freg128_from_ir1(opnd1);
+    IR2_OPND result = option_enable_lasx ? ra_alloc_ftemp() : dest;
     uint8_t imm = ir1_opnd_uimm(opnd2);
 
     IR2_OPND temp = ra_alloc_ftemp();
@@ -2793,8 +2806,8 @@ bool translate_roundpd(IR1_INST *pir1)
         la_label(label1);
         la_bstrins_w(fcsr, temp, 9, 8);
         la_movgr2fcsr(fcsr_ir2_opnd, fcsr);
-        la_vfrint_d(dest, src);
-        set_high128_xreg_to_zero(dest);
+        la_vfrint_d(result, src);
+        store_sse_result128(dest, result);
         la_movgr2fcsr(fcsr_ir2_opnd, fcsr_save);
 
         ra_free_temp(temp);
@@ -2805,15 +2818,15 @@ bool translate_roundpd(IR1_INST *pir1)
     }
     la_movgr2fcsr(fcsr_ir2_opnd, fcsr);
     if ((imm & 0x3) == 0x0) {
-        la_vfrintrne_d(dest, src);
+        la_vfrintrne_d(result, src);
     } else if ((imm & 0x3) == 0x1) {
-        la_vfrintrm_d(dest, src);
+        la_vfrintrm_d(result, src);
     } else if ((imm & 0x3) == 0x2) {
-        la_vfrintrp_d(dest, src);
+        la_vfrintrp_d(result, src);
     } else if ((imm & 0x3) == 0x3) {
-        la_vfrintrz_d(dest, src);
+        la_vfrintrz_d(result, src);
 	}
-    set_high128_xreg_to_zero(dest);
+    store_sse_result128(dest, result);
     la_movgr2fcsr(fcsr_ir2_opnd, fcsr_save);
 
     ra_free_temp(temp);
@@ -2832,7 +2845,8 @@ bool translate_roundsd(IR1_INST *pir1)
     IR2_OPND dest = load_freg128_from_ir1(opnd0);
     IR2_OPND src1 = load_freg128_from_ir1(opnd1);
     uint8_t imm = ir1_opnd_uimm(opnd2);
-    bool dead_high = SHBR_ON_64(pir1);
+    /* SHBR proves only XMM lanes dead, not the physical YMM upper half. */
+    bool dead_high = SHBR_ON_64(pir1) && !option_enable_lasx;
 
     IR2_OPND temp = ra_alloc_ftemp();
     IR2_OPND temp_dest = dead_high ? dest : ra_alloc_ftemp();
@@ -2876,7 +2890,6 @@ bool translate_roundsd(IR1_INST *pir1)
                 la_vextrins_d(dest, temp_dest, 0);
             }
         }
-        set_high128_xreg_to_zero(dest);
         la_movgr2fcsr(fcsr_ir2_opnd, fcsr_save);
 
         ra_free_temp(temp);
@@ -2902,7 +2915,6 @@ bool translate_roundsd(IR1_INST *pir1)
             la_vextrins_d(dest, temp_dest, 0);
         }
     }
-    set_high128_xreg_to_zero(dest);
     la_movgr2fcsr(fcsr_ir2_opnd, fcsr_save);
 
     ra_free_temp(temp);
@@ -2998,6 +3010,7 @@ bool translate_phminposuw(IR1_INST *pir1)
     IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
 
     IR2_OPND dest = load_freg128_from_ir1(opnd0);
+    IR2_OPND result = option_enable_lasx ? ra_alloc_ftemp() : dest;
     IR2_OPND src = load_freg128_from_ir1(opnd1);
     IR2_OPND temp = ra_alloc_ftemp();
     IR2_OPND temp1 = ra_alloc_ftemp();
@@ -3029,13 +3042,14 @@ bool translate_phminposuw(IR1_INST *pir1)
     }
     la_vseq_h(temp1, src, temp);
     la_vfrstpi_h(temp2, temp1, 0);
-    la_vpackev_h(dest, temp2, temp);
+    la_vpackev_h(result, temp2, temp);
     if (option_enable_lasx) {
-        la_xvpickve_w(dest, dest, 0);
+        la_xvpickve_w(result, result, 0);
     } else {
-        la_vinsgr2vr_d(dest, zero_ir2_opnd, 1);
-        la_vinsgr2vr_w(dest, zero_ir2_opnd, 1);
+        la_vinsgr2vr_d(result, zero_ir2_opnd, 1);
+        la_vinsgr2vr_w(result, zero_ir2_opnd, 1);
     }
+    store_sse_result128(dest, result);
     return true;
 }
 
@@ -3719,21 +3733,12 @@ bool translate_vpcmpestri(IR1_INST *pir1)
         tr_gen_call_to_helper_pcmpxstrx((ADDR)helper_pcmpestri_xmm, d, s, imm,
             LOAD_HELPER_PCMPESTRI_XMM);
     } else {
-        IR2_OPND temp = ra_alloc_ftemp();
-        IR2_OPND src = ra_alloc_xmm((d + 1) % 8);
-        if (option_enable_lasx) {
-            la_xvor_v(temp, src, src);
-        } else {
-            la_vor_v(temp, src, src);
-        }
+        BorrowedXmm borrowed = borrow_guest_xmm((d + 1) % 8);
+        IR2_OPND src = borrowed.reg;
         load_freg128_from_ir1_mem(src, opnd1);
         tr_gen_call_to_helper_pcmpxstrx((ADDR)helper_pcmpestri_xmm, d, (d + 1) % 8, imm,
                 LOAD_HELPER_PCMPESTRI_XMM);
-        if (option_enable_lasx) {
-            la_xvor_v(src, temp, temp);
-        } else {
-            la_vor_v(src, temp, temp);
-        }
+        restore_guest_xmm(borrowed);
     }
     /* TODO:fix eflags and mem opnd */
     return true;
@@ -3755,21 +3760,12 @@ bool translate_pcmpestrm(IR1_INST *pir1)
         tr_gen_call_to_helper_pcmpxstrx((ADDR)helper_pcmpestrm_xmm, d, s, imm,
                 LOAD_HELPER_PCMPESTRM_XMM);
     } else {
-        IR2_OPND temp = ra_alloc_ftemp();
-        IR2_OPND src = ra_alloc_xmm((d + 1) % 7 + 1);
-        if (option_enable_lasx) {
-            la_xvor_v(temp, src, src);
-        } else {
-            la_vor_v(temp, src, src);
-        }
+        BorrowedXmm borrowed = borrow_guest_xmm((d + 1) % 7 + 1);
+        IR2_OPND src = borrowed.reg;
         load_freg128_from_ir1_mem(src, opnd1);
          tr_gen_call_to_helper_pcmpxstrx((ADDR)helper_pcmpestrm_xmm, d,
                  (d + 1) % 7 + 1, imm, LOAD_HELPER_PCMPESTRM_XMM);
-        if (option_enable_lasx) {
-            la_xvor_v(src, temp, temp);
-        } else {
-            la_vor_v(src, temp, temp);
-        }
+        restore_guest_xmm(borrowed);
     }
     /* TODO:fix eflags and mem opnd */
     return true;
@@ -3791,21 +3787,12 @@ bool translate_vpcmpistri(IR1_INST *pir1)
         tr_gen_call_to_helper_pcmpxstrx((ADDR)helper_pcmpistri_xmm, d, s, imm,
                 LOAD_HELPER_PCMPISTRI_XMM);
     } else {
-        IR2_OPND temp = ra_alloc_ftemp();
-        IR2_OPND src = ra_alloc_xmm((d + 1) % 8);
-        if (option_enable_lasx) {
-            la_xvor_v(temp, src, src);
-        } else {
-            la_vor_v(temp, src, src);
-        }
+        BorrowedXmm borrowed = borrow_guest_xmm((d + 1) % 8);
+        IR2_OPND src = borrowed.reg;
         load_freg128_from_ir1_mem(src, opnd1);
         tr_gen_call_to_helper_pcmpxstrx((ADDR)helper_pcmpistri_xmm, d, (d + 1) % 8, imm,
                 LOAD_HELPER_PCMPISTRI_XMM);
-        if (option_enable_lasx) {
-            la_xvor_v(src, temp, temp);
-        } else {
-            la_vor_v(src, temp, temp);
-        }
+        restore_guest_xmm(borrowed);
     }
     /* TODO:fix eflags and mem opnd */
     return true;
@@ -3823,21 +3810,12 @@ bool translate_pcmpistrm(IR1_INST *pir1)
         tr_gen_call_to_helper_pcmpxstrx((ADDR)helper_pcmpistrm_xmm, d, s, imm,
                 LOAD_HELPER_PCMPISTRM_XMM);
     } else {
-        IR2_OPND temp = ra_alloc_ftemp();
-        IR2_OPND src = ra_alloc_xmm((d + 1) % 7 + 1);
-        if (option_enable_lasx) {
-            la_xvor_v(temp, src, src);
-        } else {
-            la_vor_v(temp, src, src);
-        }
+        BorrowedXmm borrowed = borrow_guest_xmm((d + 1) % 7 + 1);
+        IR2_OPND src = borrowed.reg;
         load_freg128_from_ir1_mem(src, opnd1);
         tr_gen_call_to_helper_pcmpxstrx((ADDR)helper_pcmpistrm_xmm, d,
                 (d + 1) % 7 + 1, imm, LOAD_HELPER_PCMPISTRM_XMM);
-        if (option_enable_lasx) {
-            la_xvor_v(src, temp, temp);
-        } else {
-            la_vor_v(src, temp, temp);
-        }
+        restore_guest_xmm(borrowed);
     }
     /* TODO:fix eflags and mem opnd */
     return true;
@@ -4135,23 +4113,14 @@ bool translate_aesdec(IR1_INST *pir1)
                 LOAD_HELPER_AESDEC_XMM);
     } else {
         int s1 = (d + 1) & 7;
-        IR2_OPND temp = ra_alloc_ftemp();
-        IR2_OPND src = ra_alloc_xmm(s1);
-        if (option_enable_lasx) {
-            la_xvor_v(temp, src, src);
-        } else {
-            la_vor_v(temp, src, src);
-        }
+        BorrowedXmm borrowed = borrow_guest_xmm(s1);
+        IR2_OPND src = borrowed.reg;
         assert(ir1_opnd_size(opnd1) == 128);
         load_freg128_from_ir1_mem(src, opnd1);
 
         tr_gen_call_to_helper_aes((ADDR)helper_aesdec_xmm, d, s1, 0,
                 LOAD_HELPER_AESDEC_XMM);
-        if (option_enable_lasx) {
-            la_xvor_v(src, temp, temp);
-        } else {
-            la_vor_v(src, temp, temp);
-        }
+        restore_guest_xmm(borrowed);
     }
     /* TODO: need to check */
     return true;
@@ -4172,23 +4141,14 @@ bool translate_aesdeclast(IR1_INST *pir1)
                 LOAD_HELPER_AESDECLAST_XMM);
     } else {
         int s1 = (d + 1) & 7;
-        IR2_OPND temp = ra_alloc_ftemp();
-        IR2_OPND src = ra_alloc_xmm(s1);
-        if (option_enable_lasx) {
-            la_xvor_v(temp, src, src);
-        } else {
-            la_vor_v(temp, src, src);
-        }
+        BorrowedXmm borrowed = borrow_guest_xmm(s1);
+        IR2_OPND src = borrowed.reg;
         assert(ir1_opnd_size(opnd1) == 128);
         load_freg128_from_ir1_mem(src, opnd1);
 
         tr_gen_call_to_helper_aes((ADDR)helper_aesdeclast_xmm, d, s1, 0,
                 LOAD_HELPER_AESDECLAST_XMM);
-        if (option_enable_lasx) {
-            la_xvor_v(src, temp, temp);
-        } else {
-            la_vor_v(src, temp, temp);
-        }
+        restore_guest_xmm(borrowed);
     }
     /* TODO: need to check */
     return true;
@@ -4296,21 +4256,12 @@ bool translate_aesimc(IR1_INST *pir1)
         tr_gen_call_to_helper_pcmpxstrx((ADDR)helper_aesimc_xmm, d, s, 0,
                 LOAD_HELPER_AESIMC_XMM);
     } else {
-        IR2_OPND temp = ra_alloc_ftemp();
-        IR2_OPND src = ra_alloc_xmm((d + 1) % 7 + 1);
-        if (option_enable_lasx) {
-            la_xvor_v(temp, src, src);
-        } else {
-            la_vor_v(temp, src, src);
-        }
+        BorrowedXmm borrowed = borrow_guest_xmm((d + 1) % 7 + 1);
+        IR2_OPND src = borrowed.reg;
         load_freg128_from_ir1_mem(src, opnd1);
         tr_gen_call_to_helper_pcmpxstrx((ADDR)helper_aesimc_xmm, d,
                 (d + 1) % 7 + 1, 0, LOAD_HELPER_AESIMC_XMM);
-        if (option_enable_lasx) {
-            la_xvor_v(src, temp, temp);
-        } else {
-            la_vor_v(src, temp, temp);
-        }
+        restore_guest_xmm(borrowed);
     }
     /* TODO: IMM 0 do not need to save */
     return true;
@@ -4332,21 +4283,12 @@ bool translate_aeskeygenassist(IR1_INST *pir1)
         tr_gen_call_to_helper_pcmpxstrx((ADDR)helper_aeskeygenassist_xmm, d, s, imm,
                 LOAD_HELPER_AESKEYGENASSIST_XMM);
     } else {
-        IR2_OPND temp = ra_alloc_ftemp();
-        IR2_OPND src = ra_alloc_xmm((d + 1) % 7 + 1);
-        if (option_enable_lasx) {
-            la_xvor_v(temp, src, src);
-        } else {
-            la_vor_v(temp, src, src);
-        }
+        BorrowedXmm borrowed = borrow_guest_xmm((d + 1) % 7 + 1);
+        IR2_OPND src = borrowed.reg;
         load_freg128_from_ir1_mem(src, opnd1);
         tr_gen_call_to_helper_pcmpxstrx((ADDR)helper_aeskeygenassist_xmm, d,
                 (d + 1) % 7 + 1, imm, LOAD_HELPER_AESKEYGENASSIST_XMM);
-        if (option_enable_lasx) {
-            la_xvor_v(src, temp, temp);
-        } else {
-            la_vor_v(src, temp, temp);
-        }
+        restore_guest_xmm(borrowed);
     }
     /* TODO: need to check */
     return true;

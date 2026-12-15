@@ -8754,8 +8754,11 @@ void restore_state_to_opc(CPUX86State *env, TranslationBlock *tb,
 {
 #ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
     int cc_op = CC_OP_DYNAMIC;
+    target_ulong stack_state = (target_ulong)(target_long)(int16_t)data[1];
+    uint16_t ymmh_zero_pending = (data[1] ^ stack_state) >> 16;
 #else
-    int cc_op = data[1];
+    int cc_op = data[1] & 0xffff;
+    uint16_t ymmh_zero_pending = data[1] >> 16;
 #endif
 
     /* env->eip = data[0] - tb->cs_base; */

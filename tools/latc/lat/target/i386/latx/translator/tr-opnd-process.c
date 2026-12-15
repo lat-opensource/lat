@@ -296,9 +296,7 @@ void load_ireg_from_ir1_mem(IR2_OPND opnd2, IR1_OPND *opnd1,
     	    lsassert(0);
     	}
     }
-    if (ir2_opnd_is_itemp(&mem_opnd) && !ir2_opnd_is_imm_reg(&mem_opnd)) {
-        ra_free_temp(mem_opnd);
-    }
+    ra_free_mem_temp(mem_opnd);
 }
 
 IR2_OPND load_ireg_from_ir2_mem(IR2_OPND mem_opnd, int mem_imm, int mem_size,
@@ -665,9 +663,7 @@ static void store_ireg_to_ir1_mem(IR2_OPND value_opnd, IR1_OPND *opnd1,
     	    lsassert(0);
     	}
 	}
-    if (ir2_opnd_is_itemp(&mem_opnd) && !ir2_opnd_is_imm_reg(&mem_opnd)) {
-        ra_free_temp(mem_opnd);
-    }
+    ra_free_mem_temp(mem_opnd);
 }
 
 void store_ireg_to_ir1_seg(IR2_OPND seg_value_opnd, IR1_OPND *opnd1)
@@ -997,6 +993,8 @@ static void load_freg_from_ir1_mem(IR2_OPND opnd2, IR1_OPND *opnd1,
     } else {
         load_64_bit_freg_from_ir1_80_bit_mem(opnd2, mem_opnd, mem_imm);
     }
+
+    ra_free_mem_temp(mem_opnd);
 }
 
 /* Clear lsenv->mode_trans_mmx_fpu to transfer to MMX mode */
@@ -1233,6 +1231,8 @@ static void store_freg_to_ir1_mem(IR2_OPND opnd2, IR1_OPND *opnd1,
     } else {
         store_64_bit_freg_to_ir1_80_bit_mem(opnd2, mem_opnd, mem_imm);
     }
+
+    ra_free_mem_temp(mem_opnd);
 }
 
 static void store_freg_to_ir1_gpr(IR2_OPND opnd2, IR1_OPND *opnd1)
@@ -1371,6 +1371,7 @@ void load_freg128_from_ir1_mem(IR2_OPND opnd2, IR1_OPND *opnd1){
     IR2_OPND mem_opnd = convert_mem(opnd1, &little_disp);
     gen_test_page_flag(mem_opnd, little_disp, PAGE_READ, 16);
     la_vld(opnd2, mem_opnd, little_disp);
+    ra_free_mem_temp(mem_opnd);
     return;
 }
 
@@ -1384,6 +1385,7 @@ void store_freg128_to_ir1_mem(IR2_OPND opnd2, IR1_OPND *opnd1){
     gen_test_page_flag(mem_opnd, little_disp, PAGE_WRITE | PAGE_WRITE_ORG,
                        16);
     la_vst(opnd2, mem_opnd, little_disp);
+    ra_free_mem_temp(mem_opnd);
     return;
 }
 
@@ -1416,10 +1418,12 @@ void store_freg256_to_ir1_mem(IR2_OPND opnd2, IR1_OPND * opnd1) {
     int little_disp;
     lsassert(ir1_opnd_is_mem(opnd1));
     lsassert(ir2_opnd_is_freg( & opnd2));
+    flush_pending_ymmh_zero(opnd2);
     IR2_OPND mem_opnd = convert_mem(opnd1, & little_disp);
     gen_test_page_flag(mem_opnd, little_disp, PAGE_WRITE | PAGE_WRITE_ORG,
                        32);
     la_xvst(opnd2, mem_opnd, little_disp);
+    ra_free_mem_temp(mem_opnd);
 }
 
 void load_freg256_from_ir1_mem(IR2_OPND opnd2, IR1_OPND * opnd1) {
@@ -1430,11 +1434,14 @@ void load_freg256_from_ir1_mem(IR2_OPND opnd2, IR1_OPND * opnd1) {
     IR2_OPND mem_opnd = convert_mem(opnd1, & little_disp);
     gen_test_page_flag(mem_opnd, little_disp, PAGE_READ, 32);
     la_xvld(opnd2, mem_opnd, little_disp);
+    ra_free_mem_temp(mem_opnd);
 }
 
 IR2_OPND load_freg256_from_ir1(IR1_OPND * opnd1) {
     if (ir1_opnd_is_ymm(opnd1)) {
-        return ra_alloc_xmm(ir1_opnd_base_reg_num(opnd1));
+        IR2_OPND ret_opnd = ra_alloc_xmm(ir1_opnd_base_reg_num(opnd1));
+        flush_pending_ymmh_zero(ret_opnd);
+        return ret_opnd;
     } else if (ir1_opnd_is_mem(opnd1) || ir1_opnd_is_xmm(opnd1)) {
         IR2_OPND ret_opnd;
         if (ir1_opnd_size(opnd1) == 256) {
@@ -1448,6 +1455,193 @@ IR2_OPND load_freg256_from_ir1(IR1_OPND * opnd1) {
     g_assert_not_reached();
 }
 
+static void gen_masked_vector_memory_bulk(IR2_OPND value, IR2_OPND mask,
+                                         IR2_OPND address, int bytes,
+                                         int element_bytes, bool store)
+{
+    bool wide = bytes == 32;
+    IR2_OPND selected = ra_alloc_ftemp();
+    IR2_OPND memory = store ? ra_alloc_ftemp() : value;
+
+    if (wide) {
+        if (element_bytes == 4) {
+            la_xvslti_w(selected, mask, 0);
+        } else {
+            la_xvslti_d(selected, mask, 0);
+        }
+    } else if (element_bytes == 1) {
+        la_vslti_b(selected, mask, 0);
+    } else if (element_bytes == 4) {
+        la_vslti_w(selected, mask, 0);
+    } else {
+        la_vslti_d(selected, mask, 0);
+    }
+    /* Compatibility mode intentionally reads masked-off elements too. */
+    gen_test_page_flag(address, 0, PAGE_READ, bytes);
+    if (wide) {
+        la_xvld(memory, address, 0);
+    } else if (bytes == 8) {
+        la_fld_d(memory, address, 0);
+    } else {
+        la_vld(memory, address, 0);
+    }
+    if (store) {
+        if (wide) {
+            la_xvbitsel_v(memory, memory, value, selected);
+        } else {
+            la_vbitsel_v(memory, memory, value, selected);
+        }
+        gen_test_page_flag(address, 0, PAGE_WRITE | PAGE_WRITE_ORG, bytes);
+        if (wide) {
+            la_xvst(memory, address, 0);
+        } else if (bytes == 8) {
+            la_fst_d(memory, address, 0);
+        } else {
+            la_vst(memory, address, 0);
+        }
+        ra_free_temp(memory);
+    } else if (wide) {
+        la_xvand_v(value, memory, selected);
+    } else {
+        la_vand_v(value, memory, selected);
+    }
+    ra_free_temp(selected);
+}
+
+void gen_masked_vector_memory(IR2_OPND value, IR2_OPND mask,
+                              IR2_OPND address, int bytes, int element_bytes,
+                              bool store)
+{
+    if (!option_masked_memory) {
+        gen_masked_vector_memory_bulk(value, mask, address, bytes,
+                                      element_bytes, store);
+        return;
+    }
+    bool wide = bytes == 32;
+    int lanes = bytes / element_bytes;
+    IR2_OPND selected = ra_alloc_ftemp();
+    IR2_OPND bits = ra_alloc_itemp();
+    IR2_OPND temp = ra_alloc_itemp();
+    IR2_OPND full = ra_alloc_label();
+    IR2_OPND done = ra_alloc_label();
+    uint32_t permission = store ? PAGE_WRITE | PAGE_WRITE_ORG : PAGE_READ;
+
+    lsassert(bytes == 8 || bytes == 16 || (wide && option_enable_lasx));
+    lsassert(element_bytes == 1 || element_bytes == 4 || element_bytes == 8);
+    if (element_bytes == 1) {
+        lsassert(!wide);
+        la_vmskltz_b(selected, mask);
+    } else if (element_bytes == 4) {
+        if (wide) {
+            la_xvmskltz_w(selected, mask);
+        } else {
+            la_vmskltz_w(selected, mask);
+        }
+    } else if (wide) {
+        la_xvmskltz_d(selected, mask);
+    } else {
+        la_vmskltz_d(selected, mask);
+    }
+    la_movfr2gr_d(bits, selected);
+    if (bytes == 8) {
+        la_andi(bits, bits, 0xff);
+    }
+    if (wide) {
+        la_xvpickve2gr_du(temp, selected, 2);
+        la_slli_d(temp, temp, lanes / 2);
+        la_or(bits, bits, temp);
+    }
+    ra_free_temp(selected);
+
+    la_beq(bits, zero_ir2_opnd, store ? done : full);
+    li_d(temp, (UINT32_C(1) << lanes) - 1);
+    IR2_OPND vector = ra_alloc_label();
+    la_beq(bits, temp, vector);
+
+    /* Snapshot the mask before initializing the partial load result. */
+    if (!store) {
+        if (wide) {
+            la_xvxor_v(value, value, value);
+        } else {
+            la_vxor_v(value, value, value);
+        }
+    }
+    for (int lane = 0; lane < lanes; ++lane) {
+        IR2_OPND skip = ra_alloc_label();
+        int offset = lane * element_bytes;
+
+        la_bstrpick_d(temp, bits, lane, lane);
+        la_beq(temp, zero_ir2_opnd, skip);
+        gen_test_page_flag(address, offset, permission, element_bytes);
+        if (store) {
+            if (element_bytes == 1) {
+                la_vpickve2gr_bu(temp, value, lane);
+                la_st_b(temp, address, offset);
+            } else if (element_bytes == 4) {
+                if (wide) {
+                    la_xvpickve2gr_w(temp, value, lane);
+                } else {
+                    la_vpickve2gr_w(temp, value, lane);
+                }
+                la_st_w(temp, address, offset);
+            } else {
+                if (wide) {
+                    la_xvpickve2gr_d(temp, value, lane);
+                } else {
+                    la_vpickve2gr_d(temp, value, lane);
+                }
+                la_st_d(temp, address, offset);
+            }
+        } else if (element_bytes == 4) {
+            la_ld_w(temp, address, offset);
+            if (wide) {
+                la_xvinsgr2vr_w(value, temp, lane);
+            } else {
+                la_vinsgr2vr_w(value, temp, lane);
+            }
+        } else {
+            lsassert(element_bytes == 8);
+            la_ld_d(temp, address, offset);
+            if (wide) {
+                la_xvinsgr2vr_d(value, temp, lane);
+            } else {
+                la_vinsgr2vr_d(value, temp, lane);
+            }
+        }
+        la_label(skip);
+    }
+    la_b(done);
+
+    /* A full-width access is safe only when every element is selected. */
+    la_label(vector);
+    gen_test_page_flag(address, 0, permission, bytes);
+    if (store) {
+        if (wide) {
+            la_xvst(value, address, 0);
+        } else if (bytes == 8) {
+            la_fst_d(value, address, 0);
+        } else {
+            la_vst(value, address, 0);
+        }
+    } else if (wide) {
+        la_xvld(value, address, 0);
+    } else {
+        la_vld(value, address, 0);
+    }
+    if (!store) {
+        la_b(done);
+        la_label(full);
+        if (wide) {
+            la_xvxor_v(value, value, value);
+        } else {
+            la_vxor_v(value, value, value);
+        }
+    }
+    la_label(done);
+    ra_free_temp(temp);
+    ra_free_temp(bits);
+}
+
 void clear_xmm_high64(IR2_OPND opnd)
 {
     lsassert(ir2_opnd_is_freg(&opnd));
@@ -1458,12 +1652,125 @@ void clear_xmm_high64(IR2_OPND opnd)
     }
 }
 
-void set_high128_xreg_to_zero(IR2_OPND opnd2) {
-    lsassert(ir2_opnd_is_freg( & opnd2));
-    if (option_enable_lasx) {
-        la_xvinsgr2vr_d(opnd2, zero_ir2_opnd, 2);
-        la_xvinsgr2vr_d(opnd2, zero_ir2_opnd, 3);
+static int mapped_ymm_index(IR2_OPND opnd)
+{
+    int reg = ir2_opnd_base_reg_num(&opnd);
+
+    if (reg >= XMM0_MAPS && reg <= XMM15_MAPS) {
+        return reg - XMM0_MAPS;
     }
+    return -1;
+}
+
+/* Instruction emitters do not update the translation-time pending mask. */
+static void emit_high128_clear(IR2_OPND opnd)
+{
+    IR2_OPND zero = ra_alloc_ftemp();
+
+    la_vxor_v(zero, zero, zero);
+    la_xvpermi_q(opnd, zero, XVPERMI_Q_4_0(0, 2));
+    ra_free_temp(zero);
+}
+
+void flush_pending_ymmh_zero(IR2_OPND opnd)
+{
+    int index;
+    uint16_t mask;
+
+    if (!option_enable_lasx) {
+        return;
+    }
+    index = mapped_ymm_index(opnd);
+    if (index < 0) {
+        return;
+    }
+    mask = UINT16_C(1) << index;
+    if (lsenv->tr_data->ymmh_zero_pending & mask) {
+        emit_high128_clear(opnd);
+        lsenv->tr_data->ymmh_zero_pending &= ~mask;
+    }
+}
+
+BorrowedXmm borrow_guest_xmm(int index)
+{
+    BorrowedXmm borrowed;
+    borrowed.saved = ra_alloc_ftemp();
+    borrowed.reg = ra_alloc_xmm(index);
+    /* A helper may save and later restore all 256 physical bits. */
+    flush_pending_ymmh_zero(borrowed.reg);
+    if (option_enable_lasx) {
+        la_xvor_v(borrowed.saved, borrowed.reg, borrowed.reg);
+    } else {
+        la_vor_v(borrowed.saved, borrowed.reg, borrowed.reg);
+    }
+    return borrowed;
+}
+
+void restore_guest_xmm(BorrowedXmm borrowed)
+{
+    if (option_enable_lasx) {
+        la_xvor_v(borrowed.reg, borrowed.saved, borrowed.saved);
+    } else {
+        la_vor_v(borrowed.reg, borrowed.saved, borrowed.saved);
+    }
+    ra_free_temp(borrowed.saved);
+}
+
+void cancel_pending_ymmh_zero(IR2_OPND opnd)
+{
+    int index;
+
+    if (!option_enable_lasx) {
+        return;
+    }
+    index = mapped_ymm_index(opnd);
+    if (index >= 0) {
+        lsenv->tr_data->ymmh_zero_pending &=
+            ~(UINT16_C(1) << index);
+    }
+}
+
+void emit_ymmh_zeros(void)
+{
+    uint16_t pending = lsenv->tr_data->ymmh_zero_pending;
+
+    /* Keep pending state for independently generated conditional exits. */
+    if (!option_enable_lasx || !pending) {
+        return;
+    }
+
+    IR2_OPND zero = ra_alloc_ftemp();
+    la_vxor_v(zero, zero, zero);
+    for (int index = 0; index < CPU_NB_REGS; ++index) {
+        IR2_OPND opnd;
+
+        if (!(pending & (UINT16_C(1) << index))) {
+            continue;
+        }
+        ir2_opnd_build(&opnd, IR2_OPND_FPR, reg_xmm_map[index]);
+        la_xvpermi_q(opnd, zero, XVPERMI_Q_4_0(0, 2));
+    }
+    ra_free_temp(zero);
+}
+
+void set_high128_xreg_to_zero(IR2_OPND opnd)
+{
+    int index;
+
+    lsassert(ir2_opnd_is_freg(&opnd));
+    if (!option_enable_lasx) {
+        return;
+    }
+
+    index = mapped_ymm_index(opnd);
+    /* The exported AOT PC map only carries the stack delta. */
+    if (index >= 0 && !in_pre_translate) {
+        lsenv->tr_data->ymmh_zero_pending |= UINT16_C(1) << index;
+        return;
+    }
+
+    /* Temporaries and pretranslated code need the physical zero immediately. */
+    emit_high128_clear(opnd);
 }
 
 static IR2_OPND get_ymm_high128_shadow_addr(int index)
