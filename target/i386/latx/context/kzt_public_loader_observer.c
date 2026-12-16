@@ -2075,6 +2075,7 @@ static kzt_public_loader_result_t kzt_public_loader_collect_tls_filtered(
     size_t *object_count)
 {
     size_t index;
+    int filter_seen = !link_map_filter;
 
     if (!observer || !observer->active || !reader ||
         !reader->read_memory || !objects || !object_capacity ||
@@ -2092,6 +2093,9 @@ static kzt_public_loader_result_t kzt_public_loader_collect_tls_filtered(
         if (link_map_filter &&
             observer->live_maps[index] != link_map_filter) {
             continue;
+        }
+        if (link_map_filter) {
+            filter_seen = 1;
         }
         if (kzt_public_loader_read(reader, observer->live_maps[index],
                                    &map, sizeof(map)) != 0) {
@@ -2146,6 +2150,9 @@ static kzt_public_loader_result_t kzt_public_loader_collect_tls_filtered(
         tls_object.load_generation =
             observer->live_map_generations[index];
         objects[(*object_count)++] = tls_object;
+    }
+    if (!filter_seen) {
+        return KZT_PUBLIC_LOADER_NOT_FOUND;
     }
     return KZT_PUBLIC_LOADER_OK;
 }
@@ -2260,6 +2267,7 @@ static kzt_public_loader_result_t kzt_public_loader_collect_tls_live(
     uintptr_t current;
     uintptr_t previous = 0;
     size_t count = 0;
+    int filter_seen = !link_map_filter;
 
     if (!observer || !observer->active || !observer->r_debug_addr ||
         !reader || !reader->read_memory || !objects || !object_capacity ||
@@ -2302,6 +2310,9 @@ static kzt_public_loader_result_t kzt_public_loader_collect_tls_live(
             return KZT_PUBLIC_LOADER_INVALID_STATE;
         }
         if (!link_map_filter || current == link_map_filter) {
+            if (link_map_filter) {
+                filter_seen = 1;
+            }
             object = (kzt_public_loader_object_t) {
                 .link_map_addr = current,
                 .load_bias = (uintptr_t)map.load_bias,
@@ -2362,7 +2373,7 @@ static kzt_public_loader_result_t kzt_public_loader_collect_tls_live(
         previous = current;
         current = (uintptr_t)map.next;
     }
-    if (link_map_filter && !*object_count) {
+    if (!filter_seen) {
         return KZT_PUBLIC_LOADER_NOT_FOUND;
     }
     if (kzt_public_loader_read(reader, observer->r_debug_addr,

@@ -59,6 +59,8 @@ typedef struct kzt_guest_tls_state {
     uintptr_t robust_prev_addr;
     intptr_t robust_futex_offset;
     int refreshing;
+    /* A filtered pre-RELRO lookup could not confirm its target object. */
+    int static_confirmation_pending;
     struct kzt_guest_tls_state *next;
 } kzt_guest_tls_state_t;
 
@@ -1619,6 +1621,8 @@ static int kzt_guest_tls_propagate_inventory(
             target->dtv[0].value = MAX(target->dtv[0].value,
                                         loader_generation);
             target->inventory_generation = generation;
+            g_atomic_int_set(
+                &target->static_confirmation_pending, 0);
             kzt_guest_tls_remember_inventory(
                 target, tls_objects, tls_object_count);
         }
@@ -2037,6 +2041,7 @@ static int kzt_guest_tls_refresh_internal(CPUX86State *env,
         goto out;
     }
     if (!commit_inventory) {
+        g_atomic_int_set(&state->static_confirmation_pending, 0);
         result = 0;
         goto out;
     }
@@ -2069,6 +2074,7 @@ static int kzt_guest_tls_refresh_internal(CPUX86State *env,
         kzt_guest_tls_remember_inventory(
             state, tls_objects, tls_object_count);
     }
+    g_atomic_int_set(&state->static_confirmation_pending, 0);
     result = 0;
 
 out:
@@ -2173,6 +2179,17 @@ int kzt_guest_tls_refresh_local(CPUX86State *env)
     return result;
 }
 
+int kzt_guest_tls_static_confirmation_pending(CPUX86State *env)
+{
+    kzt_guest_tls_state_t *state;
+
+    if (!env || !env->kzt_guest_tls_allocation) {
+        return 0;
+    }
+    state = env->kzt_guest_tls_allocation;
+    return g_atomic_int_get(&state->static_confirmation_pending) != 0;
+}
+
 int kzt_guest_tls_preinitialize_static(CPUX86State *env,
                                        uintptr_t link_map_addr)
 {
@@ -2235,6 +2252,9 @@ int kzt_guest_tls_preinitialize_static(CPUX86State *env,
 
     }
 out:
+    if (result == KZT_GUEST_TLS_REFRESH_BUSY) {
+        g_atomic_int_set(&state->static_confirmation_pending, 1);
+    }
     g_mutex_unlock(&kzt_guest_tls_states_lock);
     mmap_unlock();
     g_rec_mutex_unlock(&state->execution_lock);

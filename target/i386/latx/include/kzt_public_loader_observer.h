@@ -272,7 +272,11 @@ kzt_public_loader_result_t kzt_public_loader_materialize_tls_image(
     void *destination,
     size_t destination_size);
 
-/* Refresh a private observer copy and collect TLS without committing state. */
+/*
+ * Refresh a private observer copy and collect TLS without committing state.
+ * A filtered snapshot is OK when the requested link_map exists even if it has
+ * no TLS, and NOT_FOUND when that link_map is absent from the observed view.
+ */
 kzt_public_loader_result_t kzt_public_loader_snapshot_tls(
     const kzt_public_loader_observer_t *observer,
     uintptr_t dynamic_addr,

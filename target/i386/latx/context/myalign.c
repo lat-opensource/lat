@@ -3988,10 +3988,16 @@ static void kzt_dynamic_library_change_callback(CPUX86State *env)
         }
         int tls_result = kzt_guest_tls_refresh_local(env);
 
+        /*
+         * BUSY ends collection before any TLS image is changed. Take one
+         * fresh snapshot after the local refresh has released its locks.
+         * Never wait for loader progress in this callback.
+         */
         if (tls_result == KZT_GUEST_TLS_REFRESH_BUSY) {
-            return;
+            tls_result = kzt_guest_tls_refresh_local(env);
         }
-        if (tls_result == 0) {
+        if (tls_result == 0 &&
+            !kzt_guest_tls_static_confirmation_pending(env)) {
             return;
         }
         fprintf(stderr,
