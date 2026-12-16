@@ -323,6 +323,7 @@ test(
   args: [
     files('kzt/check_kzt_tls_preinit_deferral.py'),
     project_source_root / 'target/i386/latx/context/myalign.c',
+    project_source_root / 'target/i386/latx/context/kzt-guest-tls.c',
   ],
   suite: 'lat-pr-fast',
 )

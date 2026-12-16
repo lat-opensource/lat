@@ -1554,6 +1554,52 @@ static void test_tls_snapshot_does_not_consume_binding_visit(void)
     CHECK(log.objects[0].link_map_addr == MAP2_ADDR);
 }
 
+static void test_tls_snapshot_distinguishes_non_tls_and_absent_filter(void)
+{
+    fixture_t fixture;
+    visit_log_t log = { 0 };
+    kzt_public_loader_observer_t observer;
+    const kzt_public_loader_reader_t reader = {
+        .read_memory = fixture_read,
+        .opaque = &fixture,
+    };
+    kzt_public_loader_tls_object_t tls_objects[2];
+    size_t tls_count = 0;
+
+    memset(&fixture, 0, sizeof(fixture));
+    write_dynamic(&fixture, R_DEBUG_ADDR);
+    write_debug(&fixture, KZT_LOADER_DEBUG_CONSISTENT, MAP1_ADDR);
+    write_map(&fixture, MAP1_ADDR, 0, NAME1_ADDR, 0, 0, 0);
+    kzt_public_loader_observer_reset(&observer);
+    CHECK(kzt_public_loader_observer_activate(
+              &observer, DYNAMIC_ADDR, 16, &reader,
+              record_visit, &log) == KZT_PUBLIC_LOADER_OK);
+
+    CHECK(kzt_public_loader_snapshot_tls(
+              &observer, DYNAMIC_ADDR, 16, &reader, MAP1_ADDR,
+              tls_objects, 2, &tls_count) == KZT_PUBLIC_LOADER_OK);
+    CHECK(tls_count == 0);
+    CHECK(kzt_public_loader_snapshot_tls(
+              &observer, DYNAMIC_ADDR, 16, &reader, MAP2_ADDR,
+              tls_objects, 2, &tls_count) == KZT_PUBLIC_LOADER_NOT_FOUND);
+    CHECK(tls_count == 0);
+
+    write_debug(&fixture, KZT_LOADER_DEBUG_ADD, MAP1_ADDR);
+    CHECK(kzt_public_loader_snapshot_tls(
+              &observer, DYNAMIC_ADDR, 16, &reader, MAP1_ADDR,
+              tls_objects, 2, &tls_count) == KZT_PUBLIC_LOADER_OK);
+    CHECK(tls_count == 0);
+    CHECK(kzt_public_loader_snapshot_tls(
+              &observer, DYNAMIC_ADDR, 16, &reader, MAP2_ADDR,
+              tls_objects, 2, &tls_count) == KZT_PUBLIC_LOADER_NOT_FOUND);
+    CHECK(tls_count == 0);
+
+    fixture.reject_reads = 1;
+    CHECK(kzt_public_loader_snapshot_tls(
+              &observer, DYNAMIC_ADDR, 16, &reader, MAP1_ADDR,
+              tls_objects, 2, &tls_count) == KZT_PUBLIC_LOADER_READ_ERROR);
+}
+
 static void test_default_visible_tls_requires_unique_owner(void)
 {
     fixture_t fixture;
@@ -1722,6 +1768,7 @@ int main(void)
     test_tls_collection_uses_live_image_and_module_relocation();
     test_tls_snapshot_walks_beyond_observer_capacity();
     test_tls_snapshot_does_not_consume_binding_visit();
+    test_tls_snapshot_distinguishes_non_tls_and_absent_filter();
     test_default_visible_tls_requires_unique_owner();
     puts("kzt public loader observer tests: PASS");
     return 0;

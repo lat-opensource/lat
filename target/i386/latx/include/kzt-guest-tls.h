@@ -29,6 +29,7 @@ int kzt_guest_tls_initialize(CPUX86State *parent, CPUX86State *child);
 int kzt_guest_tls_refresh(CPUX86State *env);
 int kzt_guest_tls_refresh_if_needed(CPUX86State *env);
 int kzt_guest_tls_refresh_local(CPUX86State *env);
+int kzt_guest_tls_static_confirmation_pending(CPUX86State *env);
 void kzt_guest_tls_loader_tracking_enable(void);
 void kzt_guest_tls_loader_tracking_reset(void);
 void kzt_guest_tls_loader_event_begin(void);
@@ -100,6 +101,13 @@ static inline int kzt_guest_tls_refresh_if_needed(CPUX86State *env)
 }
 
 static inline int kzt_guest_tls_refresh_local(CPUX86State *env)
+{
+    (void)env;
+    return 0;
+}
+
+static inline int kzt_guest_tls_static_confirmation_pending(
+    CPUX86State *env)
 {
     (void)env;
     return 0;
