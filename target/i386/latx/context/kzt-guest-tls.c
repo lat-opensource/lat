@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include <dlfcn.h>
+#include <inttypes.h>
 #include <linux/futex.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -1640,6 +1641,7 @@ static void kzt_guest_tls_mark_rseq_unregistered(uintptr_t static_start,
                                                  size_t static_size)
 {
     static uintptr_t rseq_offset_addr;
+    intptr_t rseq_offset;
 
     if (!thread_pointer) {
         return;
@@ -1652,11 +1654,21 @@ static void kzt_guest_tls_mark_rseq_unregistered(uintptr_t static_start,
         }
     }
     if (!rseq_offset_addr) {
+        fprintf(stderr,
+                "KZT Guest TLS could not resolve Guest __rseq_offset; "
+                "new thread rseq state was not marked unregistered\n");
         return;
     }
-    (void)kzt_guest_tls_rseq_mark_unregistered(
+    rseq_offset = *(const intptr_t *)rseq_offset_addr;
+    if (kzt_guest_tls_rseq_mark_unregistered(
         static_start, thread_pointer, static_size,
-        *(const intptr_t *)rseq_offset_addr);
+        rseq_offset) != 0) {
+        fprintf(stderr,
+                "KZT Guest TLS rejected Guest rseq layout for new thread: "
+                "offset=%" PRIdPTR " static_start=%#" PRIxPTR
+                " thread_pointer=%#" PRIxPTR " static_size=%zu\n",
+                rseq_offset, static_start, thread_pointer, static_size);
+    }
 }
 
 static int kzt_guest_tls_clone_static(CPUX86State *parent,

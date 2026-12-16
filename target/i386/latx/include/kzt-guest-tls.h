@@ -39,18 +39,30 @@ static inline int kzt_guest_tls_rseq_mark_unregistered(
     uintptr_t static_start, uintptr_t thread_pointer, size_t static_size,
     intptr_t rseq_offset)
 {
+    uintptr_t distance;
     uintptr_t rseq_area;
+    uintptr_t cpu_id_addr;
 
-    if (!thread_pointer || rseq_offset > -((intptr_t)sizeof(uint32_t)) ||
-        (size_t)-rseq_offset > static_size) {
+    if (!static_start || !thread_pointer || !static_size ||
+        rseq_offset >= 0 ||
+        static_size > UINTPTR_MAX - static_start ||
+        thread_pointer < static_start ||
+        thread_pointer - static_start > static_size) {
         return -1;
     }
-    rseq_area = thread_pointer + rseq_offset;
-    if (rseq_area < static_start ||
-        rseq_area + KZT_GUEST_RSEQ_CPU_ID_OFFSET > thread_pointer) {
+    distance = (uintptr_t)0 - (uintptr_t)rseq_offset;
+    if (distance < KZT_GUEST_RSEQ_CPU_ID_OFFSET ||
+        distance > static_size ||
+        distance > thread_pointer - static_start) {
         return -1;
     }
-    *(uint32_t *)(rseq_area + sizeof(uint32_t)) =
+    rseq_area = thread_pointer - distance;
+    cpu_id_addr = rseq_area + sizeof(uint32_t);
+    if (cpu_id_addr > thread_pointer ||
+        cpu_id_addr % __alignof__(uint32_t) != 0) {
+        return -1;
+    }
+    *(uint32_t *)(void *)cpu_id_addr =
         KZT_GUEST_RSEQ_CPU_ID_REGISTRATION_FAILED;
     return 0;
 }
