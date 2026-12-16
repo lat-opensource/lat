@@ -182,11 +182,6 @@ static khint_t find_gl_wrapper(kh_symbolmap_t* wrappers, const char* rname)
 
 EXPORT void* my_glXGetProcAddress(void* name)
 {
-    /*
-     * old code
-    const char* rname = (const char*)name;
-    return getGLProcAddress(my_lib->priv.w.priv, rname);
-    */
     khint_t k;
     abi_ulong guest_name = (abi_ulong)(uintptr_t)name;
     const char* rname = lock_user_string(guest_name);
@@ -198,13 +193,11 @@ EXPORT void* my_glXGetProcAddress(void* name)
     printf_dlsym(LOG_DEBUG, "Calling glXGetProcAddress(\"%s\") => ", rname);
     if(!my_context->glwrappers)
         fillGLProcWrapper();
-    // check if glxprocaddress is filled, and search for lib and fill it if needed
-    // get proc adress using actual glXGetProcAddress
     k = kh_get(symbolmap, my_context->glmymap, rname);
     int is_my = (k==kh_end(my_context->glmymap))?0:1;
-    void* native_symbol = NULL;
-    if (my_context->glxprocaddress)
-        native_symbol = my_context->glxprocaddress(rname);
+    /* EGL may have installed its own resolver in the shared context. */
+    void* native_symbol = my->glXGetProcAddress
+        ? my->glXGetProcAddress((void*)rname) : NULL;
     if(latx_wine && !native_symbol)
         native_symbol = dlsym(my_context->box64lib, rname);
     void* symbol = native_symbol;
@@ -481,12 +474,9 @@ EXPORT void my_glDebugMessageCallbackAMD(void* prod, void* param)
 
 EXPORT int my_glXSwapIntervalMESA(int interval)
 {
-    static iFi_t SwapIntervalMESA = NULL;
-    static int init = 1;
-    if(init) {
-        SwapIntervalMESA = my_context->glxprocaddress("glXSwapIntervalMESA");
-        init = 0;
-    }
+    iFi_t SwapIntervalMESA = my->glXSwapIntervalMESA;
+    if(!SwapIntervalMESA && my->glXGetProcAddress)
+        SwapIntervalMESA = (iFi_t)my->glXGetProcAddress((void*)"glXSwapIntervalMESA");
     if(!SwapIntervalMESA)
         return 0;
     return SwapIntervalMESA(interval);
@@ -555,12 +545,14 @@ EXPORT void* my_glGetVkProcAddrNV(void* name)
 
 #define PRE_INIT if(libGL) {lib->priv.w.lib = dlopen(libGL, RTLD_LAZY | RTLD_GLOBAL); lib->path = strdup(libGL);} else
 #define CUSTOM_INIT \
-    my_lib = lib;   \
     getMy(lib);   \
-    lib->priv.w.priv = dlsym(lib->priv.w.lib, "glXGetProcAddress"); \
+    lib->priv.w.priv = my->glXGetProcAddress; \
     setNeededLibs(lib, 2, "libGLX.so.0", "libX11.so.6"); \
     if (!box64->glxprocaddress) \
-        box64->glxprocaddress = lib->priv.w.priv;
+        box64->glxprocaddress = lib->priv.w.priv; \
+    /* Keep the ARB fallback local to libGL. */ \
+    if (!my->glXGetProcAddress) \
+        my->glXGetProcAddress = my->glXGetProcAddressARB;
 
 #define CUSTOM_FINI \
     freeMy();
