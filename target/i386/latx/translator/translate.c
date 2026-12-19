@@ -703,6 +703,22 @@ static void switch_ymmh(bool split)
         tb->ymmh_guard = 0;
     }
     if (t->ymmh_zero_pending) {
+        /* No old upper half survives a full deferred clear. SSE can keep
+         * the zeros pending; wide host operations need them immediately. */
+        if (unlikely(t->ymmh_zero_pending == (1u << CPU_NB_REGS) - 1) &&
+            t->ymmh_mode != YMMH_UNKNOWN) {
+            t->ymmh_mode = mode;
+            t->ymmh_synced = 0;
+            if (split) {
+                la_addi_d(t0_ir2_opnd, zero_ir2_opnd, 1);
+            } else {
+                emit_ymmh_zeros();
+                t->ymmh_zero_pending = 0;
+            }
+            la_st_b(split ? t0_ir2_opnd : zero_ir2_opnd, env_ir2_opnd,
+                    offsetof(CPUX86State, ymmh_in_env));
+            return;
+        }
         emit_ymmh_zeros();
         t->ymmh_zero_pending = 0;
     }

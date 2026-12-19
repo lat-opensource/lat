@@ -280,6 +280,24 @@ retry_loop:
     jne retry_entry
     cmp dword [faults], 6
     jne fail
+    ; Switching to SSE after VZEROUPPER must expose zeros on a fault,
+    ; including the high half of an unrelated register.
+    call protect
+    lea rax, [clear_fault]
+    mov [expected_pc], rax
+    vmovdqu ymm15, [vector]
+    vpand ymm1, ymm15, ymm15
+    vzeroupper
+clear_fault:
+    movdqu xmm1, [rbx + r14]
+    cmp dword [faults], 7
+    jne fail
+    vmovdqu xmm2, [vector]
+    vpxor ymm1, ymm1, ymm2
+    vpxor ymm15, ymm15, ymm2
+    vpor ymm1, ymm1, ymm15
+    vptest ymm1, ymm1
+    jnz fail
     xor edi, edi
     jmp exit
 protect:

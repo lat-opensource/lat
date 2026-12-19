@@ -90,6 +90,32 @@ _start:
     vzeroupper
     ret
 .after_clear:
+    ; A full pending clear can change owner without copying stale lanes.
+%if __BITS__ = 64
+%define LAST_YMM 15
+%else
+%define LAST_YMM 7
+%endif
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm%+LAST_YMM, [other]
+    vpand ymm0, ymm0, ymm0
+    vzeroupper
+    pxor xmm2, xmm2
+    CHECK 0, initial, 1
+    CHECK LAST_YMM, other, 1
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm%+LAST_YMM, [other]
+    pxor xmm2, xmm2
+    vzeroupper
+    vpand ymm0, ymm0, ymm0
+    CHECK 0, initial, 1
+    CHECK LAST_YMM, other, 1
+    pxor xmm2, xmm2
+    vzeroupper
+    vmovdqu ymm%+LAST_YMM, [other]
+    vpand ymm0, ymm0, ymm0
+    CHECK LAST_YMM, other, 0, other
+%undef LAST_YMM
 %if __BITS__ = 64
     ; Indexed, unaligned load and store must touch exactly 16 bytes.
     vmovdqu ymm0, [initial]
