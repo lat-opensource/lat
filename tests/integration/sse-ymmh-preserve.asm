@@ -167,6 +167,14 @@ _start:
 .check_moves:
     CHECK 0, mov_low, 0
     CHECK 1, scalar, 0, other
+    vmovdqu ymm1, [other]
+    vpand ymm1, ymm1, ymm1
+    mov ecx, 64
+.movss_loop:
+    movss xmm1, [scalar]
+    dec ecx
+    jnz .movss_loop
+    CHECK 1, scalar, 0, other
     ; The first compare enters from AVX; later iterations stay in SSE.
     vmovdqu ymm0, [initial]
     vpand ymm0, ymm0, ymm0

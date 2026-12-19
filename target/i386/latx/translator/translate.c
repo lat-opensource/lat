@@ -765,7 +765,7 @@ static void sync_split_reg(int index, bool write)
     }
 }
 
-static int vector_mode(IR1_INST *ir1)
+static int vector_mode(IR1_INST *ir1, TranslationBlock *entry_tb)
 {
     int opcode = ir1->info->x86.opcode[0];
     switch (ir1_opcode(ir1)) {
@@ -809,7 +809,14 @@ static int vector_mode(IR1_INST *ir1)
         }
         break;
     case dt_X86_INS_MOVSS:
-        /* The load can merge its result without switching modes. */
+        /* A self-loop can skip the guard on each back edge instead of
+         * merging the high half on every scalar load. */
+        if (entry_tb && ir1_opnd_is_mem(ir1_get_opnd(ir1, 1))) {
+            IR1_INST *last = tb_ir1_inst(entry_tb, entry_tb->icount - 1);
+            if (ir1_is_branch(last) && ir1_target_addr(last) == entry_tb->pc) {
+                return YMMH_EITHER;
+            }
+        }
         return YMMH_UNKNOWN;
     case dt_X86_INS_COMISD:
     case dt_X86_INS_COMISS:
@@ -2116,7 +2123,7 @@ bool ir1_translate(IR1_INST *ir1, bool check_ymmh)
 
         /* Materialize only YMM registers that this instruction reads. */
         if (check_ymmh) {
-            int mode = vector_mode(ir1);
+            int mode = vector_mode(ir1, NULL);
             if (mode == YMMH_EITHER) {
                 mode = lsenv->tr_data->ymmh_mode == YMMH_HOST ?
                        YMMH_HOST : YMMH_ENV;
@@ -2617,7 +2624,7 @@ int tr_ir2_generate(struct TranslationBlock *tb)
         !lsenv->tr_data->first_ir2) {
         int entry_mode = YMMH_UNKNOWN;
         for (int j = 0; j < ir1_nr; ++j) {
-            int mode = vector_mode(pir1 + j);
+            int mode = vector_mode(pir1 + j, tb);
             ymmh_checked = j + 1;
             if (mode == YMMH_EITHER) {
                 entry_mode = YMMH_ENV;
