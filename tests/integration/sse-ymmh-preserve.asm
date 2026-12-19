@@ -54,6 +54,109 @@ _start:
     vmovdqu ymm7, [initial]
     movsd xmm7, [other]
     CHECK 7, low_pair, 0
+    mov eax, 0x5a
+    vmovd xmm0, eax
+    jmp .broadcast
+.broadcast:
+    vpbroadcastb ymm0, xmm0
+    jmp .store_broadcast
+.store_broadcast:
+    CHECK 0, broadcast_bytes, 0, broadcast_bytes
+    vzeroupper
+    CHECK 0, broadcast_bytes, 1
+    ; Enter the same returning SSE block with each upper-half owner.
+    vmovdqu ymm0, [initial]
+    vpand ymm0, ymm0, ymm0
+    call .clear_low
+    CHECK 0, zero_xmm, 0, initial
+    vmovdqu ymm0, [other]
+    pxor xmm1, xmm1
+    call .clear_low
+    CHECK 0, zero_xmm, 0, other
+    ; The same standalone clear can enter with either upper-half owner.
+    vmovdqu ymm0, [initial]
+    vpand ymm0, ymm0, ymm0
+    call .standalone_clear
+    CHECK 0, initial, 1
+    vmovdqu ymm0, [other]
+    pxor xmm1, xmm1
+    call .standalone_clear
+    CHECK 0, other, 1
+    jmp .after_clear
+.clear_low:
+    pxor xmm0, xmm0
+    ret
+.standalone_clear:
+    vzeroupper
+    ret
+.after_clear:
+    ; A full load synchronizes both copies, but a VEX.128 write invalidates it.
+    vmovdqu ymm2, [initial]
+    vmovdqu ymm3, [other]
+    vmovdqu [actual], ymm3
+    vmovdqu [copy_result], ymm2
+    vmovdqu xmm2, [other]
+    vmovdqu [actual], ymm2
+    cmp dword [actual + 16], 0
+    jne fail_high
+    cmp dword [copy_result + 28], 0x76543210
+    jne fail_high
+    jmp .check_synced
+.check_synced:
+    CHECK 3, other, 0, other
+    CHECK 2, other, 1
+    vmovdqu ymm2, [initial]
+    pxor xmm2, xmm2
+    vextracti128 [copy_result], ymm2, 1
+    vextractf128 xmm2, ymm2, 1
+    vextracti128 xmm3, ymm2, 1
+    CHECK 2, initial+16, 1
+    CHECK 3, zero_xmm, 1
+    vmovdqu xmm4, [copy_result]
+    CHECK 4, initial+16, 1
+    ; Only the low halves match. Verify both the saved and live copies.
+    vmovdqu ymm2, [initial]
+    vmovdqu xmm3, [initial]
+    vpcmpeqb ymm2, ymm2, ymm3
+    vpmovmskb eax, ymm2
+    cmp eax, 0xffff
+    jne fail_high
+    ; Compare a saved YMM operand across a block boundary.
+    vpcmpeqw ymm4, ymm2, [low_ones]
+    vpcmpeqd ymm5, ymm4, [low_ones]
+    vpcmpeqq ymm6, ymm5, [low_ones]
+    vpor ymm5, ymm5, ymm6
+    vpmovmskb eax, ymm5
+    cmp eax, -1
+    jne fail_high
+    CHECK 5, low_ones, 0, all_ones
+    vpcmpeqb ymm2, ymm2, [low_ones]
+    jmp .check_overlap
+.check_overlap:
+    CHECK 2, all_ones, 0, all_ones
+%if __BITS__ = 64
+    ; Restoring the last register must not undo a later legacy low write.
+    vmovdqu ymm15, [initial]
+    movdqu xmm15, [other]
+    jmp .check_last
+.check_last:
+    CHECK 15, other, 0, initial
+    call .standalone_clear
+    call .standalone_clear
+    CHECK 15, other, 1
+    vmovdqu ymm15, [initial]
+    pxor xmm0, xmm0
+    call .standalone_clear
+    CHECK 15, initial, 1
+    vmovdqu ymm8, [other]
+    vpand ymm8, ymm8, ymm8
+    jmp .check_bank
+.check_bank:
+    pxor xmm0, xmm0
+    CHECK 8, other, 0, other
+    call .standalone_clear
+    CHECK 8, other, 1
+%endif
     vmovdqu ymm0, [initial]
     vmovdqu ymm1, [other]
     jmp .scalar_moves
@@ -66,6 +169,7 @@ _start:
     CHECK 1, scalar, 0, other
     ; The first compare enters from AVX; later iterations stay in SSE.
     vmovdqu ymm0, [initial]
+    vpand ymm0, ymm0, ymm0
     mov ecx, 64
 .compare_loop:
     pxor xmm0, xmm0
@@ -106,6 +210,7 @@ _start:
     CHECK 0, zero_xmm, 0
     ; An x87 helper must preserve a live AVX upper half.
     vmovdqu ymm0, [initial]
+    vpand ymm0, ymm0, ymm0
     fldz
     fsin
     fstp st0
@@ -544,6 +649,7 @@ fault_handler:
 fault_return:
     mov eax, 15                 ; rt_sigreturn
     syscall
+    jmp fail                    ; rt_sigreturn must not fall through
 section .rodata align=8
 fault_action: dq fault_handler, 0x04000004, fault_return, 0
 %endif
@@ -551,6 +657,9 @@ section .rodata align=32
 align 32
 initial: dd 1, 2, 3, 4, 0x12345678, 0x89abcdef, 0xfedcba98, 0x76543210
 zero_xmm: dd 0, 0, 0, 0
+low_ones: dq -1, -1, 0, 0
+all_ones: dq -1, -1, -1, -1
+broadcast_bytes: times 32 db 0x5a
 other: dd 5, 6, 7, 8, 0x0badcafe, 0, 0, 0
 scalar: dd 0x40000000, 0, 0, 0
 six: dd 6.0, 0, 0, 0
@@ -610,5 +719,6 @@ aes_zero: times 16 db 0x63
 letters: times 16 db 'a'
 
 section .bss align=32
+copy_result: resb 32
 actual: resb 32
 section .note.GNU-stack noalloc noexec nowrite progbits

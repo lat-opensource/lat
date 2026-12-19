@@ -1626,17 +1626,24 @@ static void emit_high128_clear(IR2_OPND opnd)
 
 static void clear_env_ymmh(uint16_t pending)
 {
-    IR2_OPND base = ra_alloc_itemp();
+    int last = 31 - clz32(pending);
+    int bias = lsenv_offset_of_xmm(lsenv, last) + 16 > 0x7ff ? 0x7f0 : 0;
+    IR2_OPND base = env_ir2_opnd;
     IR2_OPND zero = ra_alloc_ftemp();
-    la_addi_d(base, env_ir2_opnd, 0x7f0);
+    if (bias) {
+        base = ra_alloc_itemp();
+        la_addi_d(base, env_ir2_opnd, bias);
+    }
     la_vxor_v(zero, zero, zero);
     while (pending) {
         int i = ctz32(pending);
-        la_vst(zero, base, lsenv_offset_of_xmm(lsenv, i) + 16 - 0x7f0);
+        la_vst(zero, base, lsenv_offset_of_xmm(lsenv, i) + 16 - bias);
         pending &= pending - 1;
     }
     ra_free_temp(zero);
-    ra_free_temp(base);
+    if (bias) {
+        ra_free_temp(base);
+    }
 }
 
 void flush_pending_ymmh_zero(IR2_OPND opnd)

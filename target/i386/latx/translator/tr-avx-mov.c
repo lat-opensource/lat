@@ -69,11 +69,9 @@ bool translate_vmovaps(IR1_INST * pir1) {
     IR1_OPND * dest = ir1_get_opnd(pir1, 0);
     IR1_OPND * src = ir1_get_opnd(pir1, 1);
     if (ir1_opnd_is_ymm(dest) && ir1_opnd_is_mem(src)) {
-        load_freg256_from_ir1_mem(ra_alloc_xmm(ir1_opnd_base_reg_num(dest)),
-            src);
+        load_freg256_from_ir1_mem(ra_alloc_xmm(ir1_opnd_base_reg_num(dest)), src);
     } else if (ir1_opnd_is_mem(dest) && ir1_opnd_is_ymm(src)) {
-        store_freg256_to_ir1_mem(ra_alloc_xmm(ir1_opnd_base_reg_num(src)),
-            dest);
+        store_freg256_to_ir1_mem(ra_alloc_xmm(ir1_opnd_base_reg_num(src)), dest);
     } else if (ir1_opnd_is_ymm(dest) && ir1_opnd_is_ymm(src)) {
         if (!ir1_opnd_is_same_reg(dest, src))
             la_xvori_b(ra_alloc_xmm(ir1_opnd_base_reg_num(dest)),
