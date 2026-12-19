@@ -841,9 +841,17 @@ static int vector_mode(IR1_INST *ir1, TranslationBlock *entry_tb)
         case dt_X86_INS_VCOMISS:
         case dt_X86_INS_VUCOMISD:
         case dt_X86_INS_VUCOMISS:
+        case dt_X86_INS_VCVTSD2SI:
+        case dt_X86_INS_VCVTSS2SI:
+        case dt_X86_INS_VCVTTSD2SI:
+        case dt_X86_INS_VCVTTSS2SI:
         case dt_X86_INS_VZEROUPPER:
             return YMMH_UNKNOWN;
         case dt_X86_INS_VPBROADCASTB:
+        case dt_X86_INS_VCVTSI2SD:
+        case dt_X86_INS_VCVTSI2SS:
+        case dt_X86_INS_VCVTSD2SS:
+        case dt_X86_INS_VCVTSS2SD:
         case dt_X86_INS_VEXTRACTF128:
         case dt_X86_INS_VEXTRACTI128:
             return YMMH_EITHER;
@@ -885,6 +893,10 @@ static int vector_mode(IR1_INST *ir1, TranslationBlock *entry_tb)
         case dt_X86_INS_VMULPD ... dt_X86_INS_VMULSS:
         case dt_X86_INS_VSQRTPD ... dt_X86_INS_VSQRTSS:
         case dt_X86_INS_VSUBPD ... dt_X86_INS_VSUBSS:
+        case dt_X86_INS_VUNPCKHPD:
+        case dt_X86_INS_VUNPCKHPS:
+        case dt_X86_INS_VUNPCKLPD:
+        case dt_X86_INS_VUNPCKLPS:
         case dt_X86_INS_VMOVAPS:
         case dt_X86_INS_VMOVUPS:
         case dt_X86_INS_VMOVAPD:
@@ -2094,6 +2106,12 @@ static void reset_aes_table_cache_for_non_aes(IR1_INST *ir1)
 bool ir1_translate(IR1_INST *ir1, bool check_ymmh)
 {
     bool split_read = false;
+    /* Legacy instructions have no YMM operands or vector indices. Keep
+     * VEX, EVEX and XOP on the full operand path. */
+    unsigned int prefix = ir1->info->x86.opcode[0];
+    bool check_wide = option_enable_lasx &&
+                      (prefix == 0xc4 || prefix == 0xc5 ||
+                       prefix == 0x62 || prefix == 0x8f);
     /* Pattern translators also overwrite the cached table's temporary GPR. */
     reset_aes_table_cache_for_non_aes(ir1);
 
@@ -2118,20 +2136,21 @@ bool ir1_translate(IR1_INST *ir1, bool check_ymmh)
         lsenv->tr_data->ymmh_zero_pending = 0;
     }
 
-    if (option_enable_lasx && !instptn_skips_instruction) {
-        int opnd_num = ir1_get_opnd_num(ir1);
-
-        /* Materialize only YMM registers that this instruction reads. */
-        if (check_ymmh) {
-            int mode = vector_mode(ir1, NULL);
-            if (mode == YMMH_EITHER) {
-                mode = lsenv->tr_data->ymmh_mode == YMMH_HOST ?
-                       YMMH_HOST : YMMH_ENV;
-            }
-            if (mode != YMMH_UNKNOWN) {
-                switch_ymmh(mode == YMMH_ENV);
-            }
+    /* Legacy SSE can require ENV, but never a switch back to HOST. */
+    if (option_enable_lasx && !instptn_skips_instruction && check_ymmh &&
+        (check_wide || lsenv->tr_data->ymmh_mode != YMMH_ENV)) {
+        int mode = vector_mode(ir1, NULL);
+        if (mode == YMMH_EITHER) {
+            mode = lsenv->tr_data->ymmh_mode == YMMH_HOST ?
+                   YMMH_HOST : YMMH_ENV;
         }
+        if (mode != YMMH_UNKNOWN) {
+            switch_ymmh(mode == YMMH_ENV);
+        }
+    }
+    if (check_wide && !instptn_skips_instruction) {
+        int opnd_num = ir1_get_opnd_num(ir1);
+        /* Materialize only YMM registers that this instruction reads. */
         for (int i = 1; i < opnd_num; ++i) {
             IR1_OPND *opnd = ir1_get_opnd(ir1, i);
 
@@ -2252,7 +2271,7 @@ bool ir1_translate(IR1_INST *ir1, bool check_ymmh)
      * were materialized before translation; a narrowing instruction may now
      * have created a new clear for an XMM destination aliasing that source.
      */
-    if (option_enable_lasx && ir1_get_opnd_num(ir1) > 0 &&
+    if (check_wide && ir1_get_opnd_num(ir1) > 0 &&
         ir1_opnd_is_ymm(ir1_get_opnd(ir1, 0))) {
         int index = ir1_opnd_base_reg_num(ir1_get_opnd(ir1, 0));
         if (lsenv->tr_data->ymmh_mode == YMMH_ENV) {

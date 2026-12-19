@@ -134,6 +134,59 @@ _start:
     jmp .check_overlap
 .check_overlap:
     CHECK 2, all_ones, 0, all_ones
+    vmovdqu ymm3, [low_ones]
+    pxor xmm2, xmm2
+    vpandn ymm2, ymm3, ymm2
+    vpmovmskb eax, ymm2
+    cmp eax, 0xffff0000
+    jne fail_high
+    CHECK 2, zero_xmm, 0, all_ones
+    CHECK 3, low_ones, 1
+    vmovdqu ymm2, [initial]
+    vmovdqu ymm3, [other]
+    vunpckhpd xmm2, xmm2, xmm3
+    CHECK 2, unpack_hd, 1
+    vmovdqu ymm2, [initial]
+    vunpcklpd xmm2, xmm2, [other]
+    CHECK 2, unpack_ld, 1
+    vmovdqu ymm2, [initial]
+    vunpckhps xmm2, xmm2, xmm3
+    CHECK 2, unpack_hs, 1
+    vmovdqu ymm2, [initial]
+    vunpcklps xmm2, xmm2, [other]
+    CHECK 2, unpack_ls, 1
+    CHECK 3, other, 0, other
+    vmovdqu ymm2, [convert_s]
+    vmovdqu ymm3, [convert_d]
+    jmp .convert_to_int
+.convert_to_int:
+    vcvtss2si eax, xmm2
+    vcvttss2si ecx, xmm2
+    vcvtsd2si edx, xmm3
+    vcvttsd2si esi, xmm3
+    cmp eax, 3
+    jne fail
+    cmp ecx, 2
+    jne fail
+    cmp edx, -3
+    jne fail
+    cmp esi, -2
+    jne fail
+    CHECK 2, convert_s, 0, convert_s
+    CHECK 3, convert_d, 0, convert_d
+    mov edx, 3
+    vmovdqu ymm2, [initial]
+    vcvtsi2sd xmm2, xmm2, edx
+    CHECK 2, int_to_d, 1
+    vmovdqu ymm3, [other]
+    vcvtsi2ss xmm3, xmm2, edx
+    CHECK 3, int_to_s, 1
+    vmovdqu ymm4, [initial]
+    vcvtss2sd xmm4, xmm4, xmm3
+    CHECK 4, int_to_d, 1
+    vmovdqu ymm5, [other]
+    vcvtsd2ss xmm5, xmm2, xmm4
+    CHECK 5, int_to_s, 1
 %if __BITS__ = 64
     ; Restoring the last register must not undo a later legacy low write.
     vmovdqu ymm15, [initial]
@@ -666,6 +719,14 @@ align 32
 initial: dd 1, 2, 3, 4, 0x12345678, 0x89abcdef, 0xfedcba98, 0x76543210
 zero_xmm: dd 0, 0, 0, 0
 low_ones: dq -1, -1, 0, 0
+unpack_hd: dd 3, 4, 7, 8
+unpack_ld: dd 1, 2, 5, 6
+unpack_hs: dd 3, 7, 4, 8
+unpack_ls: dd 1, 5, 2, 6
+convert_s: dd 2.75, 2, 3, 4, 5, 6, 7, 8
+convert_d: dq -2.75, 2, 3, 4
+int_to_d: dd 0, 0x40080000, 3, 4
+int_to_s: dd 3.0, 0x40080000, 3, 4
 all_ones: dq -1, -1, -1, -1
 broadcast_bytes: times 32 db 0x5a
 other: dd 5, 6, 7, 8, 0x0badcafe, 0, 0, 0
