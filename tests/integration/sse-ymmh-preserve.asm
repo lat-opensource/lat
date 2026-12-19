@@ -90,6 +90,18 @@ _start:
     vzeroupper
     ret
 .after_clear:
+    ; MMX mode changes must not overwrite the adjacent YMM owner or
+    ; switch address. Cross both ownership boundaries after EMMS.
+    vmovdqu ymm0, [initial]
+    pxor xmm0, xmm0
+    movq mm2, [other]
+    emms
+    vpand ymm0, ymm0, ymm0
+    CHECK 0, zero_xmm, 0, initial
+    movq mm2, [other]
+    emms
+    pxor xmm0, xmm0
+    CHECK 0, zero_xmm, 0, initial
     ; A full pending clear can change owner without copying stale lanes.
 %if __BITS__ = 64
 %define LAST_YMM 15
