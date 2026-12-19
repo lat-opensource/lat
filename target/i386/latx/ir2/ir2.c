@@ -560,7 +560,7 @@ bool la_ir2_opcode_is_load(IR2_OPCODE opcode)
     if (opcode == LISA_FLD_S || opcode == LISA_FLD_D) {
         return true;
     }
-    if (opcode == LISA_VLD || opcode == LISA_XVLD){
+    if (opcode == LISA_VLD || opcode == LISA_XVLD || opcode == LISA_VLDX) {
         return true;
     }
     if (opcode >= LISA_LDL_W && opcode <= LISA_LDR_D){
@@ -595,7 +595,7 @@ bool la_ir2_opcode_is_store(IR2_OPCODE opcode)
     if (opcode == LISA_FST_S || opcode == LISA_FST_D) {
         return true;
     }
-    if (opcode == LISA_XVST || opcode == LISA_VST){
+    if (opcode == LISA_XVST || opcode == LISA_VST || opcode == LISA_VSTX) {
         return true;
     }
     if (opcode >= LISA_STX_B && opcode <= LISA_STX_D) {

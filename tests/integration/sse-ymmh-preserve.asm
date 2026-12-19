@@ -90,6 +90,49 @@ _start:
     vzeroupper
     ret
 .after_clear:
+%if __BITS__ = 64
+    ; Indexed, unaligned load and store must touch exactly 16 bytes.
+    vmovdqu ymm0, [initial]
+    lea rsi, [other - 3]
+    mov ecx, 3
+    movupd xmm0, [rsi + rcx]
+    lea rdi, [copy_result]
+    vmovdqu [copy_result], ymm0
+    movups [rdi + rcx], xmm0
+    movdqu xmm1, [copy_result + 3]
+    pcmpeqb xmm1, [other]
+    pmovmskb eax, xmm1
+    cmp eax, 0xffff
+    jne fail
+    mov al, [other + 2]
+    cmp al, [copy_result + 2]
+    jne fail
+    mov al, [initial + 19]
+    cmp al, [copy_result + 19]
+    jne fail
+    CHECK 0, other, 0, initial
+    ; Scalar indexed accesses must not widen stores or clobber YMMH.
+    lea rsi, [scalar - 3]
+    movss xmm0, [rsi + rcx]
+    mov dword [copy_result + 7], -1
+    movss [rdi + rcx], xmm0
+    mov eax, [scalar]
+    cmp eax, [copy_result + 3]
+    jne fail
+    cmp dword [copy_result + 7], -1
+    jne fail
+    CHECK 0, scalar, 0, initial
+    lea rsi, [other - 3]
+    movsd xmm0, [rsi + rcx]
+    mov dword [copy_result + 11], -1
+    movsd [rdi + rcx], xmm0
+    mov rax, [other]
+    cmp rax, [copy_result + 3]
+    jne fail
+    cmp dword [copy_result + 11], -1
+    jne fail
+    CHECK 0, low_pair, 0, initial
+%endif
     ; A full load synchronizes both copies, but a VEX.128 write invalidates it.
     vmovdqu ymm2, [initial]
     vmovdqu ymm3, [other]

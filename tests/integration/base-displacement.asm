@@ -12,6 +12,24 @@ global _start
     mov rax, [rbx + %1]
     cmp rax, [data]
     jne fail
+    ; Scaled index, including a destination that aliases the index.
+    lea rsi, [rbx - 24]
+    mov ecx, 3
+    mov rcx, [rsi + rcx*8 + %1]
+    cmp rcx, [data]
+    jne fail
+    mov ecx, 6
+    movdqu xmm0, [vector]
+    movdqu [rsi + rcx*4 + %1], xmm0
+    movdqu xmm1, [data]
+    pxor xmm1, xmm0
+    ptest xmm1, xmm1
+    jnz fail
+    mov ecx, 12
+    movsd xmm1, [rsi + rcx*2 + %1]
+    movq rax, xmm1
+    cmp rax, [vector]
+    jne fail
     mov rax, 0x8877665544332211
     mov [rbx + %1], rax
     cmp [data], rax
@@ -137,7 +155,7 @@ _start:
     cmp ax, [one + 8]
     jne fail
 
-    ; Address-size, index and segment fallbacks must still include every term.
+    ; Address-size and segment fallbacks must still include every term.
     lea rbx, [data]
     sub rbx, 29904
     mov rax, [ebx + 29904]
@@ -205,6 +223,37 @@ fault_store:
     vmovdqu ymm2, [rbx - 29904]
     vpxor ymm2, ymm2, ymm0
     vptest ymm2, ymm2
+    jnz fail
+
+    ; Retry indexed SSE accesses straddling the page, preserving YMMH.
+    lea rbx, [r13 - 24]
+    mov r14d, 16
+    movdqu [r13 - 8], xmm0
+    call protect
+    vmovdqu ymm1, [vector]
+    pxor xmm1, xmm1
+    lea rax, [indexed_load]
+    mov [expected_pc], rax
+indexed_load:
+    movdqu xmm1, [rbx + r14]
+    vpxor ymm2, ymm1, ymm0
+    vptest ymm2, ymm2
+    jnz fail
+    mov qword [r13 - 8], 0
+    mov qword [r13], 0
+    call protect
+    lea rax, [indexed_store]
+    mov [expected_pc], rax
+indexed_store:
+    movdqu [rbx + r14], xmm1
+    cmp dword [faults], 4
+    jne fail
+    vpxor ymm2, ymm1, ymm0
+    vptest ymm2, ymm2
+    jnz fail
+    movdqu xmm2, [r13 - 8]
+    pxor xmm2, xmm0
+    ptest xmm2, xmm2
     jnz fail
     xor edi, edi
     jmp exit
