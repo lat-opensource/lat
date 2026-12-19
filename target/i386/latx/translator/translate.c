@@ -682,6 +682,11 @@ bool tr_opt_uimm12(IR1_INST *ir1)
 #endif
 }
 
+/* The legacy switch starts with LD.BU t0, followed by BNE t0,zero,restore.
+ * A known save skips both. For a restore, t0 still holds the nonzero
+ * helper address, so entering at BNE skips the flag load. */
+enum { YMMH_RESTORE_ENTRY = 1, YMMH_SAVE_ENTRY = 2 };
+
 /* Keep upper halves in CPU state during SSE execution, and in host
  * registers during AVX execution. Only a change of owner moves data. */
 static void switch_ymmh(bool split)
@@ -711,7 +716,7 @@ static void switch_ymmh(bool split)
         }
     }
     la_ld_d(base, env_ir2_opnd, offsetof(CPUX86State, ymmh_switch));
-    la_jirl(t1_ir2_opnd, base, 0);
+    la_jirl(t1_ir2_opnd, base, split ? YMMH_SAVE_ENTRY : YMMH_RESTORE_ENTRY);
     la_label(done);
     t->ymmh_mode = mode;
 }
@@ -2496,6 +2501,8 @@ int tr_ir2_generate(struct TranslationBlock *tb)
 
     IR1_INST *pir1 = tb_ir1_inst(tb, 0);
 
+    IR2_OPND cold, body;
+    bool cold_guard = false;
     if (option_enable_lasx && option_sse_ymmh &&
         !lsenv->tr_data->first_ir2) {
         int entry_mode = YMMH_UNKNOWN;
@@ -2509,7 +2516,28 @@ int tr_ir2_generate(struct TranslationBlock *tb)
             }
         }
         if (entry_mode != YMMH_UNKNOWN) {
-            switch_ymmh(entry_mode == YMMH_ENV);
+            /* TU sets use_tu_jmp only when translating the branch. Both
+             * successors must be present for it to relocate the exit stub. */
+            IR1_INST *last = pir1 + ir1_nr - 1;
+            bool movable = false;
+#ifdef CONFIG_LATX_TU
+            movable = in_pre_translate && tb->s_data->next_tb[TU_TB_INDEX_NEXT] &&
+                      tb->s_data->next_tb[TU_TB_INDEX_TARGET];
+#endif
+            if (entry_mode == YMMH_ENV &&
+                ((ir1_is_branch(last) && !movable) ||
+                 (in_pre_translate && ir1_is_return(last)))) {
+                cold_guard = true;
+                cold = ra_alloc_label();
+                body = ra_alloc_label();
+                la_ld_bu(t0_ir2_opnd, env_ir2_opnd,
+                         offsetof(CPUX86State, ymmh_in_env));
+                la_beqz(t0_ir2_opnd, cold);
+                la_label(body);
+                lsenv->tr_data->ymmh_mode = entry_mode;
+            } else {
+                switch_ymmh(entry_mode == YMMH_ENV);
+            }
             tb->ymmh_guard = entry_mode;
         }
     }
@@ -2672,6 +2700,16 @@ int tr_ir2_generate(struct TranslationBlock *tb)
      */
     emit_ymmh_zeros();
     lsenv->tr_data->ymmh_zero_pending = 0;
+    if (cold_guard) {
+        tb->ymmh_guard |= YMMH_COLD_ENTRY;
+        IR2_OPND end = ra_alloc_label();
+        la_b(end);
+        la_label(cold);
+        la_ld_d(t0_ir2_opnd, env_ir2_opnd, offsetof(CPUX86State, ymmh_switch));
+        la_jirl(t1_ir2_opnd, t0_ir2_opnd, YMMH_SAVE_ENTRY);
+        la_b(body);
+        la_label(end);
+    }
 #ifdef CONFIG_LATX_DEBUG
     if (option_dump_ir1) {
         pir1 = tb_ir1_inst(tb, 0);
@@ -3328,6 +3366,8 @@ void generate_context_switch_bt_to_native(void *code_buf)
         IR2_OPND restore = ra_alloc_label();
         IR2_OPND tmp = ra_alloc_ftemp();
         int flag = offsetof(CPUX86State, ymmh_in_env);
+        /* Keep these two instructions in sync with YMMH_*_ENTRY.
+         * Offset zero remains valid for callers that need dispatch. */
         la_ld_bu(t0_ir2_opnd, env_ir2_opnd, flag);
         la_bne(t0_ir2_opnd, zero_ir2_opnd, restore);
         la_addi_d(t0_ir2_opnd, env_ir2_opnd, 0x7f0);
@@ -3742,13 +3782,19 @@ uintptr_t latx_link_entry(TranslationBlock *from, TranslationBlock *to)
     const uint32_t *code = (const uint32_t *)entry;
     /* Both blocks must keep the same owner throughout. Check the actual
      * prefix too: instrumentation can insert code before the guard. */
-    if (option_enable_lasx && option_sse_ymmh &&
-        from->ymmh_guard != YMMH_UNKNOWN &&
-        from->ymmh_guard == to->ymmh_guard && to->tc.size > 4 * sizeof(*code) &&
-        la_decode(code[0]) == LISA_LD_BU &&
-        la_decode(code[1]) == (to->ymmh_guard == YMMH_ENV ? LISA_BNE : LISA_BEQ) &&
-        la_decode(code[2]) == LISA_LD_D && la_decode(code[3]) == LISA_JIRL) {
-        entry += 4 * sizeof(*code);
+    int mode = from->ymmh_guard & ~YMMH_COLD_ENTRY;
+    if (option_enable_lasx && option_sse_ymmh && mode != YMMH_UNKNOWN &&
+        mode == (to->ymmh_guard & ~YMMH_COLD_ENTRY) &&
+        to->tc.size > 4 * sizeof(*code) &&
+        la_decode(code[0]) == LISA_LD_BU) {
+        if (to->ymmh_guard & YMMH_COLD_ENTRY) {
+            if (la_decode(code[1]) == LISA_BEQZ) {
+                entry += 2 * sizeof(*code);
+            }
+        } else if (la_decode(code[1]) == (mode == YMMH_ENV ? LISA_BNE : LISA_BEQ) &&
+                   la_decode(code[2]) == LISA_LD_D && la_decode(code[3]) == LISA_JIRL) {
+            entry += 4 * sizeof(*code);
+        }
     }
     return entry;
 }

@@ -58,6 +58,16 @@ _start:
     sub ecx, 1
     jnz .compare_loop
     CHECK 0, zero_xmm, 0
+    ; A cold SSE entry does not imply an SSE exit after a full YMM read.
+    vmovdqu ymm0, [initial]
+    mov ecx, 64
+    jmp .mixed_loop
+.mixed_loop:
+    pxor xmm0, xmm0
+    vmovdqu ymm1, ymm0
+    sub ecx, 1
+    jnz .mixed_loop
+    CHECK 1, zero_xmm, 0
     vmovdqu ymm0, [other]
 %assign reg 1
 %rep 6

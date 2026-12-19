@@ -455,6 +455,14 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
 
     searched_pc -= GETPC_ADJ;
 
+#ifdef CONFIG_LATX
+    /* The out-of-line YMMH switch runs before the first guest instruction. */
+    if ((tb->ymmh_guard & YMMH_COLD_ENTRY) &&
+        searched_pc - host_pc >= tb->tc.size - YMMH_COLD_SIZE &&
+        searched_pc - host_pc < tb->tc.size) {
+        searched_pc = host_pc;
+    }
+#endif
     if (searched_pc < host_pc) {
         goto out;
     }
