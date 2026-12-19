@@ -695,7 +695,7 @@ static void switch_ymmh(bool split)
         TranslationBlock *tb = t->curr_tb;
         tb->ymmh_guard = 0;
     }
-    if (split) {
+    if (t->ymmh_zero_pending) {
         emit_ymmh_zeros();
         t->ymmh_zero_pending = 0;
     }
@@ -716,11 +716,91 @@ static void switch_ymmh(bool split)
     t->ymmh_mode = mode;
 }
 
+/* Unlike legacy SSE, VEX.128 works with either high-half owner. */
+enum { YMMH_EITHER = YMMH_ENV + 1 };
+
 static int vector_mode(IR1_INST *ir1)
 {
     int opcode = ir1->info->x86.opcode[0];
+    switch (ir1_opcode(ir1)) {
+    case dt_X86_INS_MOVSD:
+    case dt_X86_INS_MOVAPS:
+    case dt_X86_INS_MOVUPS:
+    case dt_X86_INS_MOVAPD:
+    case dt_X86_INS_MOVUPD:
+    case dt_X86_INS_MOVDQA:
+    case dt_X86_INS_MOVDQU:
+        /* Register copies can preserve the upper half in one instruction. */
+        if (ir1_get_opnd_num(ir1) == 2 &&
+            ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0)) &&
+            ir1_opnd_is_xmm(ir1_get_opnd(ir1, 1))) {
+            return YMMH_UNKNOWN;
+        }
+        break;
+    case dt_X86_INS_MOVSS:
+        /* The load can merge its result without switching modes. */
+        return YMMH_UNKNOWN;
+    case dt_X86_INS_COMISD:
+    case dt_X86_INS_COMISS:
+    case dt_X86_INS_UCOMISD:
+    case dt_X86_INS_UCOMISS:
+        return YMMH_UNKNOWN;
+    default:
+        break;
+    }
     if (opcode == 0xc4 || opcode == 0xc5) {
-        return YMMH_HOST;
+        /* VEX encoding alone does not imply an upper-half access. */
+        switch (ir1_opcode(ir1)) {
+        case dt_X86_INS_VSTMXCSR:
+        case dt_X86_INS_VLDMXCSR:
+        case dt_X86_INS_VCOMISD:
+        case dt_X86_INS_VCOMISS:
+        case dt_X86_INS_VUCOMISD:
+        case dt_X86_INS_VUCOMISS:
+            return YMMH_UNKNOWN;
+        case dt_X86_INS_VMOVD:
+        case dt_X86_INS_VMOVQ:
+        case dt_X86_INS_VMOVSS:
+        case dt_X86_INS_VMOVSD:
+            if (!ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0))) {
+                return YMMH_UNKNOWN;
+            }
+            return YMMH_EITHER;
+        case dt_X86_INS_VCMPSS ... dt_X86_INS_VCMPTRUE_USSS:
+        case dt_X86_INS_VCMPSD ... dt_X86_INS_VCMPTRUE_USSD:
+        case dt_X86_INS_VCMPPS ... dt_X86_INS_VCMPTRUE_USPS:
+        case dt_X86_INS_VCMPPD ... dt_X86_INS_VCMPTRUE_USPD:
+        case dt_X86_INS_VBLENDVPD:
+        case dt_X86_INS_VBLENDVPS:
+        case dt_X86_INS_VADDPD ... dt_X86_INS_VADDSUBPS:
+        case dt_X86_INS_VANDNPD ... dt_X86_INS_VANDPS:
+        case dt_X86_INS_VDIVPD ... dt_X86_INS_VDIVSS:
+        case dt_X86_INS_VFMADD132PD ... dt_X86_INS_VFNMSUB231SS:
+        case dt_X86_INS_VORPD ... dt_X86_INS_VXORPS:
+        case dt_X86_INS_VMAXPD ... dt_X86_INS_VMAXSS:
+        case dt_X86_INS_VMINPD ... dt_X86_INS_VMINSS:
+        case dt_X86_INS_VMULPD ... dt_X86_INS_VMULSS:
+        case dt_X86_INS_VSQRTPD ... dt_X86_INS_VSQRTSS:
+        case dt_X86_INS_VSUBPD ... dt_X86_INS_VSUBSS:
+        case dt_X86_INS_VMOVAPS:
+        case dt_X86_INS_VMOVUPS:
+        case dt_X86_INS_VMOVAPD:
+        case dt_X86_INS_VMOVUPD:
+        case dt_X86_INS_VMOVDQA:
+        case dt_X86_INS_VMOVDQU:
+        case dt_X86_INS_VPXOR:
+            break;
+        default:
+            return YMMH_HOST;
+        }
+        /* Only same-width forms with a single vector result qualify. */
+        for (int i = 0; i < ir1_get_opnd_num(ir1); ++i) {
+            IR1_OPND *opnd = ir1_get_opnd(ir1, i);
+            if (ir1_opnd_is_ymm(opnd)) {
+                return YMMH_HOST;
+            }
+        }
+        return YMMH_EITHER;
     } else if ((ir1_get_opnd_num(ir1) &&
                 ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0))) ||
                ir1_opcode(ir1) == dt_X86_INS_PCMPISTRM ||
@@ -1941,6 +2021,10 @@ bool ir1_translate(IR1_INST *ir1)
         /* Materialize only YMM registers that this instruction reads. */
         if (option_sse_ymmh) {
             int mode = vector_mode(ir1);
+            if (mode == YMMH_EITHER) {
+                mode = lsenv->tr_data->ymmh_mode == YMMH_HOST ?
+                       YMMH_HOST : YMMH_ENV;
+            }
             if (mode != YMMH_UNKNOWN) {
                 switch_ymmh(mode == YMMH_ENV);
             }
@@ -2414,13 +2498,19 @@ int tr_ir2_generate(struct TranslationBlock *tb)
 
     if (option_enable_lasx && option_sse_ymmh &&
         !lsenv->tr_data->first_ir2) {
+        int entry_mode = YMMH_UNKNOWN;
         for (int j = 0; j < ir1_nr; ++j) {
             int mode = vector_mode(pir1 + j);
-            if (mode != YMMH_UNKNOWN) {
-                switch_ymmh(mode == YMMH_ENV);
-                tb->ymmh_guard = mode;
+            if (mode == YMMH_EITHER) {
+                entry_mode = YMMH_ENV;
+            } else if (mode != YMMH_UNKNOWN) {
+                entry_mode = mode;
                 break;
             }
+        }
+        if (entry_mode != YMMH_UNKNOWN) {
+            switch_ymmh(entry_mode == YMMH_ENV);
+            tb->ymmh_guard = entry_mode;
         }
     }
 

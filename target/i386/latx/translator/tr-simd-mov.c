@@ -430,8 +430,14 @@ bool translate_movaps(IR1_INST *pir1)
                                  dest);
 #endif
     } else if (ir1_opnd_is_xmm(dest) && ir1_opnd_is_xmm(src)) {
-        la_vori_b(ra_alloc_xmm(ir1_opnd_base_reg_num(dest)),
-                  ra_alloc_xmm(ir1_opnd_base_reg_num(src)), 0);
+        IR2_OPND dst = ra_alloc_xmm(ir1_opnd_base_reg_num(dest));
+        IR2_OPND rhs = ra_alloc_xmm(ir1_opnd_base_reg_num(src));
+        if (option_enable_lasx && option_sse_ymmh &&
+            lsenv->tr_data->ymmh_mode != YMMH_ENV) {
+            la_xvpermi_q(dst, rhs, XVPERMI_Q_4_0(3, 0));
+        } else {
+            la_vori_b(dst, rhs, 0);
+        }
     } else {
         lsassert(0);
     }
@@ -523,14 +529,20 @@ bool translate_movss(IR1_INST *pir1)
     IR1_OPND *src = ir1_get_opnd(pir1, 1);
 
     if (ir1_opnd_is_xmm(dest) && ir1_opnd_is_mem(src)) {
-        if (SHBR_ON_32(pir1)) {
+        bool merge = option_enable_lasx && option_sse_ymmh &&
+                     lsenv->tr_data->ymmh_mode != YMMH_ENV;
+        if (!merge && SHBR_ON_32(pir1)) {
             IR2_OPND xmm_dest = ra_alloc_xmm(ir1_opnd_base_reg_num(dest));
             load_freg_from_ir1_2(xmm_dest, src, IS_INTEGER);
             return true;
         }
         IR2_OPND temp = load_freg_from_ir1_1(src, false, IS_INTEGER);
         IR2_OPND xmm_dest = ra_alloc_xmm(ir1_opnd_base_reg_num(dest));
-        if(option_enable_lasx) {
+        if (merge) {
+            /* Clear bits 127:32 before replacing only the low 128 bits. */
+            la_xvpickve_w(temp, temp, 0);
+            la_xvpermi_q(xmm_dest, temp, XVPERMI_Q_4_0(3, 0));
+        } else if (option_enable_lasx) {
             la_xvpickve_w(xmm_dest, temp, 0);
         } else {
             la_vandi_b(xmm_dest, xmm_dest, 0);

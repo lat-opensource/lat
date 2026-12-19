@@ -35,6 +35,50 @@ _start:
     vmovdqu ymm7, [initial]
     movsd xmm7, [scalar]
     CHECK 7, scalar, 0
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm1, [other]
+    jmp .scalar_moves
+.scalar_moves:
+    movsd xmm0, xmm1
+    movss xmm1, [scalar]
+    jmp .check_moves
+.check_moves:
+    CHECK 0, mov_low, 0
+    CHECK 1, scalar, 0, other
+    ; The first compare enters from AVX; later iterations stay in SSE.
+    vmovdqu ymm0, [initial]
+    mov ecx, 64
+.compare_loop:
+    pxor xmm0, xmm0
+    comisd xmm0, xmm0
+    jae .compare_taken
+    jmp fail
+.compare_taken:
+    paddd xmm0, xmm0
+    sub ecx, 1
+    jnz .compare_loop
+    CHECK 0, zero_xmm, 0
+    vmovdqu ymm0, [other]
+%assign reg 1
+%rep 6
+    vmovdqu ymm%[reg], [initial]
+%assign reg reg+1
+%endrep
+    jmp .copy_registers
+.copy_registers:
+    movaps xmm1, xmm0
+    movups xmm2, xmm0
+    movapd xmm3, xmm0
+    movupd xmm4, xmm0
+    movdqa xmm5, xmm0
+    movdqu xmm6, xmm0
+    jmp .check_copies
+.check_copies:
+%assign reg 1
+%rep 6
+    CHECK reg, other, 0
+%assign reg reg+1
+%endrep
 %if __BITS__ = 64
     vmovdqu ymm15, [initial]
     movss xmm15, [scalar]
@@ -130,6 +174,55 @@ _start:
     jne fail
     CHECK 2, quadrupled, 0
     CHECK 1, other, 0, other
+
+    ; Keep the VEX.128 block separate from all full-width accesses.
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm1, [other]
+    vmovdqu ymm2, [initial]
+    vmovdqu ymm3, [initial]
+    jmp .narrow
+.narrow:
+    movaps xmm0, [scalar]
+    vmovss xmm2, [scalar]
+    vmovd xmm3, [integer]
+    vucomiss xmm0, xmm2
+    vfmadd132ss xmm2, xmm0, xmm0
+    movaps xmm3, xmm1
+    jmp .wide
+.wide:
+    CHECK 0, scalar, 0
+    CHECK 1, other, 0, other
+    CHECK 2, six, 1
+    CHECK 3, other, 1
+    vmovdqu ymm2, [initial]
+    vmovdqu ymm3, [initial]
+    vmovdqu ymm4, [initial]
+    jmp .move_compare
+.move_compare:
+    movaps xmm0, [scalar]
+    vmovq [actual], xmm1
+    vmovq xmm2, [actual]
+    vcmpeqsd xmm3, xmm0, xmm0
+    vblendvpd xmm4, xmm1, xmm0, xmm3
+    jmp .check_compare
+.check_compare:
+    CHECK 1, other, 0, other
+    CHECK 2, low_pair, 1
+    CHECK 3, equal_low, 1
+    CHECK 4, selected, 1
+    vmovdqu ymm0, [initial]
+    movaps xmm0, xmm1
+    jmp .clear_high
+.clear_high:
+    vzeroupper
+    CHECK 0, other, 1
+    vmovdqu ymm0, [initial]
+    movaps xmm0, xmm1
+    jmp .clear_all
+.clear_all:
+    vzeroall
+    CHECK 0, zero, 1
+    CHECK 1, zero, 1
 %if __BITS__ = 64
     mov eax, 13                 ; rt_sigaction(SIGSEGV, ...)
     mov edi, 11
@@ -390,8 +483,13 @@ fault_action: dq fault_handler, 0x04000004, fault_return, 0
 section .rodata align=32
 align 32
 initial: dd 1, 2, 3, 4, 0x12345678, 0x89abcdef, 0xfedcba98, 0x76543210
+zero_xmm: dd 0, 0, 0, 0
 other: dd 5, 6, 7, 8, 0x0badcafe, 0, 0, 0
 scalar: dd 0x40000000, 0, 0, 0
+six: dd 6.0, 0, 0, 0
+low_pair: dd 5, 6, 0, 0
+equal_low: dd -1, -1, 0, 0
+selected: dd 0x40000000, 0, 7, 8
 scalar_reg: dd 5, 2, 3, 4
 doubled: dd 10, 12, 14, 16
 quadrupled: dd 20, 24, 28, 32

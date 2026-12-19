@@ -526,6 +526,9 @@ bool translate_vmovq(IR1_INST * pir1) {
             store_ireg_to_ir1(temp, opnd0, false);
         }
     }
+    if (ir1_opnd_is_xmm(opnd0)) {
+        cancel_pending_ymmh_zero(ra_alloc_xmm(ir1_opnd_base_reg_num(opnd0)));
+    }
     return true;
 }
 

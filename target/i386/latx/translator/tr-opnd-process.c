@@ -1624,6 +1624,21 @@ static void emit_high128_clear(IR2_OPND opnd)
     ra_free_temp(zero);
 }
 
+static void clear_env_ymmh(uint16_t pending)
+{
+    IR2_OPND base = ra_alloc_itemp();
+    IR2_OPND zero = ra_alloc_ftemp();
+    la_addi_d(base, env_ir2_opnd, 0x7f0);
+    la_vxor_v(zero, zero, zero);
+    while (pending) {
+        int i = ctz32(pending);
+        la_vst(zero, base, lsenv_offset_of_xmm(lsenv, i) + 16 - 0x7f0);
+        pending &= pending - 1;
+    }
+    ra_free_temp(zero);
+    ra_free_temp(base);
+}
+
 void flush_pending_ymmh_zero(IR2_OPND opnd)
 {
     int index;
@@ -1638,7 +1653,11 @@ void flush_pending_ymmh_zero(IR2_OPND opnd)
     }
     mask = UINT16_C(1) << index;
     if (lsenv->tr_data->ymmh_zero_pending & mask) {
-        emit_high128_clear(opnd);
+        if (lsenv->tr_data->ymmh_mode == YMMH_ENV) {
+            clear_env_ymmh(mask);
+        } else {
+            emit_high128_clear(opnd);
+        }
         lsenv->tr_data->ymmh_zero_pending &= ~mask;
     }
 }
@@ -1677,6 +1696,11 @@ void cancel_pending_ymmh_zero(IR2_OPND opnd)
     }
     index = mapped_ymm_index(opnd);
     if (index >= 0) {
+        /* A physical zero from a scalar VEX move does not clear memory. */
+        if (lsenv->tr_data->ymmh_mode == YMMH_ENV) {
+            lsenv->tr_data->ymmh_zero_pending |= UINT16_C(1) << index;
+            return;
+        }
         lsenv->tr_data->ymmh_zero_pending &=
             ~(UINT16_C(1) << index);
     }
@@ -1688,6 +1712,10 @@ void emit_ymmh_zeros(void)
 
     /* Keep pending state for independently generated conditional exits. */
     if (!option_enable_lasx || !pending) {
+        return;
+    }
+    if (lsenv->tr_data->ymmh_mode == YMMH_ENV) {
+        clear_env_ymmh(pending);
         return;
     }
 
