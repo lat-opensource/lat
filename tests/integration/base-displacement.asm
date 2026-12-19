@@ -255,6 +255,31 @@ indexed_store:
     pxor xmm2, xmm0
     ptest xmm2, xmm2
     jnz fail
+    ; Retry the first load of a self-loop after both the guarded direct
+    ; entry and the SSE fallthrough that can skip the redundant guard.
+    xor r15d, r15d
+retry_entry:
+    call protect
+    lea rax, [retry_loop]
+    mov [expected_pc], rax
+    ; Leave the high half intact but make skipping the load observable.
+    vperm2i128 ymm1, ymm0, ymm0, 0x18
+    mov ecx, 1
+    test r15d, r15d
+    jnz retry_loop
+    pxor xmm2, xmm2
+retry_loop:
+    movdqu xmm1, [rbx + r14]
+    dec ecx
+    jnz retry_loop
+    vpxor ymm2, ymm1, [vector]
+    vptest ymm2, ymm2
+    jnz fail
+    inc r15d
+    cmp r15d, 2
+    jne retry_entry
+    cmp dword [faults], 6
+    jne fail
     xor edi, edi
     jmp exit
 protect:
