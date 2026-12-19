@@ -34,7 +34,6 @@ int option_avx_cpuid = 0;
 int option_flag_reduction = 1;
 #endif
 
-int option_lative = 0;
 #if defined(CONFIG_LATX_JRRA_STACK) && defined(CONFIG_LATX_LSFPU)
 
 int option_jr_ra_stack = 1;
@@ -99,6 +98,7 @@ int option_prlimit;
 int option_fputag;
 int option_save_xmm;
 int option_enable_lasx;
+bool option_sse_ymmh;
 int option_vpaes;
 int option_split_tb;
 int option_anonym;

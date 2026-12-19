@@ -8697,6 +8697,9 @@ static void restore_extcontext(CPUX86State *env, ucontext_t *uc)
     for (i = 0; i < nb_xmm_regs; i++) {
         env->xmm_regs[i].ZMM_Q(0) = UC_FREG(uc)[reg_xmm_map[i] + 1].__val64[0];
         env->xmm_regs[i].ZMM_Q(1) = UC_FREG(uc)[reg_xmm_map[i] + 1].__val64[1];
+        if (option_enable_lasx && option_sse_ymmh && env->ymmh_in_env) {
+            continue;
+        }
         env->xmm_regs[i].ZMM_Q(2) = UC_FREG(uc)[reg_xmm_map[i] + 1].__val64[2];
         env->xmm_regs[i].ZMM_Q(3) = UC_FREG(uc)[reg_xmm_map[i] + 1].__val64[3];
     }
@@ -8730,6 +8733,9 @@ static void restore_extcontext(CPUX86State *env, ucontext_t *uc)
           UC_GET_LSX(&extctx, reg_xmm_map[i], 0, uint64_t);
       env->xmm_regs[i].ZMM_Q(1) =
           UC_GET_LSX(&extctx, reg_xmm_map[i], 1, uint64_t);
+      if (option_enable_lasx && option_sse_ymmh && env->ymmh_in_env) {
+        continue;
+      }
 #ifdef CONFIG_LATX_AVX_OPT
       if (!option_enable_lasx) {
         env->xmm_regs[i].ZMM_Q(2) = env->ymmh_regs[i]._q[0];

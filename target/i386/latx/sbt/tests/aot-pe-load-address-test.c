@@ -6,6 +6,7 @@
 
 int qemu_loglevel;
 int option_aot_pe_profile;
+bool option_sse_ymmh;
 const char *aot_process_profile = "browser";
 
 int qemu_log(const char *fmt G_GNUC_UNUSED, ...)
@@ -58,6 +59,13 @@ int main(void)
     g_assert(g_str_has_prefix(first_name, "v2-02-"));
     g_assert(g_str_has_suffix(first_name, "-140000000"));
     g_assert(strcmp(first_name, colliding_cache_name) != 0);
+
+    option_sse_ymmh = true;
+    get_cache_name(&elf_seg, second_name);
+    g_assert(strcmp(elf_cache_name, second_name) != 0);
+    get_cache_name(&pe_seg, second_name);
+    g_assert(strcmp(first_name, second_name) != 0);
+    option_sse_ymmh = false;
 
     same_page_pe_seg.seg_begin += 0x80;
     get_cache_name(&same_page_pe_seg, second_name);

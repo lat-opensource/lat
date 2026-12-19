@@ -108,6 +108,7 @@ void tr_init(void *tb)
     t->curr_tb = tb;
     t->curr_ir1_inst = NULL;
     t->ymmh_zero_pending = 0;
+    t->ymmh_mode = YMMH_UNKNOWN;
 
     /* Each TB must establish its own native SSE rounding mode. */
     t->sse_rounding_prepared = false;
@@ -678,37 +679,48 @@ bool tr_opt_uimm12(IR1_INST *ir1)
 #endif
 }
 
-bool ir1_need_reserve_h128(IR1_INST *ir1)
+/* Keep upper halves in CPU state during SSE execution, and in host
+ * registers during AVX execution. Only a change of owner moves data. */
+static void switch_ymmh(bool split)
 {
-    if (ir1_get_opnd_num(ir1) == 0)
-        return false;
-    IR1_OPND *dest = ir1_get_opnd(ir1, 0);
-    if (ir1_opnd_is_xmm(dest) && ir1->info->x86.opcode[0] != 0xc4
-        && ir1->info->x86.opcode[0] != 0xc5) {
-        return true;
+    TRANSLATION_DATA *t = lsenv->tr_data;
+    int mode = split ? YMMH_ENV : YMMH_HOST;
+    if (t->ymmh_mode == mode) {
+        return;
     }
-    return false;
+    if (split) {
+        emit_ymmh_zeros();
+        t->ymmh_zero_pending = 0;
+    }
+    IR2_OPND base = t0_ir2_opnd;
+    IR2_OPND done = ra_alloc_label();
+    int offset = offsetof(CPUX86State, ymmh_in_env);
+    if (t->ymmh_mode == YMMH_UNKNOWN) {
+        la_ld_bu(base, env_ir2_opnd, offset);
+        if (split) {
+            la_bne(base, zero_ir2_opnd, done);
+        } else {
+            la_beq(base, zero_ir2_opnd, done);
+        }
+    }
+    la_ld_d(base, env_ir2_opnd, offsetof(CPUX86State, ymmh_switch));
+    la_jirl(t1_ir2_opnd, base, 0);
+    la_label(done);
+    t->ymmh_mode = mode;
 }
 
-IR2_OPND save_h128_of_ymm(IR1_INST *ir1)
+static int vector_mode(IR1_INST *ir1)
 {
-    lsassert(ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0)));
-
-    IR1_OPND *dest = ir1_get_opnd(ir1, 0);
-    IR2_OPND temp = ra_alloc_ftemp();
-
-    la_xvori_b(temp, ra_alloc_xmm(ir1_opnd_base_reg_num(dest)), 0);
-    return temp;
-}
-
-void restore_h128_of_ymm(IR1_INST *ir1, IR2_OPND temp)
-{
-    lsassert(ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0)));
-    lsassert(temp._type != IR2_OPND_NONE);
-
-    IR2_OPND opnd2 = ra_alloc_xmm(ir1_opnd_base_reg_num(ir1_get_opnd(ir1, 0)));
-
-    la_xvpermi_q(opnd2, temp, 0x12);
+    int opcode = ir1->info->x86.opcode[0];
+    if (opcode == 0xc4 || opcode == 0xc5) {
+        return YMMH_HOST;
+    } else if ((ir1_get_opnd_num(ir1) &&
+                ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0))) ||
+               ir1_opcode(ir1) == dt_X86_INS_PCMPISTRM ||
+               ir1_opcode(ir1) == dt_X86_INS_PCMPESTRM) {
+        return YMMH_ENV;
+    }
+    return YMMH_UNKNOWN;
 }
 
 static bool (*translate_functions[])(IR1_INST *) = {
@@ -1920,6 +1932,12 @@ bool ir1_translate(IR1_INST *ir1)
         int opnd_num = ir1_get_opnd_num(ir1);
 
         /* Materialize only YMM registers that this instruction reads. */
+        if (option_sse_ymmh) {
+            int mode = vector_mode(ir1);
+            if (mode != YMMH_UNKNOWN) {
+                switch_ymmh(mode == YMMH_ENV);
+            }
+        }
         for (int i = 1; i < opnd_num; ++i) {
             IR1_OPND *opnd = ir1_get_opnd(ir1, i);
 
@@ -1987,13 +2005,6 @@ bool ir1_translate(IR1_INST *ir1)
         }
     }
 
-    /*sse instructions need to reserve h128 bit of ymm\
-        if support avx instructions*/
-    IR2_OPND temp = ir2_opnd_new_none();
-    if (option_lative && option_enable_lasx && ir1_need_reserve_h128(ir1)) {
-        temp = save_h128_of_ymm(ir1);
-    }
-
     // MOVSD means movsd(movs) or movsd(sse2) , diff opcode
     if (ir1_opcode(ir1) == dt_X86_INS_MOVSD) {
         if (ir1->info->x86.opcode[0] == 0xa5) {
@@ -2027,11 +2038,6 @@ bool ir1_translate(IR1_INST *ir1)
         } else {
             translation_success = translate_functions[tr_func_idx](ir1); /* TODO */
         }
-    }
-
-    /*restore h128 bit of ymm after translating sse instructions*/
-    if (option_lative && option_enable_lasx && temp._type != IR2_OPND_NONE) {
-        restore_h128_of_ymm(ir1, temp);
     }
 
     /*
@@ -3202,8 +3208,38 @@ void generate_context_switch_bt_to_native(void *code_buf)
 #endif
     jrra_context_switch_bt_to_native();
 
+    if (option_enable_lasx && option_sse_ymmh) {
+        /* The shared switch follows this PCADDI, store and jump. */
+        la_pcaddi(t0_ir2_opnd, 3);
+        la_st_d(t0_ir2_opnd, env_ir2_opnd, offsetof(CPUX86State, ymmh_switch));
+    }
     /* jump to native code address (saved in t9) */
     la_jirl(zero_ir2_opnd, native_addr_opnd, 0);
+    if (option_enable_lasx && option_sse_ymmh) {
+        IR2_OPND restore = ra_alloc_label();
+        IR2_OPND tmp = ra_alloc_ftemp();
+        int flag = offsetof(CPUX86State, ymmh_in_env);
+        la_ld_bu(t0_ir2_opnd, env_ir2_opnd, flag);
+        la_bne(t0_ir2_opnd, zero_ir2_opnd, restore);
+        la_addi_d(t0_ir2_opnd, env_ir2_opnd, 0x7f0);
+        for (int i = 0; i < CPU_NB_REGS; ++i) {
+            la_xvst(ra_alloc_xmm(i), t0_ir2_opnd,
+                    lsenv_offset_of_xmm(lsenv, i) - 0x7f0);
+        }
+        la_addi_d(t0_ir2_opnd, zero_ir2_opnd, 1);
+        la_st_b(t0_ir2_opnd, env_ir2_opnd, flag);
+        la_jirl(zero_ir2_opnd, t1_ir2_opnd, 0);
+        la_label(restore);
+        la_addi_d(t0_ir2_opnd, env_ir2_opnd, 0x7f0);
+        for (int i = 0; i < CPU_NB_REGS; ++i) {
+            IR2_OPND reg = ra_alloc_xmm(i);
+            la_vld(tmp, t0_ir2_opnd, lsenv_offset_of_xmm(lsenv, i) + 16 - 0x7f0);
+            la_xvpermi_q(reg, tmp, XVPERMI_Q_4_0(0, 2));
+        }
+        la_st_b(zero_ir2_opnd, env_ir2_opnd, flag);
+        la_jirl(zero_ir2_opnd, t1_ir2_opnd, 0);
+        ra_free_temp(tmp);
+    }
 }
 
 void generate_context_switch_native_to_bt(void)
@@ -3878,39 +3914,56 @@ void tr_load_gpr_from_env(uint8 gpr_to_load)
     }
 }
 
+static void save_xmm_group(uint8 mask, int first)
+{
+    if (!mask) {
+        return;
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (mask & (1u << i)) {
+            flush_pending_ymmh_zero(ra_alloc_xmm(first + i));
+        }
+    }
+    IR2_OPND base = ra_alloc_itemp();
+    bool split = option_enable_lasx && option_sse_ymmh;
+    IR2_OPND low = ir2_opnd_new_none(), done = ir2_opnd_new_none();
+    if (split) {
+        low = ra_alloc_label();
+        done = ra_alloc_label();
+        la_ld_bu(base, env_ir2_opnd, offsetof(CPUX86State, ymmh_in_env));
+        la_bne(base, zero_ir2_opnd, low);
+    }
+    if (option_enable_lasx) {
+        la_addi_d(base, env_ir2_opnd, 0x7f0);
+        for (int i = 0; i < 8; ++i) {
+            if (mask & (1u << i)) {
+                la_xvst(ra_alloc_xmm(first + i), base,
+                        lsenv_offset_of_xmm(lsenv, first + i) - 0x7f0);
+            }
+        }
+    }
+    if (split) {
+        la_b(done);
+        la_label(low);
+    }
+    if (!option_enable_lasx || split) {
+        la_addi_d(base, env_ir2_opnd, 0x7f0);
+        for (int i = 0; i < 8; ++i) {
+            if (mask & (1u << i)) {
+                la_vst(ra_alloc_xmm(first + i), base,
+                       lsenv_offset_of_xmm(lsenv, first + i) - 0x7f0);
+            }
+        }
+    }
+    if (split) {
+        la_label(done);
+    }
+    ra_free_temp(base);
+}
+
 void tr_save_xmm_to_env(uint8 xmm_to_save)
 {
-#ifndef TARGET_X86_64
-    for (int i = 0; i < 8; i++) {
-        if (BITS_ARE_SET(xmm_to_save, 1 << i)) {
-            flush_pending_ymmh_zero(ra_alloc_xmm(i));
-            if (option_enable_lasx) {
-                la_xvst(ra_alloc_xmm(i),
-                                     env_ir2_opnd, lsenv_offset_of_xmm(lsenv, i));
-            } else {
-                la_vst(ra_alloc_xmm(i),
-                                     env_ir2_opnd, lsenv_offset_of_xmm(lsenv, i));
-
-            }
-        }
-    }
-#else
-    IR2_OPND tmp_env_opnd = ra_alloc_itemp();
-    la_addi_d(tmp_env_opnd, env_ir2_opnd, 0x7f0);
-    for (int i = 0; i < 8; i++) {
-        if (BITS_ARE_SET(xmm_to_save, 1 << i)) {
-            flush_pending_ymmh_zero(ra_alloc_xmm(i));
-            if (option_enable_lasx) {
-                la_xvst(ra_alloc_xmm(i),
-                                     tmp_env_opnd, lsenv_offset_of_xmm(lsenv, i) - 0x7f0);
-            } else {
-                la_vst(ra_alloc_xmm(i),
-                                     tmp_env_opnd, lsenv_offset_of_xmm(lsenv, i) - 0x7f0);
-            }
-        }
-    }
-    ra_free_temp(tmp_env_opnd);
-#endif
+    save_xmm_group(xmm_to_save, 0);
 }
 
 void tr_load_xmm_from_env(uint8 xmm_to_load)
@@ -3946,22 +3999,7 @@ void tr_load_xmm_from_env(uint8 xmm_to_load)
 #ifdef TARGET_X86_64
 void tr_save_xmm64_to_env(uint8 xmm_to_save)
 {
-    if (!xmm_to_save) return;
-    IR2_OPND tmp_env_opnd = ra_alloc_itemp();
-    la_addi_d(tmp_env_opnd, env_ir2_opnd, 0x7f0);
-    for (int i = 0; i < 8; i++) {
-        if (BITS_ARE_SET(xmm_to_save, 1 << i)) {
-            flush_pending_ymmh_zero(ra_alloc_xmm(i + 8));
-            if (option_enable_lasx) {
-                la_xvst(ra_alloc_xmm(i + 8), tmp_env_opnd,
-                    lsenv_offset_of_xmm(lsenv, i + 8) - 0x7f0);
-            } else {
-                la_vst(ra_alloc_xmm(i + 8), tmp_env_opnd,
-                    lsenv_offset_of_xmm(lsenv, i + 8) - 0x7f0);
-            }
-        }
-    }
-    ra_free_temp(tmp_env_opnd);
+    save_xmm_group(xmm_to_save, 8);
 }
 
 void tr_load_xmm64_from_env(uint8 xmm_to_load)
@@ -4093,7 +4131,7 @@ void tr_save_registers_to_env(uint8 gpr_to_save, uint8 fpr_to_save,
 
     /* check current mode(mmx/fpu) */
     if (option_softfpu == 2) {
-        la_ld_wu(mode_fpu, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
+        la_ld_bu(mode_fpu, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
         la_bne(mode_fpu, zero_ir2_opnd, label_fpu);
     }
 

@@ -66,6 +66,7 @@ typedef struct TRANSLATION_DATA {
      * defer that zeroing until the high half is observed or the TB exits.
      */
     uint16_t ymmh_zero_pending;
+    enum { YMMH_UNKNOWN, YMMH_HOST, YMMH_ENV } ymmh_mode;
     /* TODO : support static translation */
     uint8 curr_ir1_skipped_eflags; /* these eflag calculation can be skipped */
                                    /* (because of flag pattern, etc) */

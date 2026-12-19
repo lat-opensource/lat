@@ -63,7 +63,6 @@ extern int option_jr_ra;
 #define WRITE_ILL_INST 0x29800005
 /* st.w      $a1,$zero,1 */
 #define SHADOW_PAGE_INST 0x29800405
-extern int option_lative;
 extern int option_jr_ra_stack;
 extern int option_tunnel_lib;
 extern uint64_t option_end_trace_addr;
@@ -124,6 +123,7 @@ extern int option_prlimit;
 extern int option_fputag;
 extern int option_save_xmm;
 extern int option_enable_lasx;
+extern bool option_sse_ymmh;
 extern int option_vpaes;
 extern int option_split_tb;
 extern int option_anonym;
@@ -186,6 +186,7 @@ extern unsigned long long counter_mips_tr;
     ENVFUN(LATX_JRRA, handle_arg_latx_jrra) \
     ENVFUN(LATX_IMM_REG, handle_arg_latx_imm_reg) \
     ENVFUN(LATX_MT, handle_arg_latx_mem_test) \
+    ENVFUN(LATX_SSE_YMMH, handle_arg_latx_sse_ymmh) \
     ENVFUN(LATX_MASKED_MEMORY, handle_arg_latx_masked_memory) \
     ENVFUN(LATX_MINKE_16K_PAGE_CHECK, \
            handle_arg_latx_minke_16k_page_check) \

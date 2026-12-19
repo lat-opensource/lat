@@ -714,6 +714,20 @@ static void handle_arg_latx_softfpu_fast(const char *arg)
     option_softfpu_fast = strtol(arg, NULL, 0);
 }
 
+static int sse_ymmh_override = -1;
+
+static void handle_arg_latx_sse_ymmh(const char *arg)
+{
+    if (!strcmp(arg, "auto")) {
+        sse_ymmh_override = -1;
+    } else if (!strcmp(arg, "0") || !strcmp(arg, "1")) {
+        sse_ymmh_override = arg[0] - '0';
+    } else {
+        error_report("LATX_SSE_YMMH must be auto, 0, or 1");
+        exit(EXIT_FAILURE);
+    }
+}
+
 static void handle_arg_latx_masked_memory(const char *arg)
 {
     int value;
@@ -1092,6 +1106,8 @@ static const struct qemu_argument arg_table[] = {
     "",           "enable imm reg optimization"},
     {"latx-mem-test",    "LATX_MT",     true,  handle_arg_latx_mem_test,
     "0|1|2",      "16K checks: sparse fast or strict fast"},
+    {"latx-sse-ymmh", "LATX_SSE_YMMH", true, handle_arg_latx_sse_ymmh,
+    "auto|0|1", "preserve YMM upper halves on legacy SSE (default: auto)"},
     {"latx-masked-memory", "LATX_MASKED_MEMORY", true,
     handle_arg_latx_masked_memory, "0|1",
     "access only selected masked-memory elements; disable AOT (default: 0)"},
@@ -1630,6 +1646,15 @@ int main(int argc, char **argv, char **envp)
     /* set environment variables */
     options_set(target_argv);
 
+    if (sse_ymmh_override >= 0) {
+        option_sse_ymmh = option_enable_lasx && sse_ymmh_override;
+    } else {
+#ifdef CONFIG_LATX_AVX_OPT
+        /* Hiding AVX in CPUID does not stop guests from executing AVX. */
+        option_sse_ymmh = option_enable_lasx;
+#endif
+    }
+
 #if defined(CONFIG_LATX) && defined(TARGET_I386) && TARGET_ABI_BITS == 32
     if (option_mem_test) {
         latx_init_16k_page_checks();
@@ -1755,7 +1780,6 @@ int main(int argc, char **argv, char **envp)
     tcg_prologue_init(tcg_ctx);
     tcg_region_init();
     latx_dt_init();
-    latx_handle_args(exec_path);
 #endif
     thread_cpu = cpu;
 #ifdef CONFIG_LATX

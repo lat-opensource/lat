@@ -952,7 +952,7 @@ static void load_freg_from_ir1_mem(IR2_OPND opnd2, IR1_OPND *opnd1,
 /* Clear lsenv->mode_trans_mmx_fpu to transfer to MMX mode */
 void transfer_to_mmx_mode(void)
 {
-    la_st_d(zero_ir2_opnd, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
+    la_st_b(zero_ir2_opnd, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
 }
 
 /* Set lsenv->mode_trans_mmx_fpu to transfer to FPU mode */
@@ -960,7 +960,7 @@ void transfer_to_fpu_mode(void)
 {
     IR2_OPND temp = ra_alloc_itemp();
     li_wu(temp, 0x1ULL);
-    la_st_d(temp, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
+    la_st_b(temp, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
     ra_free_temp(temp);
 }
 

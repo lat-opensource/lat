@@ -1,0 +1,412 @@
+; SPDX-License-Identifier: GPL-2.0-only
+; Legacy XMM writes preserve YMM[255:128]; VEX.128 writes clear it.
+%if __BITS__ = 64
+default rel
+%endif
+global _start
+
+%macro CHECK 3-4 initial
+    vmovdqu [actual], ymm%1
+%assign i 0
+%rep 4
+    mov eax, [actual + 4*i]
+    cmp eax, [%2 + 4*i]
+    jne fail
+%assign i i+1
+%endrep
+%rep 4
+    mov eax, [actual + 4*i]
+%if %3
+    test eax, eax
+%else
+    cmp eax, [%4 + 4*i]
+%endif
+    jne fail_high
+%assign i i+1
+%endrep
+%endmacro
+
+section .text
+_start:
+    mov ebx, 1
+    vmovdqu ymm0, [initial]
+    movss xmm0, [scalar]
+    CHECK 0, scalar, 0
+    vmovdqu ymm7, [initial]
+    movsd xmm7, [scalar]
+    CHECK 7, scalar, 0
+%if __BITS__ = 64
+    vmovdqu ymm15, [initial]
+    movss xmm15, [scalar]
+    CHECK 15, scalar, 0
+%endif
+
+    mov ebx, 2
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm1, [other]
+    movss xmm0, xmm1
+    CHECK 0, scalar_reg, 0
+    movaps xmm0, xmm1
+    CHECK 0, other, 0
+    movdqu xmm0, [other]
+    CHECK 0, other, 0
+    movntdqa xmm0, [other]
+    CHECK 0, other, 0
+    paddd xmm0, xmm1
+    CHECK 0, doubled, 0
+    vmovdqu [actual], ymm1
+    cmp dword [actual + 16], 0x0badcafe
+    jne fail
+    pslld xmm0, 1
+    CHECK 0, quadrupled, 0
+
+    ; Interleave independent destinations and immediate low-half consumers.
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm1, [other]
+    vmovdqu ymm2, [initial]
+    vmovdqu ymm3, [other]
+    movaps xmm0, xmm1
+    paddd xmm2, xmm0
+    movaps xmm3, xmm0
+    paddd xmm0, xmm3
+    movaps xmm2, xmm0
+    paddd xmm1, xmm3
+    CHECK 0, doubled, 0
+    CHECK 1, doubled, 0, other
+    CHECK 2, doubled, 0
+    CHECK 3, other, 0, other
+
+    ; Leave translated code in each mode, then read both halves in a new TB.
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm1, [other]
+%if __BITS__ = 64
+    mov eax, 39  ; getpid
+    syscall
+%else
+    mov eax, 20
+    int 0x80
+%endif
+    jmp .legacy
+.legacy:
+    movaps xmm0, xmm1
+    paddd xmm0, xmm1
+%if __BITS__ = 64
+    mov eax, 39
+    syscall
+%else
+    mov eax, 20
+    int 0x80
+%endif
+    jmp .full
+.full:
+    CHECK 0, doubled, 0
+    CHECK 1, other, 0, other
+%if __BITS__ = 64
+    mov eax, 13                 ; rt_sigaction(SIGSEGV, ...)
+    mov edi, 11
+    lea rsi, [fault_action]
+    xor edx, edx
+    mov r10d, 8
+    syscall
+    test rax, rax
+    jnz fail
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm1, [other]
+    paddd xmm0, xmm1
+    xor eax, eax
+faulting_load:
+    movdqu xmm0, [rax]
+resume_load:
+    CHECK 0, sum, 0
+    CHECK 1, other, 0, other
+%endif
+
+    mov ebx, 3
+    vmovdqu ymm0, [initial]
+    vmovdqa xmm0, xmm0
+    movsd xmm0, [scalar]
+    pxor xmm0, xmm0
+    CHECK 0, zero, 1
+    vmovdqu ymm0, [initial]
+    vmovdqa xmm0, xmm0
+    jmp next_tb
+next_tb:
+    movss xmm0, [scalar]
+    CHECK 0, scalar, 1
+
+    mov ebx, 4
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm1, [initial]
+    vmovdqu ymm3, [initial]
+    ; Compare-string helper writes XMM0, not its explicit XMM1 operand.
+    pcmpistrm xmm1, [letters], 8
+    CHECK 0, zero, 0
+    CHECK 1, initial, 0
+    CHECK 3, initial, 0
+
+    mov ebx, 5
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm2, [initial]
+    aesimc xmm0, [zero]
+    CHECK 0, zero, 0
+    CHECK 2, initial, 0
+    aesenc xmm0, xmm0
+    CHECK 0, aes_zero, 0
+
+    mov ebx, 6
+    vmovdqu ymm0, [initial]
+    movhpd xmm0, [other]
+    CHECK 0, mov_high, 0
+    movlpd xmm0, [initial]
+    CHECK 0, mov_high, 0
+    movhps xmm0, [initial + 8]
+    CHECK 0, initial, 0
+    movlps xmm0, [other]
+    CHECK 0, mov_low, 0
+    movlhps xmm0, xmm0
+    CHECK 0, mov_same, 0
+    vmovdqu ymm1, [other]
+    movlhps xmm0, xmm1
+    CHECK 0, mov_same, 0
+
+    mov ebx, 7
+    vmovdqu ymm0, [initial]
+    mov eax, 5
+    pinsrd xmm0, eax, 0xfe
+    CHECK 0, ins_d, 0
+%if __BITS__ = 64
+    pinsrq xmm0, [other], 0xff
+    CHECK 0, mov_high, 0
+%endif
+
+    mov ebx, 8
+    vmovdqu ymm0, [initial]
+    mov eax, 9
+    cvtsi2ss xmm0, eax
+    CHECK 0, cvt_single, 0
+    cvtsi2sd xmm0, [integer]
+    CHECK 0, cvt_double, 0
+    roundsd xmm0, xmm0, 4
+    CHECK 0, cvt_double, 0
+    cmpeqsd xmm0, xmm0
+    CHECK 0, cmp_double, 0
+    roundss xmm0, [squares_s], 0
+    CHECK 0, round_single, 0
+    cmpss xmm0, [squares_s], 7
+    CHECK 0, cmp_double, 0
+
+    mov ebx, 9
+    sqrtps xmm0, [squares_s]
+    CHECK 0, roots_s, 0
+    cvtps2pd xmm0, xmm0
+    CHECK 0, roots_d, 0
+    sqrtpd xmm0, [squares_d]
+    CHECK 0, roots_d, 0
+
+    mov ebx, 10
+    ; Give the scalar operations live XMM lanes, then repeat after a load
+    ; that makes them known zero. Both forms must preserve the YMM lanes.
+    vmovdqu ymm0, [initial]
+    cvtsi2ss xmm0, [integer]
+    addss xmm0, [squares_s]
+    CHECK 0, add_single, 0
+    cvtss2sd xmm0, [squares_s]
+    addsd xmm0, [squares_d]
+    CHECK 0, add_double, 0
+    movsd xmm0, [squares_d]
+    addsd xmm0, [squares_d]
+    CHECK 0, add_double_zero, 0
+    movss xmm0, [squares_s]
+    addss xmm0, [squares_s]
+    CHECK 0, add_single_zero, 0
+
+    mov ebx, 11
+    vmovdqu ymm0, [initial]
+    paddd xmm0, xmm0
+    CHECK 0, initial_doubled, 0
+    paddd xmm0, [other]
+    CHECK 0, sum_with_memory, 0
+    vmovdqu ymm0, [initial]
+    vmovdqa xmm0, xmm0
+    paddd xmm0, [other]
+    CHECK 0, sum, 1
+
+    mov ebx, 12
+    vmovdqu ymm0, [initial]
+    movaps xmm0, [squares_s]
+    addps xmm0, xmm0
+    CHECK 0, squares_doubled, 0
+    cvtpd2ps xmm0, [squares_d]
+    CHECK 0, narrowed, 0
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm1, [other]
+    ; PALIGNR needs two shifts and combines both XMM operands.
+    palignr xmm0, xmm1, 8
+    CHECK 0, aligned, 0
+    CHECK 1, other, 0, other
+    vmovdqu ymm0, [initial]
+    ; PINSRW reads unmodified lanes implicitly from its destination.
+    mov eax, 9
+    pinsrw xmm0, eax, 6
+    CHECK 0, ins_w, 0
+    ; This mask writes no lanes, but a memory source must still be read.
+    blendps xmm0, [other], 0
+    CHECK 0, ins_w, 0
+
+    mov ebx, 13
+    vmovdqu ymm0, [initial]
+    unpckhpd xmm0, [other]
+    CHECK 0, unpack_high, 0
+    vmovdqu ymm0, [initial]
+    shufpd xmm0, [other], 1
+    CHECK 0, shuffle, 0
+    vmovdqu ymm0, [initial]
+    shufpd xmm0, [other], 2
+    CHECK 0, shuffle_high, 0
+    movaps xmm0, [roots_s]
+    roundps xmm0, xmm0, 4
+    CHECK 0, roots_s, 0
+    dpps xmm0, [roots_s], 0xff
+    CHECK 0, dot_product, 0
+
+    mov ebx, 14
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm1, [other]
+    packssdw xmm0, xmm1
+    CHECK 0, packed_words, 0
+    CHECK 1, other, 0, other
+    vmovdqu ymm0, [initial]
+    packuswb xmm0, xmm0
+    CHECK 0, packed_bytes, 0
+    vmovdqu ymm0, [initial]
+    blendps xmm0, xmm1, 4
+    CHECK 0, blended, 0
+    vmovdqu ymm0, [initial]
+    blendps xmm0, xmm1, 0xff
+    CHECK 0, other, 0
+    vmovdqu ymm0, [initial]
+    blendpd xmm0, [other], 0xff
+    CHECK 0, other, 0
+
+    mov ebx, 15
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm1, [other]
+    paddd xmm0, xmm1
+    paddd xmm0, xmm0
+    psubd xmm0, xmm1
+    pslld xmm0, 1
+    paddd xmm1, xmm0
+    CHECK 0, chain, 0
+    CHECK 1, chain_other, 0, other
+    vmovdqu ymm0, [initial]
+    paddd xmm0, xmm0
+    paddd xmm0, [other]
+    pshufd xmm0, xmm0, 0x1b
+    CHECK 0, reversed_sum, 0
+
+    ; Scalar results are consumed before another full XMM write. SHBR
+    ; may discard the other XMM lanes, but YMM[255:128] stays live.
+    mov ebx, 32
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm1, [initial]
+    mov ecx, 2048
+.scalar_loop:
+    movsd xmm0, [squares_d]
+    addsd xmm0, xmm0
+    movsd [actual], xmm0
+    movss xmm1, [squares_s]
+    addss xmm1, xmm1
+    movss [actual+8], xmm1
+    movaps xmm0, [other]
+    movaps xmm1, [other]
+    dec ecx
+    jnz .scalar_loop
+    cmp dword [actual], 0
+    jne fail
+    cmp dword [actual+4], 0x40200000
+    jne fail
+    cmp dword [actual+8], 0x41000000
+    jne fail
+    CHECK 0, other, 0
+    CHECK 1, other, 0
+
+    xor ebx, ebx
+    jmp fail
+fail_high:
+    add ebx, 16
+fail:
+%if __BITS__ = 64
+    mov edi, ebx
+    mov eax, 60
+    syscall
+%else
+    mov eax, 1
+    int 0x80
+%endif
+
+%if __BITS__ = 64
+fault_handler:
+    lea rax, [faulting_load]
+    cmp [rdx+168], rax          ; ucontext_t.uc_mcontext.gregs[REG_RIP]
+    jne fail
+    lea rax, [resume_load]
+    mov [rdx+168], rax
+    ret
+fault_return:
+    mov eax, 15                 ; rt_sigreturn
+    syscall
+section .rodata align=8
+fault_action: dq fault_handler, 0x04000004, fault_return, 0
+%endif
+section .rodata align=32
+align 32
+initial: dd 1, 2, 3, 4, 0x12345678, 0x89abcdef, 0xfedcba98, 0x76543210
+other: dd 5, 6, 7, 8, 0x0badcafe, 0, 0, 0
+scalar: dd 0x40000000, 0, 0, 0
+scalar_reg: dd 5, 2, 3, 4
+doubled: dd 10, 12, 14, 16
+quadrupled: dd 20, 24, 28, 32
+mov_high: dd 1, 2, 5, 6
+mov_low: dd 5, 6, 3, 4
+mov_same: dd 5, 6, 5, 6
+ins_d: dd 1, 2, 5, 4
+integer: dd 9
+cvt_single: dd 0x41100000, 2, 3, 4
+cvt_double: dq 9.0
+    dd 3, 4
+cmp_double: dd -1, -1, 3, 4
+round_single: dd 0x40800000, -1, 3, 4
+squares_s: dd 4.0, 9.0, 16.0, 25.0
+roots_s: dd 2.0, 3.0, 4.0, 5.0
+squares_d: dq 4.0, 9.0
+roots_d: dq 2.0, 3.0
+add_single: dd 13.0, 2, 3, 4
+add_double: dq 8.0
+    dd 3, 4
+add_double_zero: dq 8.0, 0
+add_single_zero: dd 8.0, 0, 0, 0
+initial_doubled: dd 2, 4, 6, 8
+sum_with_memory: dd 7, 10, 13, 16
+sum: dd 6, 8, 10, 12
+squares_doubled: dd 8.0, 18.0, 32.0, 50.0
+narrowed: dd 4.0, 9.0, 0, 0
+aligned: dd 7, 8, 1, 2
+ins_w: dd 1, 2, 3, 9
+unpack_high: dd 3, 4, 7, 8
+shuffle: dd 3, 4, 5, 6
+shuffle_high: dd 1, 2, 7, 8
+dot_product: dd 54.0, 54.0, 54.0, 54.0
+packed_words: dw 1, 2, 3, 4, 5, 6, 7, 8
+packed_bytes: db 1, 0, 2, 0, 3, 0, 4, 0, 1, 0, 2, 0, 3, 0, 4, 0
+blended: dd 1, 2, 7, 4
+chain: dd 14, 20, 26, 32
+chain_other: dd 19, 26, 33, 40
+reversed_sum: dd 16, 13, 10, 7
+align 16
+zero: times 16 db 0
+aes_zero: times 16 db 0x63
+letters: times 16 db 'a'
+
+section .bss align=32
+actual: resb 32
+section .note.GNU-stack noalloc noexec nowrite progbits
