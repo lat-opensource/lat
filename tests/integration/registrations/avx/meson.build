@@ -246,6 +246,14 @@ foreach guest : [['x86_64', '64'], ['i386', '32']]
       if mode[0] != 'hard'
         # handle_arg_latx_softfpu disables AOT for all softfpu modes.
         mxcsr_args += ['--jit-only']
+        latx_integration_tests += [{
+          'name': 'test-sse-ymmh-x87-' + guest[0] + '-' + mode[0],
+          'runner': find_program('../../test-avx-regressions.py'),
+          'args': mxcsr_args + files('../../sse-ymmh-preserve.asm'),
+          'env': {'LATX_SOFTFPU': mode[1], 'LATX_SOFTFPU_FAST': mode[2],
+                  'LATX_SSE_YMMH': '1'},
+          'timeout': 120,
+        }]
       endif
       foreach mxcsr_case : mxcsr_cases
         foreach exception_option : ['0', '1']

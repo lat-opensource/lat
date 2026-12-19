@@ -376,7 +376,7 @@ bool ir1_need_calculate_any_flag(IR1_INST *ir1);
 bool tr_opt_simm12(IR1_INST *ir1);
 bool tr_opt_uimm12(IR1_INST *ir1);
 
-bool ir1_translate(IR1_INST *ir1);
+bool ir1_translate(IR1_INST *ir1, bool check_ymmh);
 
 uint8_t ir1_get_opnd_num(const IR1_INST *);
 IR1_OPND *ir1_get_opnd(const IR1_INST *, int i);

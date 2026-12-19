@@ -497,7 +497,13 @@ bool translate_movsd(IR1_INST *pir1)
         } else{
             IR2_OPND temp = load_freg_from_ir1_1(src, false, IS_INTEGER);
             if (option_enable_lasx) {
-                la_xvpickve_d(ra_alloc_xmm(ir1_opnd_base_reg_num(dest)), temp, 0);
+                IR2_OPND dst = ra_alloc_xmm(ir1_opnd_base_reg_num(dest));
+                if (option_sse_ymmh && lsenv->tr_data->ymmh_mode != YMMH_ENV) {
+                    la_xvpickve_d(temp, temp, 0);
+                    la_xvpermi_q(dst, temp, XVPERMI_Q_4_0(3, 0));
+                } else {
+                    la_xvpickve_d(dst, temp, 0);
+                }
             } else {
                 la_vandi_b(ra_alloc_xmm(ir1_opnd_base_reg_num(dest)),
                            ra_alloc_xmm(ir1_opnd_base_reg_num(dest)), 0);

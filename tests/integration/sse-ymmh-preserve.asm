@@ -26,15 +26,34 @@ global _start
 %endrep
 %endmacro
 
+%macro CHECK_SCALAR 3
+    vmovdqu ymm0, [scalar_seed_s]
+    %1ss xmm0, [%2 %+ _s]
+    CHECK 0, %3 %+ _s, 0, scalar_seed_s
+    vmovdqu ymm0, [scalar_seed_d]
+    %1sd xmm0, [%2 %+ _d]
+    CHECK 0, %3 %+ _d, 0, scalar_seed_d
+%endmacro
+
 section .text
 _start:
     mov ebx, 1
+    CHECK_SCALAR add, roots, scalar_six
+    CHECK_SCALAR sub, roots, scalar_two
+    CHECK_SCALAR mul, roots, scalar_eight
+    CHECK_SCALAR div, roots, scalar_two
+    CHECK_SCALAR sqrt, squares, scalar_two
+    CHECK_SCALAR min, roots, scalar_two
+    CHECK_SCALAR max, roots, scalar_seed
     vmovdqu ymm0, [initial]
     movss xmm0, [scalar]
     CHECK 0, scalar, 0
     vmovdqu ymm7, [initial]
     movsd xmm7, [scalar]
     CHECK 7, scalar, 0
+    vmovdqu ymm7, [initial]
+    movsd xmm7, [other]
+    CHECK 7, low_pair, 0
     vmovdqu ymm0, [initial]
     vmovdqu ymm1, [other]
     jmp .scalar_moves
@@ -68,6 +87,44 @@ _start:
     sub ecx, 1
     jnz .mixed_loop
     CHECK 1, zero_xmm, 0
+    vmovdqu ymm0, [initial]
+    pxor xmm0, xmm0
+    vptest xmm0, xmm0
+    jnz fail
+    vtestps xmm0, xmm0
+    jnz fail
+    vtestpd xmm0, xmm0
+    jnz fail
+    vptest ymm0, ymm0
+    jz fail
+    ptest xmm0, xmm0
+    jnz fail
+    vtestps ymm0, ymm0
+    jz fail
+    vtestpd ymm0, ymm0
+    jz fail
+    CHECK 0, zero_xmm, 0
+    ; An x87 helper must preserve a live AVX upper half.
+    vmovdqu ymm0, [initial]
+    fldz
+    fsin
+    fstp st0
+    CHECK 0, initial, 0
+    vmovdqu ymm0, [initial]
+    jmp .x87_only
+.x87_only:
+    fldz
+    fsin
+    fstp st0
+    jmp .check_x87
+.check_x87:
+    CHECK 0, initial, 0
+    vmovdqu ymm0, [initial]
+    pxor xmm0, xmm0
+    fldz
+    fsin
+    fstp st0
+    CHECK 0, zero_xmm, 0
     vmovdqu ymm0, [other]
 %assign reg 1
 %rep 6
@@ -514,6 +571,14 @@ cvt_double: dq 9.0
 cmp_double: dd -1, -1, 3, 4
 round_single: dd 0x40800000, -1, 3, 4
 squares_s: dd 4.0, 9.0, 16.0, 25.0
+scalar_seed_s: dd 4.0, 2, 3, 4, 5, 6, 7, 8
+scalar_seed_d: dq 4.0, 3, 5, 7
+scalar_two_s: dd 2.0, 2, 3, 4
+scalar_two_d: dq 2.0, 3
+scalar_six_s: dd 6.0, 2, 3, 4
+scalar_six_d: dq 6.0, 3
+scalar_eight_s: dd 8.0, 2, 3, 4
+scalar_eight_d: dq 8.0, 3
 roots_s: dd 2.0, 3.0, 4.0, 5.0
 squares_d: dq 4.0, 9.0
 roots_d: dq 2.0, 3.0

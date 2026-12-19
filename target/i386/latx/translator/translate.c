@@ -5,6 +5,7 @@
  */
 
 #include "lsenv.h"
+#include "hbr.h"
 #include "reg-alloc.h"
 #include "flag-lbt.h"
 #include <string.h>
@@ -721,14 +722,39 @@ static void switch_ymmh(bool split)
     t->ymmh_mode = mode;
 }
 
-/* Unlike legacy SSE, VEX.128 works with either high-half owner. */
+/* Prefer CPU state unless another instruction needs full host registers. */
 enum { YMMH_EITHER = YMMH_ENV + 1 };
 
 static int vector_mode(IR1_INST *ir1)
 {
     int opcode = ir1->info->x86.opcode[0];
     switch (ir1_opcode(ir1)) {
+    /* The normal scalar writeback inserts one lane and keeps YMMH.
+     * SHBR can instead write directly into the destination register. */
+    case dt_X86_INS_ADDSD:
+    case dt_X86_INS_SUBSD:
+    case dt_X86_INS_MULSD:
+    case dt_X86_INS_DIVSD:
+    case dt_X86_INS_SQRTSD:
+    case dt_X86_INS_MINSD:
+    case dt_X86_INS_MAXSD:
+        return shbr_uses_direct_xmm_write(ir1, true) ? YMMH_ENV : YMMH_UNKNOWN;
+    case dt_X86_INS_ADDSS:
+    case dt_X86_INS_SUBSS:
+    case dt_X86_INS_MULSS:
+    case dt_X86_INS_DIVSS:
+    case dt_X86_INS_SQRTSS:
+    case dt_X86_INS_MINSS:
+    case dt_X86_INS_MAXSS:
+        return shbr_uses_direct_xmm_write(ir1, false) ? YMMH_ENV : YMMH_UNKNOWN;
     case dt_X86_INS_MOVSD:
+        /* A direct SHBR load cannot merge the old upper half. */
+        if (ir1_get_opnd_num(ir1) == 2 &&
+            ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0)) &&
+            ir1_opnd_is_mem(ir1_get_opnd(ir1, 1))) {
+            return shbr_uses_direct_xmm_write(ir1, true) ? YMMH_ENV : YMMH_EITHER;
+        }
+        return YMMH_UNKNOWN;
     case dt_X86_INS_MOVAPS:
     case dt_X86_INS_MOVUPS:
     case dt_X86_INS_MOVAPD:
@@ -749,7 +775,13 @@ static int vector_mode(IR1_INST *ir1)
     case dt_X86_INS_COMISS:
     case dt_X86_INS_UCOMISD:
     case dt_X86_INS_UCOMISS:
+    case dt_X86_INS_PTEST:
         return YMMH_UNKNOWN;
+    case dt_X86_INS_VPTEST:
+    case dt_X86_INS_VTESTPS:
+    case dt_X86_INS_VTESTPD:
+        /* These only set flags, but wide forms read both upper halves. */
+        return ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0)) ? YMMH_UNKNOWN : YMMH_HOST;
     default:
         break;
     }
@@ -1994,7 +2026,7 @@ static void reset_aes_table_cache_for_non_aes(IR1_INST *ir1)
     }
 }
 
-bool ir1_translate(IR1_INST *ir1)
+bool ir1_translate(IR1_INST *ir1, bool check_ymmh)
 {
     /* Pattern translators also overwrite the cached table's temporary GPR. */
     reset_aes_table_cache_for_non_aes(ir1);
@@ -2024,7 +2056,7 @@ bool ir1_translate(IR1_INST *ir1)
         int opnd_num = ir1_get_opnd_num(ir1);
 
         /* Materialize only YMM registers that this instruction reads. */
-        if (option_sse_ymmh) {
+        if (check_ymmh) {
             int mode = vector_mode(ir1);
             if (mode == YMMH_EITHER) {
                 mode = lsenv->tr_data->ymmh_mode == YMMH_HOST ?
@@ -2503,11 +2535,15 @@ int tr_ir2_generate(struct TranslationBlock *tb)
 
     IR2_OPND cold, body;
     bool cold_guard = false;
+    /* The entry guard covers every instruction up to and including the
+     * first fixed owner. Only the remaining instructions need rechecking. */
+    int ymmh_checked = option_sse_ymmh ? 0 : ir1_nr;
     if (option_enable_lasx && option_sse_ymmh &&
         !lsenv->tr_data->first_ir2) {
         int entry_mode = YMMH_UNKNOWN;
         for (int j = 0; j < ir1_nr; ++j) {
             int mode = vector_mode(pir1 + j);
+            ymmh_checked = j + 1;
             if (mode == YMMH_EITHER) {
                 entry_mode = YMMH_ENV;
             } else if (mode != YMMH_UNKNOWN) {
@@ -2666,7 +2702,7 @@ int tr_ir2_generate(struct TranslationBlock *tb)
             gen_softfpu_helper_prologue(pir1);
         }
 
-        bool translation_success = ir1_translate(pir1);
+        bool translation_success = ir1_translate(pir1, i >= ymmh_checked);
         if (!translation_success) {
 #ifdef CONFIG_LATX_TU
             tb->s_data->tu_tb_mode = BAD_TB;
