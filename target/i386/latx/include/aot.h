@@ -138,6 +138,7 @@ typedef struct aot_tb {
     uint16_t first_jmp_align;
     uint8_t last_ir1_type;
     uint8_t eflag_use;
+    uint8_t ymmh_guard;
     int8_t canlink[2];
 #ifdef CONFIG_LATX_PROFILER
     /* Static IR2 count in the existing profiler measurement-exclusion metric.

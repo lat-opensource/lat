@@ -106,6 +106,7 @@ inline static TranslationBlock *creat_tb(aot_tb *p_aot_tb, abi_ulong start,
     tb->eflags_target_arg[2] = p_aot_tb->eflags_target_arg[2];
 #endif
     tb->eflag_use = p_aot_tb->eflag_use;
+    tb->ymmh_guard = p_aot_tb->ymmh_guard;
 #ifdef CONFIG_LATX_SMC_OPT
     if (tb->bool_flags & TBSMC_OPTED_MASK) {
         tb->smc_data = TBSMC_OPTED_MASK;

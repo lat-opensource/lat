@@ -1718,6 +1718,7 @@ void submit_sse_flags_to_mxcsr(IR2_OPND mxcsr_opnd);
 void clear_sse_fcsr_flags(void);
 
 int generate_native_rotate_fpu_by(void *code_buf);
+uintptr_t latx_link_entry(TranslationBlock *from, TranslationBlock *to);
 void generate_context_switch_bt_to_native(void *code_buf);
 void generate_context_switch_native_to_bt(void);
 

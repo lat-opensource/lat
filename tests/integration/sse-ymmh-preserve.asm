@@ -101,6 +101,35 @@ _start:
 .full:
     CHECK 0, doubled, 0
     CHECK 1, other, 0, other
+
+    ; Direct links may bypass a guard only while the owner stays the same.
+    ; Include scalar work before the first vector instruction on each edge.
+    mov ecx, 32
+    xor edx, edx
+.avx_entry:
+    inc edx
+    vmovdqu ymm0, [initial]
+    vmovdqu ymm1, [other]
+    jmp .sse_entry
+.sse_entry:
+    inc edx
+    movaps xmm0, xmm1
+    mov eax, 3
+.sse_loop:
+    inc edx
+    paddd xmm0, xmm1
+    dec eax
+    jnz .sse_loop
+    jmp .avx_read
+.avx_read:
+    inc edx
+    vmovdqu ymm2, ymm0
+    dec ecx
+    jnz .avx_entry
+    cmp edx, 32 * 6
+    jne fail
+    CHECK 2, quadrupled, 0
+    CHECK 1, other, 0, other
 %if __BITS__ = 64
     mov eax, 13                 ; rt_sigaction(SIGSEGV, ...)
     mov edi, 11
