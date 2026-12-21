@@ -917,12 +917,12 @@ bool translate_iretq(IR1_INST *pir1)
 
 bool translate_ret_without_ss_opt(IR1_INST *pir1)
 {
-    /* 1. load ret_addr into $25 */
+    /* A 32-bit EIP must stay zero-extended even above 2 GiB. */
     IR2_OPND esp_opnd = ra_alloc_gpr(esp_index);
     IR2_OPND return_addr_opnd = ra_alloc_dbt_arg2();
 #ifndef TARGET_X86_64
     load_ireg_from_ir1_2(return_addr_opnd, &esp_mem32_ir1_opnd,
-                         UNKNOWN_EXTENSION, false);
+                         ZERO_EXTENSION, false);
     la_bstrpick_d(esp_opnd, esp_opnd, 31, 0);
 #else
     if (CODEIS64) {
@@ -930,7 +930,7 @@ bool translate_ret_without_ss_opt(IR1_INST *pir1)
                          UNKNOWN_EXTENSION, false);
     } else {
         load_ireg_from_ir1_2(return_addr_opnd, &esp_mem32_ir1_opnd,
-                             UNKNOWN_EXTENSION, false);
+                             ZERO_EXTENSION, false);
         la_bstrpick_d(esp_opnd, esp_opnd, 31, 0);
     }
 #endif
