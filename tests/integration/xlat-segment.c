@@ -154,6 +154,65 @@ static u8 xlat_fs_addr32(u64 base, u8 idx)
 }
 #endif
 
+/* Linux places si_addr after three ints, aligned to pointer width. */
+struct fault_info {
+    int signo, error, code;
+    unsigned long addr;
+};
+
+static void on_fault(int sig, struct fault_info *info, void *context)
+{
+    syscall1(SYS_EXIT, sig == 11 && info->code == 1 && info->addr == 0x7e ?
+             0 : 1);
+    __builtin_unreachable();
+}
+
+#ifdef __x86_64__
+__attribute__((naked)) static void restore_signal(void)
+{
+    __asm__("mov $15, %eax; syscall");
+}
+#endif
+
+static int check_addr32_wrap(void)
+{
+    static const struct {
+        void (*handler)(int, struct fault_info *, void *);
+        unsigned long flags;
+        unsigned long restorer;
+        unsigned long long mask;
+    } action = {
+#ifdef __x86_64__
+        on_fault, 0x04000004 /* SA_RESTORER | SA_SIGINFO */,
+        (unsigned long)restore_signal, 0
+#else
+        on_fault, 4 /* SA_SIGINFO */, 0, 0
+#endif
+    };
+    long ret;
+
+#ifdef __x86_64__
+    register long size __asm__("r10") = 8;
+
+    __asm__ volatile("syscall" : "=a"(ret)
+                     : "a"(13), "D"(11), "S"(&action), "d"(0), "r"(size)
+                     : "rcx", "r11", "memory");
+#else
+    __asm__ volatile("int $0x80" : "=a"(ret)
+                     : "a"(174), "b"(11), "c"(&action), "d"(0), "S"(8)
+                     : "memory");
+#endif
+    if (ret == 0) {
+        /* The sum must wrap into the unmapped first page before the load. */
+#ifdef __x86_64__
+        xlat_addr32(0xffffffff, 0x7f);
+#else
+        xlat_default(0xffffffff, 0x7f);
+#endif
+    }
+    return 1;
+}
+
 void _start(void)
 {
     u64 pa = (u64)(unsigned long)buf.a;
@@ -201,6 +260,9 @@ void _start(void)
     fail |= xlat_fs_addr16(0xffff, 1) != wide[0] ? 0x20 : 0;
 #endif
 
+    if (!fail) {
+        fail = check_addr32_wrap();
+    }
     syscall1(SYS_EXIT, fail);
     for (;;) {
         __asm__ volatile("pause");
