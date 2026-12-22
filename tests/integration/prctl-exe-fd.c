@@ -8,12 +8,18 @@ typedef unsigned long long u64;
 typedef unsigned int u32;
 
 #if defined(__x86_64__)
+#define NR_setrlimit 160
+#define NR_readlink 89
+#define NR_readlinkat 267
 #define NR_close 3
 #define NR_dup 32
 #define NR_openat 257
 #define NR_prctl 157
 #define NR_exit_group 231
 #else
+#define NR_setrlimit 75
+#define NR_readlink 85
+#define NR_readlinkat 305
 #define NR_close 6
 #define NR_dup 41
 #define NR_openat 295
@@ -21,6 +27,7 @@ typedef unsigned int u32;
 #define NR_exit_group 252
 #endif
 
+#define RLIMIT_NOFILE 7
 #define AT_FDCWD (-100)
 #define O_RDWR 2
 #define PR_SET_MM 35
@@ -77,6 +84,36 @@ static long syscall5(long nr, long arg1, long arg2, long arg3, long arg4,
                      : "memory");
 #endif
     return ret;
+}
+
+static int check_exe_link(void)
+{
+    static const unsigned long limit[] = { 3, 3 };
+    static const char path[] = "/proc/self/exe";
+    char before[4096], after[4096];
+    long len, i;
+
+    len = syscall5(NR_readlink, (long)path, (long)before, sizeof(before), 0, 0);
+    if (len <= 0 || syscall5(NR_setrlimit, RLIMIT_NOFILE, (long)limit,
+                             0, 0, 0)) {
+        return 30;
+    }
+    /* No spare descriptors, then only stdin available. */
+    if (syscall5(NR_readlinkat, AT_FDCWD, (long)path, (long)after,
+                 sizeof(after), 0) != len) {
+        return 31;
+    }
+    for (i = 0; i < len; i++) {
+        if (before[i] != after[i]) {
+            return 32;
+        }
+    }
+    syscall1(NR_close, 0);
+    if (syscall5(NR_readlink, (long)path, (long)after, sizeof(after),
+                 0, 0) != len) {
+        return 33;
+    }
+    return 0;
 }
 
 static int check_standard_fds(void)
@@ -153,7 +190,8 @@ int test_main(unsigned long *stack)
     if (ret) {
         return ret;
     }
-    return check_standard_fds();
+    ret = check_standard_fds();
+    return ret ? ret : check_exe_link();
 }
 
 #if defined(__x86_64__)
