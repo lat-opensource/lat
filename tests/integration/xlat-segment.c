@@ -119,6 +119,18 @@ static u8 xlat_fs(u64 base, u8 idx)
 }
 
 #ifndef __x86_64__
+/* Borrow the FS selector for DS only while executing XLAT. */
+static u8 xlat_nonflat_ds(u32 base, u8 idx)
+{
+    __asm__ volatile("mov %%ds, %%dx\n\t"
+                     "mov %%fs, %%cx\n\t"
+                     "mov %%cx, %%ds\n\t"
+                     "xlatb\n\t"
+                     "mov %%dx, %%ds"
+                     : "+a"(idx) : "b"(base) : "ecx", "edx", "memory");
+    return idx;
+}
+
 static u8 xlat_fs_addr16(u64 base, u8 idx)
 {
     u8 al = idx;
@@ -245,6 +257,7 @@ void _start(void)
     }
 #else
     fail |= set_fs_base((u32)delta) ? 4 : 0;
+    fail |= xlat_nonflat_ds(pa, 1) != buf.b[1] ? 8 : 0;
 
     for (i = 0; i < 256; i += 0x3f) {
         fail |= xlat_fs(pa, (u8)i) != buf.b[i] ? 0x10 : 0;
