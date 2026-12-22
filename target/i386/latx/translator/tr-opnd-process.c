@@ -11,6 +11,11 @@
 #include "lsenv.h"
 #include "translate.h"
 #include "larchintrin.h"
+#if defined(CONFIG_LATX_AOT) && defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64)
+#include "aot.h"
+#include "latc-bundle-loader.h"
+#include "qemu/bswap.h"
+#endif
 
 int have_scq(void)
 {
@@ -150,26 +155,69 @@ void load_ireg_from_guest_addr(IR2_OPND opnd2, uint64 value)
 
     int32 hi32 = value >> 32;
     int32 lo32 = value & 0xffffffff;
+    bool wide_slot = hi32 || (lo32 & 0x80000000);
+#if defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64)
+    /* Large PE32 modules can require a third level of guest-address slots. */
+    const TranslationBlock *tb = lsenv->tr_data->curr_tb;
+    if (latc_bundle_pe_source_fd() >= 0 &&
+        !(tb->flags & HF_CS64_MASK)) {
+        wide_slot = true;
+    }
+#endif
     la_lu12i_w(opnd2, lo32 >> 12);
     la_ori(opnd2, opnd2, lo32 & 0xfff);
-    if (hi32 || (lo32 & 0x80000000)) {
+    if (wide_slot) {
         la_lu32i_d(opnd2, hi32 & 0xfffff);
     }
     return;
 }
 #endif
 
-/**
-@load an ir1 immediate operand to a specific ir2 register operand
-@param the ir2 operand
-@param the ir1 immediate operand
-@return the ir2 register operand
-*/
+bool try_load_pe32_relocated_imm32(IR2_OPND opnd2, IR1_OPND *opnd1,
+                                  EXTENSION_MODE em)
+{
+#if defined(CONFIG_LATX_AOT) && defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64)
+    if (option_aot && in_pre_translate && !CODEIS64 && ir1_opnd_size(opnd1) == 32) {
+        IR1_INST *ir1 = lsenv->tr_data->curr_ir1_inst;
+        /* These paths consume the immediate only as a materialized value. */
+        bool supported = false;
+        if (ir1 && ir1_opcode(ir1) == dt_X86_INS_PUSH) {
+            supported = ir1_opnd_num(ir1) == 1 &&
+                        ir1_get_opnd(ir1, 0) == opnd1;
+        } else if (ir1 && (ir1_opcode(ir1) == dt_X86_INS_CMP ||
+                           ir1_opcode(ir1) == dt_X86_INS_MOV)) {
+            supported = ir1_opnd_num(ir1) == 2 &&
+                        ir1_get_opnd(ir1, 1) == opnd1 &&
+                        ir1_opnd_size(ir1_get_opnd(ir1, 0)) == 32;
+        }
+        if (supported) {
+            const struct dt_x86 *x86 = &ir1->info->x86;
+            uint32_t value = ir1_opnd_uimm(opnd1), rva;
+            unsigned off = x86->imm_offset;
+            if (x86->imm_size == 4 && off && off + 4 <= ir1->info->size &&
+                ldl_le_p(ir1->info->bytes + off) == value &&
+                latc_bundle_pe32_highlow_field(ir1_addr(ir1) + off, value, &rva)) {
+                do_aot_load_guest_addr_at(opnd2, value, LOAD_CALL_TARGET, rva,
+                                          aot_get_call_offset(value));
+                if (em != ZERO_EXTENSION) {
+                    la_addi_w(opnd2, opnd2, 0);
+                }
+                return true;
+            }
+        }
+    }
+#endif
+    return false;
+}
+
 static void load_ireg_from_ir1_imm(IR2_OPND opnd2, IR1_OPND *opnd1,
-                                   EXTENSION_MODE em)
+                                  EXTENSION_MODE em)
 {
     lsassert(ir2_opnd_is_ireg(&opnd2));
     lsassert(ir1_opnd_is_imm(opnd1));
+    if (try_load_pe32_relocated_imm32(opnd2, opnd1, em)) {
+        return;
+    }
     if (em == ZERO_EXTENSION) {
         ulongx value = ir1_opnd_uimm(opnd1);
         li_d(opnd2, value);
@@ -1715,12 +1763,13 @@ void set_high128_xreg_to_zero(IR2_OPND opnd)
     }
 
     index = mapped_ymm_index(opnd);
-    if (index >= 0) {
+    /* The exported AOT PC map only carries the stack delta. */
+    if (index >= 0 && !in_pre_translate) {
         lsenv->tr_data->ymmh_zero_pending |= UINT16_C(1) << index;
         return;
     }
 
-    /* Floating-point temporaries can be consumed as 256-bit values now. */
+    /* Temporaries and pretranslated code need the physical zero immediately. */
     emit_high128_clear(opnd);
 }
 

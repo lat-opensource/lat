@@ -8,8 +8,11 @@
 #include "qemu/error-report.h"
 #include "reg-alloc.h"
 #include "flag-lbt.h"
+#include "lat-eflags-link.h"
 #include <string.h>
 #include "latx-options.h"
+#include "latc-aot-v2-coverage.h"
+#include "lat-translation-config.h"
 #include "fpu/softfloat.h"
 #include "profile.h"
 #include "translate.h"
@@ -21,6 +24,9 @@
 #include "latx-smc.h"
 #include "jrra.h"
 #include "latx-native-asm.h"
+#include "qemu.h"
+#include "ts.h"
+#include "hbr.h"
 
 extern void *helper_tb_lookup_ptr(CPUArchState *);
 static int ss_generate_match_fail_native_code(void* code_buf);
@@ -97,6 +103,26 @@ int XMM_USEDEF_TO_SAVE = 0xffff;
 
 struct lat_lock lat_lock[16];
 
+void tr_provenance_move_stub(TranslationBlock *tb, uint32_t old_offset,
+                             uint32_t new_offset)
+{
+    if (!tb->numeric_provenance_words) {
+        return;
+    }
+    for (guint i = 0; i < tb->numeric_provenance_words->len; i++) {
+        TrNumericWord *record = &g_array_index(tb->numeric_provenance_words,
+                                               TrNumericWord, i);
+        if (record->offset >= old_offset) {
+            uint64_t moved = (uint64_t)new_offset + record->offset - old_offset;
+            if (moved > UINT32_MAX) {
+                g_clear_pointer(&tb->numeric_provenance_words, g_array_unref);
+                return;
+            }
+            record->offset = moved;
+        }
+    }
+}
+
 void tr_init(void *tb)
 {
     TRANSLATION_DATA *t = lsenv->tr_data;
@@ -107,7 +133,14 @@ void tr_init(void *tb)
               "trying to translate (TB*)%p before (TB*)%p finishes.\n", tb,
               t->curr_tb);
     t->curr_tb = tb;
+    if (tb) {
+        TranslationBlock *block = tb;
+        g_clear_pointer(&block->numeric_provenance_words, g_array_unref);
+    }
     t->curr_ir1_inst = NULL;
+#ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
+    t->sp_delta = 0;
+#endif
     t->ymmh_zero_pending = 0;
 
     /* Each TB must establish its own native SSE rounding mode. */
@@ -124,6 +157,24 @@ void tr_init(void *tb)
     }
     t->ir2_inst_num_current = 0;
     t->real_ir2_inst_num = 0;
+
+    bool provenance;
+    if (aot_translation_trace) {
+        provenance = aot_translation_trace->provenance;
+    } else {
+        const char *setting = getenv("LATC_TRACE_PROVENANCE");
+        provenance = setting && !strcmp(setting, "1");
+    }
+    if (provenance) {
+        if (!t->numeric_provenance) {
+            t->numeric_provenance = g_hash_table_new_full(g_direct_hash,
+                                                        g_direct_equal,
+                                                        NULL, g_free);
+        }
+        g_hash_table_remove_all(t->numeric_provenance);
+    } else {
+        g_clear_pointer(&t->numeric_provenance, g_hash_table_destroy);
+    }
 
     /* reset ir2 first/last/num */
     t->first_ir2 = NULL;
@@ -155,6 +206,9 @@ void tr_fini(bool check_the_extension)
     /* set current tb and ir1 */
     t->curr_tb = NULL;
     t->curr_ir1_inst = NULL;
+#ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
+    t->sp_delta = 0;
+#endif
 
     /* reset ir2 array */
     t->ir2_inst_num_current = 0;
@@ -176,31 +230,42 @@ void tr_fini(bool check_the_extension)
 /* func to access QEMU's data */
 static inline uint8_t cpu_read_code_via_qemu(void *cpu, ADDRX pc)
 {
+    if (aot_parallel_translate) {
+        return *(const uint8_t *)g2h_untagged(pc);
+    }
     return cpu_ldub_code((CPUX86State *)cpu, (target_ulong)pc);
 }
 
 #ifdef CONFIG_LATX_TU
-static char insn_info[MAX_IR1_IN_TU * IR1_INST_SIZE] = {0};
-static IR1_INST ir1_list_rel[MAX_IR1_IN_TU];
+/*
+ * These buffers are tens of MiB.  Keeping them in static TLS leaves newly
+ * created AOT compiler threads with almost no usable stack on LoongArch.
+ */
+static __thread char *insn_info;
+static __thread IR1_INST *ir1_list_rel;
 #else
 /* we creat an array to fill all 255 ir1's info. */
 #ifdef CONFIG_LATX_TU
-static char insn_info[MAX_TB_IN_TU * MAX_IR1_NUM_PER_TB * IR1_INST_SIZE] = {0};
+static __thread char insn_info[MAX_TB_IN_TU * MAX_IR1_NUM_PER_TB * IR1_INST_SIZE];
 #else
-static char insn_info[MAX_IR1_NUM_PER_TB * IR1_INST_SIZE] = {0};
+static __thread char insn_info[MAX_IR1_NUM_PER_TB * IR1_INST_SIZE];
 #endif
-static IR1_INST ir1_list[MAX_IR1_NUM_PER_TB];
+static __thread IR1_INST ir1_list[MAX_IR1_NUM_PER_TB];
 #endif
 
 IR1_INST *get_ir1_list(struct TranslationBlock *tb, ADDRX pc, int max_insns)
 {
-    static uint8_t inst_cache[TCG_MAX_INSNS];
+    static __thread uint8_t inst_cache[TCG_MAX_INSNS];
     uint8_t  *pins = inst_cache;
     IR1_INST *pir1 = NULL;
     void *pir1_base = insn_info;
     ADDRX start_pc = pc;
 
 #ifdef CONFIG_LATX_TU
+    if (unlikely(insn_info == NULL)) {
+        insn_info = g_malloc(MAX_IR1_IN_TU * IR1_INST_SIZE);
+        ir1_list_rel = g_new(IR1_INST, MAX_IR1_IN_TU);
+    }
     uint32_t *ir1_num_in_tu = &(tu_data->ir1_num_in_tu);
     if (tb->s_data->tu_tb_mode == TB_GEN_CODE) {
         *ir1_num_in_tu = 0;
@@ -249,6 +314,14 @@ IR1_INST *get_ir1_list(struct TranslationBlock *tb, ADDRX pc, int max_insns)
         pir1 = &ir1_list[ir1_num];
         /* get next pc */
         pc = ir1_disasm(pir1, inst_cache, pc, ir1_num, pir1_base);
+        if (pir1->info && ir1_static_export_rejected(pir1)) {
+            tb->icount = 0;
+            tb->size = 0;
+#ifdef CONFIG_LATX_TU
+            tb->s_data->tu_tb_mode = TU_TB_MODE_BROKEN;
+#endif
+            return NULL;
+        }
         if (pir1->info == NULL) {
             fprintf(stderr, "invalid assembly pc: " TARGET_FMT_lx "\n", pc);
 #if defined(CONFIG_LATX_TU)
@@ -378,7 +451,8 @@ int label_dispose(TranslationBlock *tb, TRANSLATION_DATA *lat_ctx)
     int ir2_num = 0;
     IR2_INST *ir2_current = lat_ctx->first_ir2;
     while (ir2_current != NULL) {
-        if (ir2_opcode(ir2_current) == LISA_LABEL) {
+        IR2_OPCODE opcode = (IR2_OPCODE)ir2_current->_opcode;
+        if (opcode == LISA_LABEL) {
             int label_num = ir2_opnd_label_id(&ir2_current->_opnd[0]);
             lsassertm(ir2_label[label_num] == -1,
                       "label %d is in multiple positions\n", label_num);
@@ -394,14 +468,15 @@ int label_dispose(TranslationBlock *tb, TRANSLATION_DATA *lat_ctx)
             }
         } else
 #endif
-        if (ir2_opcode(ir2_current) > LISA_PSEUDO_END) {
+        if (opcode > LISA_PSEUDO_END) {
             ir2_num++;
         } else {
             /* we need do some relocate works */
             ir2_current =
                 ir2_relocate(lat_ctx, ir2_current, &ir2_num, ir2_label, ir2_data);
         }
-        ir2_current = ir2_next(ir2_current);
+        ir2_current = ir2_current->_next == -1 ? NULL :
+            lat_ctx->ir2_inst_array + ir2_current->_next;
     }
 
     /**
@@ -418,7 +493,7 @@ int label_dispose(TranslationBlock *tb, TRANSLATION_DATA *lat_ctx)
         int i, label_id;
 
         if (use_indirect_jmp(tb)) {
-            /* unlink indirect_jmp for signal */
+            /* Resolve the start of the indirect dispatch glue. */
             label_id = tb->jmp_indirect;
             if (label_id != TB_JMP_RESET_OFFSET_INVALID) {
                 tb->jmp_indirect = ir2_label[label_id];
@@ -475,38 +550,39 @@ int label_dispose(TranslationBlock *tb, TRANSLATION_DATA *lat_ctx)
     ir2_num = 0;
     ir2_current = lat_ctx->first_ir2;
     while (ir2_current != NULL) {
-        IR2_OPCODE opcode = ir2_opcode(ir2_current);
-        if (ir2_opcode_is_branch(opcode) || ir2_opcode_is_f_branch(opcode)) {
+        IR2_OPCODE opcode = (IR2_OPCODE)ir2_current->_opcode;
+        bool is_branch = (opcode >= LISA_BEQZ && opcode <= LISA_BCNEZ) ||
+                         (opcode >= LISA_B && opcode <= LISA_BGEU) ||
+                         opcode == LISA_FAR_JUMP;
+        if (is_branch) {
             IR2_OPND *label_opnd = NULL;
-            if (ir2_opcode(ir2_current) == LISA_B ||
-                ir2_opcode(ir2_current) == LISA_BL) {
+            if (opcode == LISA_B || opcode == LISA_BL) {
                 label_opnd = &ir2_current->_opnd[0];
-            } else if (ir2_opcode_is_branch_with_3opnds(opcode)) {
+            } else if (opcode >= LISA_BEQ && opcode <= LISA_BGEU) {
                 label_opnd = &ir2_current->_opnd[2];
-            } else if (ir2_opcode_is_f_branch(opcode) ||
-                       ir2_opcode_is_branch_with_2opnds(opcode)) {
+            } else if (opcode == LISA_BCEQZ || opcode == LISA_BCNEZ ||
+                       opcode == LISA_BEQZ || opcode == LISA_BNEZ) {
                 label_opnd = &ir2_current->_opnd[1];
             }
-            if (label_opnd && ir2_opnd_is_label(label_opnd)) {
+            if (label_opnd && label_opnd->_type == IR2_OPND_LABEL) {
                 int label_num = label_opnd->_label_id;
                 lsassert(label_num >= 0 &&
                          label_num < lat_ctx->label_num);
                 lsassertm(ir2_label[label_num] != -1,
                           "label %d is not inserted\n", label_num);
                 int target_ir2_num = ir2_label[label_num] >> 2;
-                ir2_opnd_convert_label_to_imm(label_opnd,
-                                              target_ir2_num - ir2_num);
+                label_opnd->_type = IR2_OPND_IMM;
+                label_opnd->_imm32 = target_ir2_num - ir2_num;
             }
         }
 
-        if (ir2_opcode(ir2_current) != LISA_LABEL &&
-            ir2_opcode(ir2_current) != LISA_X86_INST &&
-            ir2_opcode(ir2_current) != LISA_PROFILE) {
+        if (opcode != LISA_LABEL && opcode != LISA_X86_INST &&
+            opcode != LISA_PROFILE) {
             ir2_num++;
-            lsassert(ir2_opcode(ir2_current) == LISA_CODE ||
-                     ir2_opcode(ir2_current) > LISA_PSEUDO_END);
+            lsassert(opcode == LISA_CODE || opcode > LISA_PSEUDO_END);
         }
-        ir2_current = ir2_next(ir2_current);
+        ir2_current = ir2_current->_next == -1 ? NULL :
+            lat_ctx->ir2_inst_array + ir2_current->_next;
     }
 
 #ifdef CONFIG_LATX_PROFILER
@@ -567,15 +643,15 @@ int tr_ir2_assemble(const void *code_start_addr, const IR2_INST *pir2)
 #endif
 
     while (pir2 != NULL) {
+        IR2_OPCODE opcode = (IR2_OPCODE)pir2->_opcode;
 #if defined(CONFIG_LATX_PROFILER) && defined(CONFIG_LATX_DEBUG)
-        if (ir2_opcode(pir2) == LISA_PROFILE) {
+        if (opcode == LISA_PROFILE) {
             ir2_id++;
             pir2 = ir2_next(pir2);
             continue;
         } else
 #endif
-        if (ir2_opcode(pir2) != LISA_LABEL &&
-            ir2_opcode(pir2) != LISA_X86_INST) {
+        if (opcode != LISA_LABEL && opcode != LISA_X86_INST) {
             uint32 result = ir2_assemble(pir2);
 
 #ifdef CONFIG_LATX_DEBUG
@@ -587,13 +663,34 @@ int tr_ir2_assemble(const void *code_start_addr, const IR2_INST *pir2)
 #endif
 
             *(uint32 *)code_addr = result;
+            if (lsenv->tr_data->numeric_provenance &&
+                lsenv->tr_data->curr_tb) {
+                TranslationBlock *tb = lsenv->tr_data->curr_tb;
+                bool numeric = ir2_has_numeric_provenance(pir2);
+                const char *native_out = getenv("LATC_NATIVE_IMAGE_OUT");
+                if (numeric && in_pre_translate && native_out && *native_out) {
+                    if (!tb->numeric_provenance_words) {
+                        tb->numeric_provenance_words =
+                            g_array_new(FALSE, FALSE, sizeof(TrNumericWord));
+                    }
+                    TrNumericWord record = { (unsigned)code_nr * 4, result };
+                    g_array_append_val(tb->numeric_provenance_words, record);
+                }
+                fprintf(stderr,
+                        "latc: provenance-stage=tb-assembly pc=0x%llx "
+                        "offset=%u word=0x%08x origin=%s certified=0\n",
+                        (unsigned long long)tb->pc, (unsigned)code_nr * 4,
+                        result, numeric ?
+                        "numeric-bits" : "unknown");
+            }
             code_addr = code_addr + 4;
             code_nr += 1;
         }
 #ifdef CONFIG_LATX_DEBUG
         ir2_id++;
 #endif
-        pir2 = ir2_next(pir2);
+        pir2 = pir2->_next == -1 ? NULL :
+            lsenv->tr_data->ir2_inst_array + pir2->_next;
     }
 
     return code_nr;
@@ -2142,19 +2239,23 @@ bool ir1_translate(IR1_INST *ir1)
 
 static inline void tr_init_for_each_ir1_in_tb(IR1_INST *pir1, int nr, int index)
  {
+    IR2_OPND ir2_opnd_addr;
+
     lsenv->tr_data->curr_ir1_inst = pir1;
     lsenv->tr_data->curr_ir1_count = index;
 
     /* TODO: this addr only stored low 32 bits */
 #ifdef CONFIG_LATX_INSTS_PATTERN
-    if (pir1->instptn.opc == INSTPTN_OPC_NOP_DIV) {}
-    else
-#endif
-    {
-        IR2_OPND ir2_opnd_addr;
-        ir2_opnd_build(&ir2_opnd_addr, IR2_OPND_IMM, ir1_addr(pir1));
-        la_x86_inst(ir2_opnd_addr);
+    if (pir1->instptn.opc == INSTPTN_OPC_NOP_DIV) {
+        return;
     }
+#endif
+    if (SHBR_FUSED_MEM64_PAIR(pir1)) {
+        return;
+    }
+
+    ir2_opnd_build(&ir2_opnd_addr, IR2_OPND_IMM, ir1_addr(pir1));
+    la_x86_inst(ir2_opnd_addr);
 }
 
 bool need_trace;
@@ -2503,7 +2604,7 @@ int tr_ir2_generate(struct TranslationBlock *tb)
                     if (has_base) {
                         base_op = ir1_opnd_base_reg_num(opnd);
                     }
-                    if (has_index) {
+                    if (has_index && ir1_opnd_index_is_gpr(opnd)) {
                         index_op = ir1_opnd_index_reg_num(opnd);
                         scale = ir1_opnd_scale(opnd);
                         if (scale != 1 && scale != 2 && scale != 4 &&
@@ -2525,16 +2626,23 @@ int tr_ir2_generate(struct TranslationBlock *tb)
     }
 #endif
     for (i = 0; i < ir1_nr; ++i) {
+#ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
+        if (!latx_sp_merge_can_delay(pir1)) {
+            latx_sp_merge_flush();
+        }
+#endif
         /*
          * handle segv scenario, store host pc to gen_insn_data and encode to a BYTE
          * at the end of TB translate cache.
          */
         tcg_ctx->gen_insn_data[i][0] = pir1->info->address;
-        /* Preserve logical upper zeros if this instruction faults before
-         * the deferred clears at the normal TB exit have executed.  The
-         * low 16 bits remain the condition-code operation. */
+        target_ulong state = 0;
+#ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
+        state = (target_ulong)(target_long)lsenv->tr_data->sp_delta;
+#endif
+        /* XOR keeps the signed stack delta when no zeros are pending. */
         tcg_ctx->gen_insn_data[i][1] =
-            (target_ulong)lsenv->tr_data->ymmh_zero_pending << 16;
+            state ^ ((target_ulong)lsenv->tr_data->ymmh_zero_pending << 16);
 
 #ifdef CONFIG_LATX_IMM_REG
         imm_cache->curr_ir1_index = i;
@@ -2589,6 +2697,9 @@ int tr_ir2_generate(struct TranslationBlock *tb)
 
         pir1++;
     }
+#ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
+    latx_sp_merge_flush();
+#endif
     /*
      * AOT can split overlapping TBs after an ordinary instruction. Such a
      * TB falls through without translating a branch or generating an exit,
@@ -2651,6 +2762,11 @@ static int kzt_tr_bridge(struct TranslationBlock *tb)
 #endif
 int tr_translate_tb(struct TranslationBlock *tb)
 {
+    g_clear_pointer(&tb->numeric_provenance_words, g_array_unref);
+    tb->translation_config_dependencies_valid = false;
+    /* All unaudited configuration fields remain conservative dependencies. */
+    tb->translation_config_dependencies = LAT_CONFIG_ALL_BITS &
+        ~(UINT64_C(1) << LAT_CONFIG_CVT_OPT);
     if (CODEIS64) {
         tb->bool_flags |= IS_CODE64;
     }
@@ -2705,6 +2821,22 @@ int tr_translate_tb(struct TranslationBlock *tb)
 #endif
 
     int code_nr = 0, __attribute__((unused)) asm_code_nr = 0;
+    bool trace_translate;
+    if (aot_translation_trace) {
+        trace_translate = aot_translation_trace->translate_pc_enabled &&
+            tb->pc == aot_translation_trace->translate_pc;
+    } else {
+        const char *trace_pc_text = getenv("LATC_TRACE_TRANSLATE_PC");
+        trace_translate = trace_pc_text && *trace_pc_text &&
+            tb->pc == strtoull(trace_pc_text, NULL, 0);
+    }
+    if (trace_translate) {
+        fprintf(stderr,
+                "latx: translate trace pc=0x%llx cflags=0x%x "
+                "bool_flags=0x%x icount=%u tb_size=%u done=%d\n",
+                (unsigned long long)tb->pc, tb->cflags, tb->bool_flags,
+                tb->icount, tb->size, translation_done);
+    }
 
     if (translation_done) {
         /* optimize ir2 */
@@ -2764,6 +2896,11 @@ int tr_translate_tb(struct TranslationBlock *tb)
 #endif
 
     int code_size = code_nr * 4;
+    if (trace_translate) {
+        fprintf(stderr,
+                "latx: translate result pc=0x%llx code_nr=%d code_size=%d\n",
+                (unsigned long long)tb->pc, code_nr, code_size);
+    }
     counter_mips_tr += code_nr;
 
     /* finalize */
@@ -2775,6 +2912,13 @@ int tr_translate_tb(struct TranslationBlock *tb)
 
     if (option_dump)
         qemu_log("tr_fini OK. translation done.\n");
+
+    tb->translation_config_dependencies_valid = code_size > 0;
+#if defined(CONFIG_LATX_KZT)
+    if (latx_kzt_runtime_enabled()) {
+        tb->translation_config_dependencies_valid = false;
+    }
+#endif
 
     if (show_tb) {
         option_dump_ir1 = 0;
@@ -2793,21 +2937,27 @@ int tr_translate_tb(struct TranslationBlock *tb)
 
 static void generate_indirect_goto(void *code_buf)
 {
-    /*
-     * WARNING!!!
-     * 如果修改该函数，需要注意 unlink_indirect_jmp 中写 nop 的位置！！！
-     */
     IR2_OPND next_x86_addr = ra_alloc_dbt_arg2();
     IR2_OPND target = ra_alloc_data();
     IR2_OPND base = ra_alloc_data();
     la_data_li(base, (ADDR)code_buf);
     IR2_OPND label_miss = ra_alloc_label();
+#if defined(CONFIG_LATX_FAST_JMPCACHE) && !defined(CONFIG_LATX_GLUE_MASK)
+    IR2_OPND label_aot_v2_lookup = ra_alloc_label();
+    IR2_OPND label_aot_v2_context_ready = ra_alloc_label();
+#endif
 
     /* indirect jmp */
     IR2_OPND jmp_entry = ra_alloc_itemp();
     IR2_OPND jmp_cache_addr = ra_alloc_static0();
 
     IR2_OPND next_tb = V0_RENAME_OPND;
+    /* cpu_exit() sets this flag for the interrupted CPU only. */
+    la_ld_hu(next_tb, env_ir2_opnd,
+             (int)offsetof(ArchCPU, neg.icount_decr.u16.high) -
+             (int)offsetof(ArchCPU, env));
+    la_bne(next_tb, zero_ir2_opnd, label_miss);
+
     /*
      * lookup HASH_JMP_CACHE
      * Step 1: calculate HASH = (x86_addr >> 12) ^ (x86_addr & 0xfff)
@@ -2834,12 +2984,95 @@ static void generate_indirect_goto(void *code_buf)
     la_maskeqz(epi_addr, epi_addr, jmp_entry);
     la_or(next_tb, next_tb, epi_addr);
 #else
+    IR2_OPND aot_v2_cache_addr = ra_alloc_itemp();
+    IR2_OPND aot_v2_entry = ra_alloc_itemp();
     la_alsl_d(next_tb, next_tb, jmp_cache_addr, 3);
     la_ld_d(jmp_entry, next_tb, 0);
-    la_bne(jmp_entry, next_x86_addr, label_miss);
-    la_ld_d(next_tb, next_tb, 8);
+    la_bne(jmp_entry, next_x86_addr, label_aot_v2_lookup);
+#ifdef TARGET_X86_64
+    IR2_OPND label_ordinary_jump = ra_alloc_label();
+    la_ld_d(aot_v2_entry, env_ir2_opnd,
+            offsetof(CPUX86State, aot_v2_coverage_probe));
+    la_beq(aot_v2_entry, zero_ir2_opnd, label_ordinary_jump);
+    la_ld_d(jmp_entry, aot_v2_entry, offsetof(LatcCoverageProbe, window));
+    la_ld_d(jmp_entry, jmp_entry, 0);
+    la_dbar(0);
+    la_addi_d(jmp_entry, jmp_entry, -LATC_COVERAGE_OPEN);
+    la_bne(jmp_entry, zero_ir2_opnd, label_ordinary_jump);
+    /* Convert the ordinary cache's byte offset (16 bytes per entry) to
+     * the corresponding side entry (64 bytes per entry). */
+    la_sub_d(aot_v2_entry, next_tb, jmp_cache_addr);
+    la_slli_d(aot_v2_entry, aot_v2_entry, 2);
+    la_ld_d(aot_v2_cache_addr, env_ir2_opnd,
+            lsenv_offset_of_aot_v2_jmp_cache_ptr(lsenv));
+    la_add_d(aot_v2_entry, aot_v2_entry, aot_v2_cache_addr);
+    la_ld_d(aot_v2_entry, aot_v2_entry,
+            offsetof(LatxAotV2FastTB, ordinary_coverage_counter));
+    la_beq(aot_v2_entry, zero_ir2_opnd, label_ordinary_jump);
+    la_ld_d(jmp_entry, aot_v2_entry, 0);
+    la_addi_d(jmp_entry, jmp_entry, 1);
+    la_st_d(jmp_entry, aot_v2_entry, 0);
+    la_label(label_ordinary_jump);
 #endif
+    la_ld_d(next_tb, next_tb, 8);
     la_jirl(zero_ir2_opnd, next_tb, 0);
+
+    la_label(label_aot_v2_lookup);
+    la_ld_d(aot_v2_cache_addr, env_ir2_opnd,
+            lsenv_offset_of_aot_v2_jmp_cache_ptr(lsenv));
+    la_beq(aot_v2_cache_addr, zero_ir2_opnd, label_miss);
+
+    la_srli_d(aot_v2_entry, next_x86_addr, TB_JMP_CACHE_BITS);
+    la_xor(aot_v2_entry, next_x86_addr, aot_v2_entry);
+    la_bstrpick_d(aot_v2_entry, aot_v2_entry,
+                  TB_JMP_CACHE_BITS - 1, 0);
+    la_slli_d(aot_v2_entry, aot_v2_entry, 6);
+    la_add_d(aot_v2_entry, aot_v2_entry, aot_v2_cache_addr);
+
+    la_ld_d(jmp_entry, aot_v2_entry,
+            offsetof(LatxAotV2FastTB, pc));
+    la_bne(jmp_entry, next_x86_addr, label_miss);
+    la_ld_d(jmp_entry, aot_v2_entry,
+            offsetof(LatxAotV2FastTB, generation_address));
+    la_beq(jmp_entry, zero_ir2_opnd, label_miss);
+    la_ld_d(next_tb, jmp_entry, 0);
+    la_ld_d(jmp_entry, aot_v2_entry,
+            offsetof(LatxAotV2FastTB, generation));
+    la_bne(jmp_entry, next_tb, label_miss);
+
+    la_ld_d(jmp_entry, aot_v2_entry,
+            offsetof(LatxAotV2FastTB, context));
+    la_ld_d(next_tb, env_ir2_opnd,
+            lsenv_offset_of_aot_v2_current_context(lsenv));
+    /* A cross-instance transition must return to the C dispatcher so it can
+     * transfer the execution reader before entering the new module. */
+    la_bne(jmp_entry, next_tb, label_miss);
+
+    la_label(label_aot_v2_context_ready);
+    la_ld_d(next_tb, aot_v2_entry,
+            offsetof(LatxAotV2FastTB, ptr));
+
+    /* Match the C window check without calling a helper or changing the
+     * dispatch target. The slot is private to this CPU's host thread. */
+    IR2_OPND label_aot_v2_jump = ra_alloc_label();
+    la_ld_d(aot_v2_entry, env_ir2_opnd,
+            offsetof(CPUX86State, aot_v2_coverage_probe));
+    la_beq(aot_v2_entry, zero_ir2_opnd, label_aot_v2_jump);
+    la_ld_d(aot_v2_cache_addr, aot_v2_entry,
+            offsetof(LatcCoverageProbe, window));
+    la_ld_d(aot_v2_cache_addr, aot_v2_cache_addr, 0);
+    la_dbar(0);
+    la_addi_d(aot_v2_cache_addr, aot_v2_cache_addr, -LATC_COVERAGE_OPEN);
+    la_bne(aot_v2_cache_addr, zero_ir2_opnd, label_aot_v2_jump);
+    la_ld_d(aot_v2_entry, aot_v2_entry, offsetof(LatcCoverageProbe, slot));
+    la_ld_d(jmp_entry, aot_v2_entry, offsetof(LatcCoverageThread, fast_hits));
+    la_addi_d(jmp_entry, jmp_entry, 1);
+    la_st_d(jmp_entry, aot_v2_entry, offsetof(LatcCoverageThread, fast_hits));
+    la_label(label_aot_v2_jump);
+    la_jirl(zero_ir2_opnd, next_tb, 0);
+    ra_free_temp(aot_v2_entry);
+    ra_free_temp(aot_v2_cache_addr);
+#endif
 #else
     la_slli_d(next_tb, next_tb, 3);
     la_ldx_d(next_tb, next_tb, jmp_cache_addr);
@@ -3650,16 +3883,20 @@ void latx_tb_set_jmp_target(TranslationBlock *tb, int n,
             tb->bool_flags |= TARGET1_ELIMINATE;
         }
     }
-    /* TODO: TU */
-    /* Eflags elimination */
-    if (!next_tb->eflag_use &&
-        tb->eflags_target_arg[n] != TB_JMP_RESET_OFFSET_INVALID)
-        tb_eflag_eliminate(tb, n);
+    uint16_t stub_offset = UINT16_MAX;
 #ifdef CONFIG_LATX_XCOMISX_OPT
-    /* stub select */
-    if (!next_tb->eflag_use &&
-        tb->jmp_stub_reset_offset[n] != TB_JMP_RESET_OFFSET_INVALID)
+    stub_offset = tb->jmp_stub_reset_offset[n];
+#endif
+    unsigned actions = lat_eflags_link_actions(next_tb->eflag_use,
+        n && (tb->bool_flags & OPT_BCC), tb->eflags_target_arg[n],
+        stub_offset);
+    if (actions & LAT_EFLAGS_LINK_NOP) {
+        tb_eflag_eliminate(tb, n);
+    }
+#ifdef CONFIG_LATX_XCOMISX_OPT
+    if (actions & LAT_EFLAGS_LINK_BYPASS) {
         tb_stub_bypass(tb, n, (uintptr_t)next_tb->tc.ptr);
+    }
 #ifdef CONFIG_LATX_DEBUG
     eflags_eliminate_debugger(tb, n, next_tb);
 #endif

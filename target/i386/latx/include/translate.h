@@ -1503,12 +1503,24 @@ TRANS_FUNC_DEF(salc);
 TRANS_FUNC_DEF(pclmulqdq);
 
 void tr_init(void *tb);
+typedef struct TrNumericWord {
+    uint32_t offset;
+    uint32_t word;
+} TrNumericWord;
+
+void tr_provenance_move_stub(TranslationBlock *tb, uint32_t old_offset,
+                             uint32_t new_offset);
 void tr_fini(bool check_the_extension); /* default TRUE */
+int latx_translation_cvt_opt(void);
 
 void tr_disasm(struct TranslationBlock *tb, int max_insns);
 void etb_add_succ(void* etb,int depth);
 int tr_translate_tb(struct TranslationBlock *tb);
 int tr_ir2_generate(struct TranslationBlock *tb);
+#ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
+bool latx_sp_merge_can_delay(IR1_INST *pir1);
+void latx_sp_merge_flush(void);
+#endif
 int label_dispose(TranslationBlock *tb, TRANSLATION_DATA *lat_ctx);
 int tr_ir2_assemble(const void *code_start_addr, const IR2_INST *pir2);
 #if defined(CONFIG_LATX_FLAG_REDUCTION) && \
@@ -1524,6 +1536,9 @@ extern ADDR context_switch_native_to_bt_ret_id_1;
 extern ADDR context_switch_native_to_bt_ret_id_0;
 extern ADDR context_switch_native_to_bt;
 extern ADDR ss_match_fail_native;
+
+/* The indirect glue starts with ld.hu and a conditional branch to miss. */
+#define LATX_INDIRECT_EXIT_GUARD_SIZE (2 * sizeof(uint32_t))
 
 /* target_latx_host()
  * ---------------------------------------
@@ -1667,6 +1682,7 @@ void load_ireg_from_ir1_mem(IR2_OPND opnd2, IR1_OPND *opnd1,
                                    EXTENSION_MODE em, bool is_xmm_hi);
 IR2_OPND load_ireg_from_ir1(IR1_OPND *, EXTENSION_MODE, bool is_xmm_hi);
 void load_ireg_from_ir1_2(IR2_OPND, IR1_OPND *, EXTENSION_MODE, bool is_xmm_hi);
+bool try_load_pe32_relocated_imm32(IR2_OPND, IR1_OPND *, EXTENSION_MODE);
 void store_ireg_to_ir1_seg(IR2_OPND seg_value_opnd, IR1_OPND *opnd1);
 void store_ireg_to_ir1(IR2_OPND, IR1_OPND *, bool is_xmm_hi);
 

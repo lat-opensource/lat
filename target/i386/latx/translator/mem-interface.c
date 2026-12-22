@@ -14,6 +14,9 @@
 #include "aot.h"
 #include "latx-options.h"
 #include "imm-cache.h"
+#if defined(CONFIG_LATX_AOT) && defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64)
+#include "latc-bundle-loader.h"
+#endif
 
 __attribute__((unused))
 static void print_debug_info(void)
@@ -148,6 +151,45 @@ static IR2_OPND adjust_dest(IR2_OPND dest_op, IR2_OPND *arg_dest_op,
 
     la_bstrpick_d(ret_dest_op, dest_op, 31, 0);
     return ret_dest_op;
+}
+
+static uint32_t pe32_displacement_fixup(IR1_INST *ir1, IR1_OPND *opnd,
+                                       uint32_t value)
+{
+#if defined(CONFIG_LATX_AOT) && defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64)
+    if (option_aot && in_pre_translate && !CODEIS64 && ir1_addr_size(ir1) == 32) {
+        const struct dt_x86 *x86 = &ir1->info->x86;
+        uint32_t rva;
+        if (x86->prefix[1] || x86->disp_size != 4 || !x86->disp_offset ||
+            x86->disp_offset + 4 > ir1->info->size ||
+            ldl_le_p(ir1->info->bytes + x86->disp_offset) != value) {
+            return UINT32_MAX;
+        }
+        /* Synthetic operands must not prove an original instruction field. */
+        for (int i = 0; i < ir1_opnd_num(ir1); i++) {
+            if (ir1_get_opnd(ir1, i) == opnd && ir1_opnd_is_mem(opnd) &&
+                latc_bundle_pe32_highlow_field(ir1_addr(ir1) + x86->disp_offset,
+                                              value, &rva)) {
+                return rva;
+            }
+        }
+    }
+#endif
+    return UINT32_MAX;
+}
+
+static void load_mem_displacement(IR2_OPND dest, longx offset, uint32_t fixup)
+{
+#if defined(CONFIG_LATX_AOT) && defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64)
+    if (fixup != UINT32_MAX) {
+        uint32_t address = offset;
+        /* Carry the source-field RVA in the normally unused RIP offset. */
+        do_aot_load_guest_addr_at(dest, address, LOAD_CALL_TARGET, fixup,
+                                  aot_get_call_offset(address));
+        return;
+    }
+#endif
+    li_guest_addr(dest, offset);
 }
 
 /**
@@ -355,9 +397,11 @@ static IR2_OPND convert_mem_helper(IR1_OPND *opnd1, IR2_OPND *arg_dest_op,
     */
     has_index = ir1_opnd_has_index(opnd1);
     has_base = ir1_opnd_has_base(opnd1);
+    uint32_t fixup = has_seg ? UINT32_MAX :
+        pe32_displacement_fixup(pir1, opnd1, offset);
 
 #ifdef CONFIG_LATX_IMM_REG
-    if (!option_imm_reg || !option_imm_complex) {
+    if (!option_imm_reg || !option_imm_complex || fixup != UINT32_MAX) {
         cache_skip = true;
     }
     int base = -1;
@@ -379,7 +423,7 @@ static IR2_OPND convert_mem_helper(IR1_OPND *opnd1, IR2_OPND *arg_dest_op,
 
 #endif
     if (host_off) {
-        if (si12_overflow(offset)) {
+        if (fixup != UINT32_MAX || si12_overflow(offset)) {
             *host_off = 0;
 #ifdef TARGET_X86_64
             bool split_offset = CODEIS64 && addr_size == 64 &&
@@ -409,7 +453,7 @@ static IR2_OPND convert_mem_helper(IR1_OPND *opnd1, IR2_OPND *arg_dest_op,
         }
     }
 
-    bitmap = offset ? BIT_OFFSET : 0;
+    bitmap = offset || fixup != UINT32_MAX ? BIT_OFFSET : 0;
     if (has_base) {
         bitmap |= BIT_BASE;
         base_op = ra_alloc_gpr(ir1_opnd_base_reg_num(opnd1));
@@ -525,7 +569,7 @@ imm_cache_exit:
         break;
     /* offset */
     case 1:
-        li_guest_addr(dest_op, offset);
+        load_mem_displacement(dest_op, offset, fixup);
         break;
     /* index * scale */
     case 2:
@@ -535,12 +579,12 @@ imm_cache_exit:
     /* index * scale + offset */
     case 3:
         if (ir2_opnd_is_itemp(&dest_op)) {
-            li_guest_addr(dest_op, offset);
+            load_mem_displacement(dest_op, offset, fixup);
             index_add_base(dest_op, dest_op,
                     index_op, ir1_opnd_scale(opnd1));
         } else {
             temp_op = ra_alloc_itemp();
-            li_guest_addr(temp_op, offset);
+            load_mem_displacement(temp_op, offset, fixup);
             index_add_base(dest_op, temp_op,
                     index_op, ir1_opnd_scale(opnd1));
             ra_free_temp(temp_op);
@@ -574,7 +618,14 @@ imm_cache_exit:
         break;
     /* base + offset */
     case 5:
-        add_offset(dest_op, base_op, offset);
+        if (fixup != UINT32_MAX) {
+            temp_op = ra_alloc_itemp();
+            load_mem_displacement(temp_op, offset, fixup);
+            la_add(dest_op, base_op, temp_op);
+            ra_free_temp(temp_op);
+        } else {
+            add_offset(dest_op, base_op, offset);
+        }
         break;
     /* base + index * scale */
     case 6:
@@ -583,7 +634,14 @@ imm_cache_exit:
     /* base + index * scale + offset */
     case 7:
         index_add_base(dest_op, base_op, index_op, ir1_opnd_scale(opnd1));
-        add_offset(dest_op, dest_op, offset);
+        if (fixup != UINT32_MAX) {
+            temp_op = ra_alloc_itemp();
+            load_mem_displacement(temp_op, offset, fixup);
+            la_add(dest_op, dest_op, temp_op);
+            ra_free_temp(temp_op);
+        } else {
+            add_offset(dest_op, dest_op, offset);
+        }
         break;
     default:
         break;

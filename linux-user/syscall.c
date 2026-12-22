@@ -148,6 +148,19 @@
 #include "ioctl/ntsync.h"
 
 #include "qemu.h"
+#include "latc-aot-v2-runner.h"
+#include "auto-config.h"
+#include "latc-x86-syscall-abi.h"
+#ifdef TARGET_X86_64
+_Static_assert(sizeof(struct target_stat) == sizeof(LatcX86Stat),
+               "LATC x86 stat ABI drifted from linux-user");
+_Static_assert(sizeof(struct target_sigaction) == sizeof(LatcX86Sigaction),
+               "LATC x86 sigaction ABI drifted from linux-user");
+_Static_assert(sizeof(struct target_sysinfo) == sizeof(LatcX86Sysinfo),
+               "LATC x86 sysinfo ABI drifted from linux-user");
+_Static_assert(sizeof(struct target_rlimit64) == sizeof(LatcX86Rlimit64),
+               "LATC x86 rlimit64 ABI drifted from linux-user");
+#endif
 #include "exec/translate-all.h"
 #include "guest-seccomp.h"
 #include "signal-common.h"
@@ -1224,10 +1237,16 @@ int target_to_host_errno(int err)
 
 static inline abi_long get_errno(abi_long ret)
 {
-    if (ret == -1)
+    if (ret == -1) {
+#ifdef TARGET_X86_64
+        return (abi_long)latc_x86_syscall_result(
+            ret, host_to_target_errno(errno));
+#else
         return -host_to_target_errno(errno);
-    else
+#endif
+    } else {
         return ret;
+    }
 }
 
 const char *target_strerror(int err)
@@ -1751,6 +1770,9 @@ static inline abi_ulong host_to_target_rlim(rlim_t rlim)
 
 static inline int target_to_host_resource(int code)
 {
+#ifdef TARGET_X86_64
+    return latc_x86_target_to_host_resource(code);
+#else
     switch (code) {
     case TARGET_RLIMIT_AS:
         return RLIMIT_AS;
@@ -1785,6 +1807,7 @@ static inline int target_to_host_resource(int code)
     default:
         return code;
     }
+#endif
 }
 
 static inline abi_long copy_from_user_timeval(struct timeval *tv,
@@ -2923,6 +2946,37 @@ static inline abi_long host_to_target_cmsg(struct target_msghdr *target_msgh,
                 "[LATX_SYSCALL] cmsg with MSG_CTRUNC but dropped by LATX\n");
     }
     return 0;
+}
+
+static bool scm_has_protected_fd(const struct msghdr *message)
+{
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR((struct msghdr *)message);
+         cmsg; cmsg = CMSG_NXTHDR((struct msghdr *)message, cmsg)) {
+        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
+            cmsg->cmsg_len < CMSG_LEN(0)) {
+            continue;
+        }
+        size_t bytes = cmsg->cmsg_len - CMSG_LEN(0);
+        int *fds = (int *)CMSG_DATA(cmsg);
+        for (size_t i = 0; i < bytes / sizeof(*fds); i++) {
+            if (latc_aot_v2_fd_is_protected(fds[i])) return true;
+        }
+    }
+    return false;
+}
+
+static void close_scm_fds(const struct msghdr *message)
+{
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR((struct msghdr *)message);
+         cmsg; cmsg = CMSG_NXTHDR((struct msghdr *)message, cmsg)) {
+        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
+            cmsg->cmsg_len < CMSG_LEN(0)) {
+            continue;
+        }
+        size_t bytes = cmsg->cmsg_len - CMSG_LEN(0);
+        int *fds = (int *)CMSG_DATA(cmsg);
+        for (size_t i = 0; i < bytes / sizeof(*fds); i++) close(fds[i]);
+    }
 }
 
 /* do_setsockopt() Must return target values and target errnos. */
@@ -4769,6 +4823,12 @@ static abi_long do_sendrecvmsg_locked(int fd, struct target_msghdr *msgp,
             ret = get_errno(safe_recvmsg(fd, &msg, flags));
         }
 
+        if (!is_error(ret) && scm_has_protected_fd(&msg)) {
+            close_scm_fds(&msg);
+            ret = -TARGET_EACCES;
+            goto out;
+        }
+
         if (!is_error(ret)) {
             len = ret;
             trans = fd_trans_host_to_target_data(fd);
@@ -4844,6 +4904,19 @@ static abi_long do_sendrecvmmsg(int fd, abi_ulong target_msgvec,
     /* direct syscall (only for 64bit guest and host) */
     if(send==0) {
         ret = get_errno(safe_recvmmsg(fd, (struct msghdr *)mmsgp, vlen, flags, timeout));
+        if (!is_error(ret) && ret > 0) {
+            bool rejected = false;
+            for (int i = 0; i < ret; i++) {
+                rejected |= scm_has_protected_fd(
+                    (const struct msghdr *)&mmsgp[i].msg_hdr);
+            }
+            if (rejected) {
+                for (int i = 0; i < ret; i++) {
+                    close_scm_fds((const struct msghdr *)&mmsgp[i].msg_hdr);
+                }
+                ret = -TARGET_EACCES;
+            }
+        }
     } else {
         ret = get_errno(safe_sendmmsg(fd, (struct msghdr *)mmsgp, vlen, flags));
     }
@@ -10213,6 +10286,7 @@ static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
         int thread_errno = 0;
 
         rcu_start_deferred_thread();
+        latc_aot_v2_start_deferred_submission();
 
         if (((flags & CLONE_THREAD_FLAGS) != CLONE_THREAD_FLAGS) ||
             (flags & CLONE_INVALID_THREAD_FLAGS)) {
@@ -10316,6 +10390,9 @@ static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
         /* if no CLONE_VM, we consider it is a fork */
         if (flags & CLONE_INVALID_FORK_FLAGS) {
             return -TARGET_EINVAL;
+        }
+        if (namespace_flags || (flags & CLONE_FS)) {
+            latc_aot_v2_prepare_submission_channel();
         }
 
         if (userns_via_unshare && pipe2(namespace_pipe, O_CLOEXEC) < 0) {
@@ -10786,6 +10863,9 @@ static abi_long guest_exe_identity_relocate(CPUArchState *env, int fd)
     if (new_fd >= 0) {
         fd_trans_unregister(new_fd);
     }
+    if (!ret) {
+        ret = get_errno(latc_aot_v2_relocate_source_fd(fd));
+    }
     return ret;
 }
 #endif
@@ -10800,6 +10880,9 @@ static abi_long do_fcntl(CPUArchState *env, int fd, int cmd, abi_ulong arg)
     abi_long ret;
     int host_cmd = target_to_host_fcntl_cmd(cmd);
 
+    if (latc_aot_v2_fd_is_protected(fd)) {
+        return -TARGET_EACCES;
+    }
     if (host_cmd == -TARGET_EINVAL)
 	    return host_cmd;
 
@@ -11777,6 +11860,8 @@ static int do_futex_time64(CPUState *cpu, target_ulong uaddr, int op,
 }
 #endif
 
+static bool latx_guest_path_protected(int dirfd, const char *pathname);
+
 #if defined(TARGET_NR_name_to_handle_at) && defined(CONFIG_OPEN_BY_HANDLE)
 static abi_long do_name_to_handle_at(abi_long dirfd, abi_long pathname,
                                      abi_long handle, abi_long mount_id,
@@ -11796,6 +11881,10 @@ static abi_long do_name_to_handle_at(abi_long dirfd, abi_long pathname,
     name = lock_user_string(pathname);
     if (!name) {
         return -TARGET_EFAULT;
+    }
+    if (latx_guest_path_protected(dirfd, name)) {
+        unlock_user(name, pathname, 0);
+        return -TARGET_EACCES;
     }
 
     total_size = sizeof(struct file_handle) + size;
@@ -11856,6 +11945,10 @@ static abi_long do_open_by_handle_at(abi_long mount_fd, abi_long handle,
 
     ret = get_errno(open_by_handle_at(mount_fd, fh,
                     target_to_host_bitmask(flags, fcntl_flags_tbl)));
+    if (ret >= 0 && latc_aot_v2_fd_is_protected(ret)) {
+        close(ret);
+        ret = -TARGET_EACCES;
+    }
 
     g_free(fh);
 
@@ -12774,17 +12867,25 @@ static int open_self_maps_1_real(CPUArchState *env, int fd, bool smaps)
 {
     struct open_self_maps_data d = {
         .ts = env_cpu(env)->opaque,
-        .host_maps = read_self_maps(),
         .fd = fd,
         .smaps = smaps
     };
 
+    /*
+     * The host map snapshot must match the page-flag tree.  Guest threads
+     * can map and unmap while /proc/self/maps is being generated; sampling
+     * before taking mmap_lock can leave a page-flag region without a host
+     * mapping and make open_self_maps_2() dereference a missing tree node.
+     */
+    mmap_lock();
+    d.host_maps = read_self_maps();
     if (d.host_maps) {
         walk_memory_regions(&d, open_self_maps_2);
         free_self_maps(d.host_maps);
     } else {
         walk_memory_regions(&d, open_self_maps_3);
     }
+    mmap_unlock();
 
     return 0;
 }
@@ -12822,11 +12923,10 @@ static int open_self_maps_1(CPUArchState *cpu_env, int fd, bool smaps)
 {
     CPUState *cpu = env_cpu((CPUArchState *)cpu_env);
     TaskState *ts = cpu->opaque;
-    IntervalTreeRoot *map_info = read_self_maps();
+    IntervalTreeRoot *map_info;
 #ifdef TARGET_I386
     struct open_self_maps_data data = {
         .ts = ts,
-        .host_maps = map_info,
         .fd = fd,
         .smaps = smaps,
     };
@@ -12835,6 +12935,10 @@ static int open_self_maps_1(CPUArchState *cpu_env, int fd, bool smaps)
     int count;
 
     mmap_lock();
+    map_info = read_self_maps();
+#ifdef TARGET_I386
+    data.host_maps = map_info;
+#endif
     for (s = interval_tree_iter_first(map_info, 0, -1); s;
          s = interval_tree_iter_next(s, 0, -1)) {
         MapInfo *e = container_of(s, MapInfo, itree);
@@ -13844,6 +13948,10 @@ static abi_long guest_fd_dup_replace(CPUArchState *env, abi_long oldfd,
 {
     abi_long ret;
 
+    if (latc_aot_v2_fd_is_protected(oldfd)) {
+        return -TARGET_EACCES;
+    }
+
 #ifdef CONFIG_LATX
     latx_syscall_fd_begin();
 #endif
@@ -14129,6 +14237,24 @@ static int has_x_permission(struct stat *st) {
     }
 }
 
+static bool latx_guest_path_protected(int dirfd, const char *pathname)
+{
+    char buffer[PATH_MAX + 1];
+    const char *host_path = path(pathname);
+    bool protected;
+
+    if (pathname[0] == '/' || dirfd == AT_FDCWD) {
+        protected = latc_aot_v2_path_is_protected(host_path);
+    } else {
+        int length = snprintf(buffer, sizeof(buffer), "/proc/self/fd/%d/%s",
+                              dirfd, pathname);
+        host_path = buffer;
+        protected = length > 0 && (size_t)length < sizeof(buffer) &&
+                    latc_aot_v2_path_is_protected(buffer);
+    }
+    return protected;
+}
+
 static int do_openat(void *cpu_env, int dirfd, const char *pathname, int flags, mode_t mode)
 {
     struct fake_open {
@@ -14163,6 +14289,11 @@ static int do_openat(void *cpu_env, int dirfd, const char *pathname, int flags, 
         { "/proc/version", open_version, is_proc },
         { NULL, NULL, NULL }
     };
+
+    if (latx_guest_path_protected(dirfd, pathname)) {
+        errno = EACCES;
+        return -1;
+    }
 
     if (is_proc_myself(pathname, "exe")) {
         char exe_path_buffer[64];
@@ -14237,7 +14368,16 @@ static int do_openat(void *cpu_env, int dirfd, const char *pathname, int flags, 
             }
         }
     }
-    return safe_openat(dirfd, path(pathname), flags, mode);
+    int opened = safe_openat(dirfd, path(pathname), flags, mode);
+    if (opened >= 0 && latc_aot_v2_fd_is_protected(opened)) {
+        close(opened);
+        errno = EACCES;
+        return -1;
+    }
+    if (opened >= 0 && (flags & (O_CREAT | O_APPEND)) == (O_CREAT | O_APPEND)) {
+        latc_aot_v2_note_pe_manifest_open(pathname);
+    }
+    return opened;
 }
 
 #define MAX_PATH_SIZE 1024
@@ -15652,13 +15792,18 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         }
 
         pthread_mutex_unlock(&clone_lock);
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+        latc_aot_v2_report_stats();
+#endif
         preexit_cleanup(cpu_env, arg1);
+        latc_aot_v2_session_detach();
 
         /* dump basic block here. TODO */
 
         _exit(arg1);
         return 0; /* avoid warning */
     case TARGET_NR_read:
+        if (latc_aot_v2_fd_is_protected(arg1)) return -TARGET_EACCES;
         if (arg3 == 0) {
             return get_errno(safe_read(arg1, 0, 0));
         } else {
@@ -15673,6 +15818,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         }
         return ret;
     case TARGET_NR_write:
+        if (latc_aot_v2_fd_is_protected(arg1)) return -TARGET_EACCES;
         if (arg3 == 0) {
             return get_errno(safe_write(arg1, 0, 0));
         }
@@ -15791,7 +15937,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_creat:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(creat(p, arg2));
+        ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
+              get_errno(creat(p, arg2));
         fd_trans_unregister(ret);
         unlock_user(p, arg1, 0);
         return ret;
@@ -15804,6 +15951,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             p2 = lock_user_string(arg2);
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
+            else if (latx_guest_path_protected(AT_FDCWD, p) ||
+                     latx_guest_path_protected(AT_FDCWD, p2))
+                ret = -TARGET_EACCES;
             else
                 ret = get_errno(link(p, p2));
             unlock_user(p2, arg2, 0);
@@ -15821,6 +15971,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             p2 = lock_user_string(arg4);
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
+            else if (latx_guest_path_protected(arg1, p) ||
+                     latx_guest_path_protected(arg3, p2))
+                ret = -TARGET_EACCES;
             else
                 ret = get_errno(linkat(arg1, p, arg3, p2, arg5));
             unlock_user(p, arg2, 0);
@@ -15832,7 +15985,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_unlink:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(unlink(p));
+        ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
+              get_errno(unlink(p));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -15840,14 +15994,20 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_unlinkat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
-        ret = get_errno(unlinkat(arg1, p, arg3));
+        ret = latx_guest_path_protected(arg1, p) ? -TARGET_EACCES :
+              get_errno(unlinkat(arg1, p, arg3));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
 #ifdef TARGET_NR_execveat
     case TARGET_NR_execveat:
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+        latc_aot_v2_report_coverage(true);
+#endif
+        latc_aot_v2_flush_pending_keys();
         {
             char **argp, **envp, **exec_envp = NULL;
+            char **base_envp = NULL;
             char **exec_argp = NULL;
             char *hash_str = NULL;
             char *pidof_arg = NULL;
@@ -15960,6 +16120,10 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 
             exec_envp = envp;
 #endif
+            base_envp = exec_envp;
+            if (x86_file || lat_aot_read_only()) {
+                exec_envp = latc_aot_v2_prepare_exec_env(base_envp);
+            }
             exec_argp = argp;
             if (argp[0] && p && pname && strcmp(p, argp[0]) &&
                     strcmp(pname + 1, argp[0]) && x86_file) {
@@ -16061,6 +16225,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             ret = -TARGET_EFAULT;
 
         execveat_end:
+            latc_aot_v2_release_exec_env(base_envp, exec_envp);
+            if (base_envp != envp) g_free(base_envp);
             unlock_user(p, arg2, 0);
             for (gp = guest_argp, q = argp; *q;
                   gp += sizeof(abi_ulong), q++) {
@@ -16090,16 +16256,18 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             g_free(prctl_mdwe_env);
             g_free(prctl_tsc_env);
 #endif
-            if (exec_envp != envp) {
-                g_free(exec_envp);
-            }
             g_free(envp);
         }
         return ret;
 #endif
     case TARGET_NR_execve:
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+        latc_aot_v2_report_coverage(true);
+#endif
+        latc_aot_v2_flush_pending_keys();
         {
             char **argp, **envp, **exec_envp = NULL;
+            char **base_envp = NULL;
             char **exec_argp = NULL;
             char *hash_str = NULL;
             char *pidof_arg = NULL;
@@ -16198,6 +16366,10 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 
             exec_envp = envp;
 #endif
+            base_envp = exec_envp;
+            if (x86_file || lat_aot_read_only()) {
+                exec_envp = latc_aot_v2_prepare_exec_env(base_envp);
+            }
             exec_argp = argp;
             if (argp[0] && p && pname && strcmp(p, argp[0]) &&
                     strcmp(pname + 1, argp[0]) && x86_file) {
@@ -16335,6 +16507,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             ret = -TARGET_EFAULT;
 
         execve_end:
+            latc_aot_v2_release_exec_env(base_envp, exec_envp);
+            if (base_envp != envp) g_free(base_envp);
             unlock_user(p, arg1, 0);
             for (gp = guest_argp, q = argp; *q;
                   gp += sizeof(abi_ulong), q++) {
@@ -16362,9 +16536,6 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             g_free(prctl_mdwe_env);
             g_free(prctl_tsc_env);
 #endif
-            if (exec_envp != envp) {
-                g_free(exec_envp);
-            }
             g_free(envp);
         }
         return ret;
@@ -16396,7 +16567,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_mknod:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(mknod(p, arg2, arg3));
+        ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
+              get_errno(mknod(p, arg2, arg3));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -16404,7 +16576,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_mknodat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
-        ret = get_errno(mknodat(arg1, p, arg3, arg4));
+        ret = latx_guest_path_protected(arg1, p) ? -TARGET_EACCES :
+              get_errno(mknodat(arg1, p, arg3, arg4));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -16412,7 +16585,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_chmod:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(chmod(p, arg2));
+        ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
+              get_errno(chmod(p, arg2));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -16549,7 +16723,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             }
             if (!(p = lock_user_string(arg1)))
                 return -TARGET_EFAULT;
-            ret = get_errno(utime(p, host_tbuf));
+            ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
+                  get_errno(utime(p, host_tbuf));
             unlock_user(p, arg1, 0);
         }
         return ret;
@@ -16569,7 +16744,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             }
             if (!(p = lock_user_string(arg1)))
                 return -TARGET_EFAULT;
-            ret = get_errno(utimes(p, tvp));
+            ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
+                  get_errno(utimes(p, tvp));
             unlock_user(p, arg1, 0);
         }
         return ret;
@@ -16590,7 +16766,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             if (!(p = lock_user_string(arg2))) {
                 return -TARGET_EFAULT;
             }
-            ret = get_errno(futimesat(arg1, path(p), tvp));
+            ret = latx_guest_path_protected(arg1, p) ? -TARGET_EACCES :
+                  get_errno(futimesat(arg1, path(p), tvp));
             unlock_user(p, arg2, 0);
         }
         return ret;
@@ -16649,6 +16826,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             p2 = lock_user_string(arg2);
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
+            else if (latx_guest_path_protected(AT_FDCWD, p) ||
+                     latx_guest_path_protected(AT_FDCWD, p2))
+                ret = -TARGET_EACCES;
             else
                 ret = get_errno(rename(p, p2));
             unlock_user(p2, arg2, 0);
@@ -16664,6 +16844,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             p2 = lock_user_string(arg4);
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
+            else if (latx_guest_path_protected(arg1, p) ||
+                     latx_guest_path_protected(arg3, p2))
+                ret = -TARGET_EACCES;
             else
                 ret = get_errno(renameat(arg1, p, arg3, p2));
             unlock_user(p2, arg4, 0);
@@ -16679,6 +16862,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             p2 = lock_user_string(arg4);
             if (!p || !p2) {
                 ret = -TARGET_EFAULT;
+            } else if (latx_guest_path_protected(arg1, p) ||
+                       latx_guest_path_protected(arg3, p2)) {
+                ret = -TARGET_EACCES;
             } else {
                 ret = get_errno(sys_renameat2(arg1, p, arg3, p2, arg5));
             }
@@ -16691,7 +16877,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_mkdir:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(mkdir(p, arg2));
+        ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
+              get_errno(mkdir(p, arg2));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -16699,7 +16886,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_mkdirat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
-        ret = get_errno(mkdirat(arg1, p, arg3));
+        ret = latx_guest_path_protected(arg1, p) ? -TARGET_EACCES :
+              get_errno(mkdirat(arg1, p, arg3));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -16707,12 +16895,14 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_rmdir:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(rmdir(p));
+        ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
+              get_errno(rmdir(p));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
     case TARGET_NR_dup:
-        ret = get_errno(dup(arg1));
+        ret = latc_aot_v2_fd_is_protected(arg1) ? -TARGET_EACCES :
+              get_errno(dup(arg1));
         if (ret >= 0) {
             fd_trans_dup(arg1, ret);
         }
@@ -16929,6 +17119,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         return ret;
 #endif
     case TARGET_NR_ioctl:
+        if (latc_aot_v2_fd_is_protected(arg1)) return -TARGET_EACCES;
         ret = do_ioctl(arg1, arg2, arg3);
 #ifdef CONFIG_LATX_DEBUG
         if (ret) {
@@ -16950,6 +17141,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_chroot:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
+        latc_aot_v2_prepare_submission_channel();
 #ifdef CONFIG_LATX
         latx_syscall_fs_lock();
 #endif
@@ -17655,6 +17847,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             p2 = lock_user_string(arg2);
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
+            else if (latx_guest_path_protected(AT_FDCWD, p2))
+                ret = -TARGET_EACCES;
             else
                 ret = get_errno(symlink(p, p2));
             unlock_user(p2, arg2, 0);
@@ -17670,6 +17864,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             p2 = lock_user_string(arg3);
             if (!p || !p2)
                 ret = -TARGET_EFAULT;
+            else if (latx_guest_path_protected(arg2, p2))
+                ret = -TARGET_EACCES;
             else
                 ret = get_errno(symlinkat(p, arg2, p2));
             unlock_user(p2, arg3, 0);
@@ -17770,6 +17966,10 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         return ret;
 #ifdef TARGET_NR_mmap
     case TARGET_NR_mmap:
+        if (!(arg4 & TARGET_MAP_ANONYMOUS) &&
+            latc_aot_v2_fd_is_protected(arg5)) {
+            return -TARGET_EACCES;
+        }
 #if (defined(TARGET_I386) && defined(TARGET_ABI32)) || \
     (defined(TARGET_ARM) && defined(TARGET_ABI32)) || \
     defined(TARGET_M68K) || defined(TARGET_CRIS) || defined(TARGET_MICROBLAZE) \
@@ -17799,6 +17999,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
                                         v5, v6, 1));
 #ifdef TARGET_I386
             mmap_unlock();
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+            latc_aot_v2_drain_mmaps();
+#endif
 #endif
         }
 #else
@@ -17828,12 +18031,19 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
                                     arg6, 1));
 #ifdef TARGET_I386
         mmap_unlock();
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+        latc_aot_v2_drain_mmaps();
+#endif
 #endif
 #endif
         return ret;
 #endif
 #ifdef TARGET_NR_mmap2
     case TARGET_NR_mmap2:
+        if (!(arg4 & TARGET_MAP_ANONYMOUS) &&
+            latc_aot_v2_fd_is_protected(arg5)) {
+            return -TARGET_EACCES;
+        }
 #ifndef MMAP_SHIFT
 #define MMAP_SHIFT 12
 #endif
@@ -17850,6 +18060,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
                           arg5, (uint64_t)arg6 << MMAP_SHIFT, 1);
 #ifdef TARGET_I386
         mmap_unlock();
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+        latc_aot_v2_drain_mmaps();
+#endif
 #endif
         return get_errno(ret);
 #endif
@@ -17944,21 +18157,25 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_truncate:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(truncate(p, arg2));
+        ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
+              get_errno(truncate(p, arg2));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
 #ifdef TARGET_NR_ftruncate
     case TARGET_NR_ftruncate:
-        return get_errno(ftruncate(arg1, arg2));
+        return latc_aot_v2_fd_is_protected(arg1) ? -TARGET_EACCES :
+               get_errno(ftruncate(arg1, arg2));
 #endif
     case TARGET_NR_fchmod:
-        return get_errno(fchmod(arg1, arg2));
+        return latc_aot_v2_fd_is_protected(arg1) ? -TARGET_EACCES :
+               get_errno(fchmod(arg1, arg2));
 #if defined(TARGET_NR_fchmodat)
     case TARGET_NR_fchmodat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
-        ret = get_errno(fchmodat(arg1, p, arg3, 0));
+        ret = latx_guest_path_protected(arg1, p) ? -TARGET_EACCES :
+              get_errno(fchmodat(arg1, p, arg3, 0));
         unlock_user(p, arg2, 0);
         return ret;
 #endif
@@ -18453,7 +18670,11 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 #ifdef __NR_exit_group
         /* new thread calls */
     case TARGET_NR_exit_group:
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+        latc_aot_v2_report_stats();
+#endif
         preexit_cleanup(cpu_env, arg1);
+        latc_aot_v2_session_detach();
         /* dump basic block here. TODO */
 #ifdef CONFIG_LATX_AOT
         aot_exit_entry(cpu, AOT_EXIT_FINAL);
@@ -18774,6 +18995,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         return get_errno(safe_flock(arg1, arg2));
     case TARGET_NR_readv:
         {
+            if (latc_aot_v2_fd_is_protected(arg1)) return -TARGET_EACCES;
             struct iovec *vec = lock_iovec(VERIFY_WRITE, arg2, arg3, 0);
             if (vec != NULL) {
                 ret = get_errno(safe_readv(arg1, vec, arg3));
@@ -18785,6 +19007,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         return ret;
     case TARGET_NR_writev:
         {
+            if (latc_aot_v2_fd_is_protected(arg1)) return -TARGET_EACCES;
             struct iovec *vec = lock_iovec_remap(VERIFY_READ, arg2, arg3, 1);
             if (vec != NULL) {
                 ret = get_errno(safe_writev(arg1, vec, arg3));
@@ -18797,6 +19020,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 #if defined(TARGET_NR_preadv)
     case TARGET_NR_preadv:
         {
+            if (latc_aot_v2_fd_is_protected(arg1)) return -TARGET_EACCES;
             struct iovec *vec = lock_iovec(VERIFY_WRITE, arg2, arg3, 0);
             if (vec != NULL) {
                 unsigned long low, high;
@@ -18813,6 +19037,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 #if defined(TARGET_NR_pwritev)
     case TARGET_NR_pwritev:
         {
+            if (latc_aot_v2_fd_is_protected(arg1)) return -TARGET_EACCES;
             struct iovec *vec = lock_iovec(VERIFY_READ, arg2, arg3, 1);
             if (vec != NULL) {
                 unsigned long low, high;
@@ -18829,6 +19054,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 #if defined(TARGET_NR_preadv2)
     case TARGET_NR_preadv2:
         {
+            if (latc_aot_v2_fd_is_protected(arg1)) return -TARGET_EACCES;
             struct iovec *vec = lock_iovec(VERIFY_WRITE, arg2, arg3, 0);
             if (vec != NULL) {
                 unsigned long low, high;
@@ -18845,6 +19071,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 #if defined(TARGET_NR_pwritev2)
     case TARGET_NR_pwritev2:
         {
+            if (latc_aot_v2_fd_is_protected(arg1)) return -TARGET_EACCES;
             struct iovec *vec = lock_iovec(VERIFY_READ, arg2, arg3, 1);
             if (vec != NULL) {
                 unsigned long low, high;
@@ -19455,6 +19682,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 #endif
 #ifdef TARGET_NR_pread64
     case TARGET_NR_pread64:
+        if (latc_aot_v2_fd_is_protected(arg1)) return -TARGET_EACCES;
         if (regpairs_aligned(cpu_env, num)) {
             arg4 = arg5;
             arg5 = arg6;
@@ -19495,6 +19723,7 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 
         return ret;
     case TARGET_NR_pwrite64:
+        if (latc_aot_v2_fd_is_protected(arg1)) return -TARGET_EACCES;
         if (regpairs_aligned(cpu_env, num)) {
             arg4 = arg5;
             arg5 = arg6;
@@ -19596,6 +19825,10 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 #ifdef TARGET_NR_sendfile
     case TARGET_NR_sendfile:
     {
+        if (latc_aot_v2_fd_is_protected(arg1) ||
+            latc_aot_v2_fd_is_protected(arg2)) {
+            return -TARGET_EACCES;
+        }
         off_t *offp = NULL;
         off_t off;
         if (arg3) {
@@ -19618,6 +19851,10 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 #ifdef TARGET_NR_sendfile64
     case TARGET_NR_sendfile64:
     {
+        if (latc_aot_v2_fd_is_protected(arg1) ||
+            latc_aot_v2_fd_is_protected(arg2)) {
+            return -TARGET_EACCES;
+        }
         off_t *offp = NULL;
         off_t off;
         if (arg3) {
@@ -19665,13 +19902,15 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_truncate64:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-	ret = target_truncate64(cpu_env, p, arg2, arg3, arg4);
+ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
+              target_truncate64(cpu_env, p, arg2, arg3, arg4);
         unlock_user(p, arg1, 0);
         return ret;
 #endif
 #ifdef TARGET_NR_ftruncate64
     case TARGET_NR_ftruncate64:
-        return target_ftruncate64(cpu_env, arg1, arg2, arg3, arg4);
+        return latc_aot_v2_fd_is_protected(arg1) ? -TARGET_EACCES :
+               target_ftruncate64(cpu_env, arg1, arg2, arg3, arg4);
 #endif
 #ifdef TARGET_NR_stat64
     case TARGET_NR_stat64:
@@ -19916,7 +20155,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_lchown:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(lchown(p, low2highuid(arg2), low2highgid(arg3)));
+        ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
+              get_errno(lchown(p, low2highuid(arg2), low2highgid(arg3)));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -19981,12 +20221,14 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             return get_errno(sys_setgroups(gidsetsize, grouplist));
         }
     case TARGET_NR_fchown:
-        return get_errno(fchown(arg1, low2highuid(arg2), low2highgid(arg3)));
+        return latc_aot_v2_fd_is_protected(arg1) ? -TARGET_EACCES :
+               get_errno(fchown(arg1, low2highuid(arg2), low2highgid(arg3)));
 #if defined(TARGET_NR_fchownat)
     case TARGET_NR_fchownat:
         if (!(p = lock_user_string(arg2)))
             return -TARGET_EFAULT;
-        ret = get_errno(fchownat(arg1, p, low2highuid(arg3),
+        ret = latx_guest_path_protected(arg1, p) ? -TARGET_EACCES :
+              get_errno(fchownat(arg1, p, low2highuid(arg3),
                                  low2highgid(arg4), arg5));
         unlock_user(p, arg2, 0);
         return ret;
@@ -20035,7 +20277,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
     case TARGET_NR_chown:
         if (!(p = lock_user_string(arg1)))
             return -TARGET_EFAULT;
-        ret = get_errno(chown(p, low2highuid(arg2), low2highgid(arg3)));
+        ret = latx_guest_path_protected(AT_FDCWD, p) ? -TARGET_EACCES :
+              get_errno(chown(p, low2highuid(arg2), low2highgid(arg3)));
         unlock_user(p, arg1, 0);
         return ret;
 #endif
@@ -20517,6 +20760,14 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
 
 #ifdef TARGET_NR_madvise
     case TARGET_NR_madvise:
+        if (getenv("LATX_TRACE_WINE_DISPATCHER_MAPPING") &&
+            arg1 < 0x7ffe2000 && arg1 + arg2 > 0x7ffe0000) {
+            fprintf(stderr,
+                    "latx: dispatcher mapping op=madvise pid=%d start=0x%llx "
+                    "len=0x%llx advice=%lld\n", getpid(),
+                    (unsigned long long)arg1, (unsigned long long)arg2,
+                    (long long)arg3);
+        }
         /* A straight passthrough may not be safe because qemu sometimes
            turns private file-backed mappings into anonymous mappings.
            This will break MADV_DONTNEED.
@@ -20548,6 +20799,13 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
                         prot = page_get_flags(addr);
                         if (prot & PAGE_WRITE) {
                             memset(g2h(cpu, addr), 0, TARGET_PAGE_SIZE);
+                        if (getenv("LATX_TRACE_WINE_DISPATCHER_MAPPING") &&
+                            addr < 0x7ffe2000 && addr + TARGET_PAGE_SIZE > 0x7ffe0000) {
+                            fprintf(stderr,
+                                    "latx: dispatcher mapping op=madvise-zero "
+                                    "pid=%d addr=0x%llx prot=0x%x\n",
+                                    getpid(), (unsigned long long)addr, prot);
+                        }
                         }
                         if (prot & PAGE_VALID) {
                             prot = (prot & (PAGE_BITS | PAGE_WRITE_ORG)) | prot_extra;
@@ -20568,6 +20826,13 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
                         prot = page_get_flags(addr);
                         if (prot & PAGE_WRITE) {
                             memset(g2h(cpu, addr), 0, TARGET_PAGE_SIZE);
+                        if (getenv("LATX_TRACE_WINE_DISPATCHER_MAPPING") &&
+                            addr < 0x7ffe2000 && addr + TARGET_PAGE_SIZE > 0x7ffe0000) {
+                            fprintf(stderr,
+                                    "latx: dispatcher mapping op=madvise-zero "
+                                    "pid=%d addr=0x%llx prot=0x%x\n",
+                                    getpid(), (unsigned long long)addr, prot);
+                        }
                         }
                         if (prot & PAGE_VALID) {
                             prot = (prot & (PAGE_BITS | PAGE_WRITE_ORG)) | prot_extra;
@@ -20742,7 +21007,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             }
             p = lock_user_string(arg1);
             n = lock_user_string(arg2);
-            if (p && n) {
+            if (p && n && latx_guest_path_protected(AT_FDCWD, p)) {
+                ret = -TARGET_EACCES;
+            } else if (p && n) {
                 if (num == TARGET_NR_setxattr) {
                     ret = get_errno(setxattr(p, n, v, arg4, arg5));
                 } else {
@@ -20766,7 +21033,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
                 }
             }
             n = lock_user_string(arg2);
-            if (n) {
+            if (n && latc_aot_v2_fd_is_protected(arg1)) {
+                ret = -TARGET_EACCES;
+            } else if (n) {
                 ret = get_errno(fsetxattr(arg1, n, v, arg4, arg5));
             } else {
                 ret = -TARGET_EFAULT;
@@ -20787,7 +21056,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
             }
             p = lock_user_string(arg1);
             n = lock_user_string(arg2);
-            if (p && n) {
+            if (p && n && latx_guest_path_protected(AT_FDCWD, p)) {
+                ret = -TARGET_EACCES;
+            } else if (p && n) {
                 if (num == TARGET_NR_getxattr) {
                     ret = get_errno(getxattr(p, n, v, arg4));
                 } else {
@@ -20843,7 +21114,9 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
         {
             void *n;
             n = lock_user_string(arg2);
-            if (n) {
+            if (n && latc_aot_v2_fd_is_protected(arg1)) {
+                ret = -TARGET_EACCES;
+            } else if (n) {
                 ret = get_errno(fremovexattr(arg1, n));
             } else {
                 ret = -TARGET_EFAULT;
@@ -21084,7 +21357,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
                 if (!(p = lock_user_string(arg2))) {
                     return -TARGET_EFAULT;
                 }
-                ret = get_errno(sys_utimensat(arg1, path(p), tsp, arg4));
+                ret = latx_guest_path_protected(arg1, p) ? -TARGET_EACCES :
+                      get_errno(sys_utimensat(arg1, path(p), tsp, arg4));
                 unlock_user(p, arg2, 0);
             }
         }
@@ -21113,7 +21387,8 @@ static abi_long do_syscall1(void *cpu_env, int num, abi_long arg1,
                 if (!p) {
                     return -TARGET_EFAULT;
                 }
-                ret = get_errno(sys_utimensat(arg1, path(p), tsp, arg4));
+                ret = latx_guest_path_protected(arg1, p) ? -TARGET_EACCES :
+                      get_errno(sys_utimensat(arg1, path(p), tsp, arg4));
                 unlock_user(p, arg2, 0);
             }
         }
@@ -21367,6 +21642,10 @@ defined(__loongarch__)
 #ifdef TARGET_NR_tee
     case TARGET_NR_tee:
         {
+            if (latc_aot_v2_fd_is_protected(arg1) ||
+                latc_aot_v2_fd_is_protected(arg2)) {
+                return -TARGET_EACCES;
+            }
             ret = get_errno(tee(arg1,arg2,arg3,arg4));
         }
         return ret;
@@ -21374,6 +21653,10 @@ defined(__loongarch__)
 #ifdef TARGET_NR_splice
     case TARGET_NR_splice:
         {
+            if (latc_aot_v2_fd_is_protected(arg1) ||
+                latc_aot_v2_fd_is_protected(arg3)) {
+                return -TARGET_EACCES;
+            }
             loff_t loff_in, loff_out;
             loff_t *ploff_in = NULL, *ploff_out = NULL;
             if (arg2) {
@@ -21405,6 +21688,7 @@ defined(__loongarch__)
 #ifdef TARGET_NR_vmsplice
 	case TARGET_NR_vmsplice:
         {
+            if (latc_aot_v2_fd_is_protected(arg1)) return -TARGET_EACCES;
             struct iovec *vec = lock_iovec(VERIFY_READ, arg2, arg3, 1);
             if (vec != NULL) {
                 ret = get_errno(vmsplice(arg1, vec, arg3, arg4));
@@ -21445,6 +21729,7 @@ defined(__loongarch__)
 #endif /* CONFIG_EVENTFD  */
 #if defined(CONFIG_FALLOCATE) && defined(TARGET_NR_fallocate)
     case TARGET_NR_fallocate:
+        if (latc_aot_v2_fd_is_protected(arg1)) return -TARGET_EACCES;
 #if TARGET_ABI_BITS == 32
         ret = get_errno(fallocate(arg1, arg2, target_offset64(arg3, arg4),
                                   target_offset64(arg5, arg6)));
@@ -22063,6 +22348,7 @@ defined(__loongarch__)
                 }
             }
 
+            latc_aot_v2_prepare_submission_channel();
 #ifdef CONFIG_LATX
             latx_syscall_fd_begin();
 #endif
@@ -22082,6 +22368,7 @@ defined(__loongarch__)
 #endif
 #if defined(TARGET_NR_unshare) && defined(CONFIG_SETNS)
     case TARGET_NR_unshare:
+        latc_aot_v2_prepare_submission_channel();
 #ifdef CONFIG_LATX
         latx_syscall_fd_begin();
 #endif
@@ -22094,6 +22381,7 @@ defined(__loongarch__)
         }
         if (arg1 & CLONE_NEWUSER) {
             rcu_start_deferred_thread();
+            latc_aot_v2_start_deferred_submission();
         }
         return ret;
 #endif
@@ -22197,6 +22485,10 @@ defined(__loongarch__)
 #if defined(TARGET_NR_copy_file_range) && defined(__NR_copy_file_range)
     case TARGET_NR_copy_file_range:
         {
+            if (latc_aot_v2_fd_is_protected(arg1) ||
+                latc_aot_v2_fd_is_protected(arg3)) {
+                return -TARGET_EACCES;
+            }
             loff_t inoff, outoff;
             loff_t *pinoff = NULL, *poutoff = NULL;
 
