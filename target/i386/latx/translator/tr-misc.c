@@ -2052,17 +2052,17 @@ static int xlat_seg_index(IR1_INST *pir1)
     case dt_X86_PREFIX_SS:
         index = ss_index;
         break;
-    case dt_X86_PREFIX_DS:
-        index = ds_index;
-        break;
     case dt_X86_PREFIX_FS:
         index = fs_index;
         break;
     case dt_X86_PREFIX_GS:
         index = gs_index;
         break;
+    case dt_X86_PREFIX_DS:
     default:
-        return -1;
+        /* XLAT uses DS when no segment override is present. */
+        index = ds_index;
+        break;
     }
 
 #ifdef TARGET_X86_64
