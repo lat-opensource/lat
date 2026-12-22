@@ -328,6 +328,20 @@ static IR2_OPND convert_mem_helper(IR1_OPND *opnd1, IR2_OPND *arg_dest_op,
 #define BIT_BASE        (1 << 2)
 
     has_seg = ir1_opnd_has_seg(opnd1);
+    addr_size = ir1_addr_size(pir1);
+#ifdef TARGET_X86_64
+    bool seg_addr32 = has_seg && CODEIS64 && addr_size == 32;
+    if (seg_addr32) {
+        /* The displacement must wrap with the offset, not the linear address. */
+        if (host_off) {
+            *host_off = 0;
+            host_off = NULL;
+        }
+#ifdef CONFIG_LATX_IMM_REG
+        cache_skip = true;
+#endif
+    }
+#endif
    /*
     * bitmap:
     *           base    index   offset
@@ -368,7 +382,7 @@ static IR2_OPND convert_mem_helper(IR1_OPND *opnd1, IR2_OPND *arg_dest_op,
         if (si12_overflow(offset)) {
             *host_off = 0;
 #ifdef TARGET_X86_64
-            bool split_offset = CODEIS64 && ir1_addr_size(pir1) == 64 &&
+            bool split_offset = CODEIS64 && addr_size == 64 &&
                                 has_base && !has_index && !has_seg &&
                                 ir1_opnd_size(opnd1) != 80;
 #ifdef CONFIG_LATX_IMM_REG
@@ -578,6 +592,15 @@ imm_cache_exit:
 skip:
 #endif
     if (has_seg) {
+#ifdef TARGET_X86_64
+        if (seg_addr32) {
+            /* Zero-extend the effective offset before adding the full base. */
+            if (bitmap) {
+                dest_op = adjust_dest(dest_op, NULL, 0, addr_size);
+            }
+            addr_size = 64;
+        }
+#endif
         seg_op = ra_alloc_itemp();
         int index = ir1_opnd_get_seg_index(opnd1);
         la_load_addrx(seg_op, env_ir2_opnd,
@@ -596,7 +619,6 @@ skip:
         lsassert(arg_dest_op);
     }
 
-    addr_size = ir1_addr_size(pir1);
     IR2_OPND ret_opnd = adjust_dest(dest_op, arg_dest_op,
                                     dest_size, addr_size);
 
