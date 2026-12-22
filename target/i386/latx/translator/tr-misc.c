@@ -2096,15 +2096,10 @@ bool translate_xlat(IR1_INST *pir1)
     } else if (addr_size == 32 && seg_index < 0) {
         IR2_OPND addr_opnd = ra_alloc_itemp();
 
-        /*
-         * Flat user mode leaves page zero unmapped, so a 32-bit wrap of
-         * the no-segment form only changes the fault address.  Keep the
-         * single indexed load on this common path.  Segment overrides and
-         * the 16-bit form use the guarded path below because their wrapped
-         * address can still be reachable.
-         */
-        la_bstrpick_d(addr_opnd, ebx_opnd, 31, 0);
-        la_ldx_b(value_opnd, addr_opnd, al_opnd);
+        /* Truncate the sum so a carry cannot select memory above 4 GiB. */
+        la_add_d(addr_opnd, ebx_opnd, al_opnd);
+        la_bstrpick_d(addr_opnd, addr_opnd, 31, 0);
+        la_ld_b(value_opnd, addr_opnd, 0);
     } else {
         IR2_OPND masked_base = ra_alloc_itemp();
         IR2_OPND overflow = ra_alloc_itemp();
