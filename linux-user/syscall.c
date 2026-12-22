@@ -12105,23 +12105,25 @@ static const char *guest_self_exe_link_path(CPUArchState *env,
                                             char *buffer, size_t size)
 {
 #ifdef TARGET_I386
+    TaskState *ts = env_cpu(env)->opaque;
     char fd_path[64];
     ssize_t len;
-    int fd = -1;
+    int fd;
 
-    if (guest_exe_identity_acquire(env, &fd)) {
-        if (fd < 0) {
-            return NULL;
-        }
+    /* Pin the identity through readlink without consuming a guest fd. */
+    mmap_lock();
+    fd = ts->info->prctl_mm_exe_fd;
+    if (fd >= 0) {
         snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
         len = readlink(fd_path, buffer, size - 1);
-        close(fd);
+        mmap_unlock();
         if (len < 0) {
             return NULL;
         }
         buffer[len] = 0;
         return buffer;
     }
+    mmap_unlock();
 #endif
     return realpath(exec_path, buffer);
 }
