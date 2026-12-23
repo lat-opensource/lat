@@ -6,6 +6,8 @@
 #include <sys/shm.h>
 
 #include "qemu.h"
+#include "auto-config.h"
+#include "latc-aot-runtime.h"
 #include "disas/disas.h"
 #include "qemu/bitops.h"
 #include "qemu/path.h"
@@ -2909,6 +2911,16 @@ static bool load_elf_image(const char *image_name, const ImageSource *src,
 
             /* Find the full program boundaries.  */
             if (elf_prot & PROT_EXEC) {
+#ifdef PAGE_LATC_PROGRAM
+                /* Only the main ELF asks for PT_INTERP. Use its relocated
+                 * PT_LOAD pages before the interpreter replaces load_bias. */
+                if (pinterp_name && vaddr_ef > vaddr &&
+                    latc_aot_runtime_tracks_program()) {
+                    pageflags_set_clear(vaddr & TARGET_PAGE_MASK,
+                                        TARGET_PAGE_ALIGN(vaddr_ef) - 1,
+                                        PAGE_LATC_PROGRAM, 0);
+                }
+#endif
                 if (vaddr < info->start_code) {
                     info->start_code = vaddr;
                 }
@@ -3450,7 +3462,8 @@ int load_elf_binary(struct linux_binprm *bprm, struct image_info *info)
 #ifndef TARGET_X86_64
     const VdsoImageInfo *vdso = NULL;
 #else
-    const VdsoImageInfo *vdso = vdso_image_info();
+    const VdsoImageInfo *vdso = lat_aot_module_path() ?
+                                NULL : vdso_image_info();
 #endif
     if (vdso) {
         load_elf_vdso(&vdso_info, vdso);

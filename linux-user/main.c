@@ -19,6 +19,7 @@
 
 #include "library_private.h"
 #include "qemu/osdep.h"
+#include "auto-config.h"
 #include "latx-version.h"
 #include "qemu-common.h"
 #include "qemu/units.h"
@@ -76,6 +77,10 @@ int mydebug = 1;
 #include "elfloader_private.h"
 #include "khash.h"
 #include "elfload_dump.h"
+#include "latc-aot-provider.h"
+#include "latc-aot-runtime.h"
+#include "latc-build-id.h"
+#include "latc-aot-v2-runner.h"
 #include "librarian.h"
 #include "wrapper.h"
 #if defined(CONFIG_LATX_KZT)
@@ -117,6 +122,10 @@ int box64_tcmalloc_minimal = 0;
 #endif
 
 char *exec_path;
+#if defined(CONFIG_LATX_AOT) || defined(TARGET_X86_64)
+static bool explicit_legacy_aot;
+static int requested_legacy_aot;
+#endif
 char *latx_host_argv0;
 char *real_path;
 #ifdef CONFIG_LATX_AOT
@@ -197,6 +206,15 @@ static void usage(int exitcode);
 const char *interp_prefix = CONFIG_QEMU_INTERP_PREFIX;
 const char *qemu_uname_release;
 static bool runtime_info_requested;
+static bool translation_config_requested;
+static const char *translation_config_input;
+static const char *translation_config_output;
+static LatTranslationConfig replay_config;
+static LatTranslationConfig export_config;
+static bool export_config_mode;
+static bool translation_config_native_worker;
+static bool translation_config_export_domain;
+static bool translation_config_aot_v2;
 
 /* XXX: on x86 MAP_GROWSDOWN only works if ESP <= address + 32, so
    we allocate a bigger stack. Need a better solution, for example
@@ -226,6 +244,10 @@ void fork_start(void)
 #endif
     start_exclusive();
     mmap_fork_start();
+    latc_aot_v2_fork_start();
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    latc_aot_v2_observe_fork_locked();
+#endif
     sigact_fork_start();
     path_fork_start();
     fd_trans_fork_start();
@@ -234,6 +256,7 @@ void fork_start(void)
 
 void fork_end(int child)
 {
+    latc_aot_v2_fork_end(thread_cpu, child != 0);
     mmap_fork_end(child);
     sigact_fork_end(child);
     path_fork_end(child);
@@ -652,6 +675,203 @@ static void handle_arg_runtime_info(const char *arg)
     runtime_info_requested = true;
 }
 
+static void handle_arg_translation_config(const char *arg)
+{
+    translation_config_requested = true;
+}
+
+static void handle_arg_translation_config_input(const char *arg)
+{
+    translation_config_input = arg;
+}
+
+static void handle_arg_translation_config_output(const char *arg)
+{
+    translation_config_requested = true;
+    translation_config_output = arg;
+}
+
+static void handle_arg_translation_config_native(const char *arg)
+{
+    translation_config_requested = true;
+    translation_config_export_domain = true;
+}
+
+static void handle_arg_translation_config_aot_v2(const char *arg)
+{
+    translation_config_requested = true;
+    translation_config_aot_v2 = true;
+}
+
+static bool aot_v2_config_capture(CPUArchState *env, uint32_t cflags,
+                                  bool exporting, LatTranslationConfig *out)
+{
+    if (gdbstub || singlestep) return false;
+    return latx_aot_v2_effective_config(env, cflags, exporting, out);
+}
+
+static bool export_config_compatible(CPUArchState *env, uint32_t cflags,
+                                     uint8_t *digest)
+{
+    LatTranslationConfig actual;
+    if (aot_v2_config_capture(env, cflags, true, &actual) &&
+        lat_translation_config_compatible(&export_config, &actual) &&
+        (!digest || !lat_translation_config_digest(&actual, digest, NULL, 0))) {
+        return true;
+    }
+    fprintf(stderr, "latc: AOT v2 worker configuration mismatch\n");
+    return false;
+}
+
+static bool native_translation_config_domain(void)
+{
+#if defined(CONFIG_LATX_DEBUG) || defined(CONFIG_DEBUG_TCG)
+    return false;
+#else
+    return !option_real_maps && !option_begin_trace_addr &&
+           !option_end_trace_addr && !imm_skip_pc && !option_softfpu &&
+           !option_jr_ra && !option_anonym && !option_mem_test &&
+           !option_masked_memory && !option_minke_16k_page_check;
+#endif
+}
+
+static int write_translation_config(const LatTranslationConfig *snapshot)
+{
+    g_autoptr(GBytes) bytes = NULL;
+    char error[256];
+
+    if (lat_translation_config_encode(snapshot, &bytes, error, sizeof(error))) {
+        fprintf(stderr, "latc: %s\n", error);
+        return -1;
+    }
+    int fd = open(translation_config_output,
+                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        fprintf(stderr, "latc: cannot create translation configuration: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    size_t remaining;
+    const uint8_t *data = g_bytes_get_data(bytes, &remaining);
+    int saved_error = 0;
+    while (remaining) {
+        ssize_t written = write(fd, data, remaining);
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            saved_error = written < 0 ? errno : EIO;
+            break;
+        }
+        data += written;
+        remaining -= written;
+    }
+    if (!saved_error && fsync(fd)) {
+        saved_error = errno;
+    }
+    if (close(fd) && !saved_error) {
+        saved_error = errno;
+    }
+    if (saved_error) {
+        unlink(translation_config_output);
+        fprintf(stderr, "latc: cannot write translation configuration: %s\n",
+                strerror(saved_error));
+        return -1;
+    }
+    return 0;
+}
+
+static int read_translation_config(const char *path, LatTranslationConfig *config)
+{
+    uint8_t data[LAT_TRANSLATION_CONFIG_HEADER_SIZE +
+        8 * (LAT_CONFIG_FIELD_COUNT + LAT_TRANSLATION_CONFIG_FEATURE_LIMIT)];
+    struct stat status;
+    char error[256];
+    LatTranslationConfig identity;
+    int fd = open(path,
+                  O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0 || fstat(fd, &status) || !S_ISREG(status.st_mode) ||
+        status.st_size < LAT_TRANSLATION_CONFIG_HEADER_SIZE ||
+        status.st_size > sizeof(data) ||
+        pread(fd, data, status.st_size, 0) != status.st_size) {
+        fprintf(stderr, "latc: cannot read bounded translation configuration\n");
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    close(fd);
+    if (lat_translation_config_init(&identity, LATC_BUILD_ID,
+#ifdef TARGET_X86_64
+                                     LAT_CONFIG_ABI_X86_64,
+#else
+                                     LAT_CONFIG_ABI_I386,
+#endif
+                                     FEATURE_WORDS, error, sizeof(error)) ||
+        lat_translation_config_decode(data, status.st_size, identity.build_id,
+                                       config, error, sizeof(error))) {
+        fprintf(stderr, "latc: %s\n", error);
+        return -1;
+    }
+    return 0;
+}
+
+static int load_translation_config(void)
+{
+    char error[256];
+    if (read_translation_config(translation_config_input, &replay_config)) {
+        return -1;
+    }
+    /* Incomplete replay is accepted only for a verified native export. */
+    const char *native_output = getenv("LATC_NATIVE_IMAGE_OUT");
+    const char *emit_aot = getenv("LATC_EMIT_AOT");
+    uint8_t guest_digest[32];
+    translation_config_native_worker = !translation_config_requested &&
+        emit_aot && !strcmp(emit_aot, "1") && native_output && *native_output &&
+        latc_aot_export_eligible() &&
+        latc_aot_export_verified_guest_digest(guest_digest) == 1;
+    if (!translation_config_requested && !translation_config_native_worker) {
+        fprintf(stderr, "latc: configuration replay is diagnostic-only; "
+                        "compilation replay is not implemented\n");
+        return -1;
+    }
+#ifdef TARGET_X86_64
+    const LatTranslationGuestAbi abi = LAT_CONFIG_ABI_X86_64;
+#else
+    const LatTranslationGuestAbi abi = LAT_CONFIG_ABI_I386;
+#endif
+    if (replay_config.guest_abi != abi ||
+        replay_config.feature_count != FEATURE_WORDS ||
+        replay_config.compatibility_complete) {
+        fprintf(stderr, "latc: unsupported translation configuration domain\n");
+        return -1;
+    }
+    if (translation_config_native_worker) {
+        if (replay_config.guest_abi != LAT_CONFIG_ABI_X86_64 ||
+            !replay_config.native_replay_domain ||
+            replay_config.values[LAT_CONFIG_LEGACY_AOT] != 0 ||
+            replay_config.values[LAT_CONFIG_PARALLEL] != 1 ||
+            replay_config.values[LAT_CONFIG_SOFTFPU] ||
+            replay_config.values[LAT_CONFIG_JR_RA] ||
+            replay_config.values[LAT_CONFIG_ANONYM] ||
+            replay_config.values[LAT_CONFIG_MEM_TEST] ||
+            replay_config.values[LAT_CONFIG_MINKE_16K_PAGE_CHECK] ||
+            !native_translation_config_domain() ||
+            getenv("LATC_DISABLE_PRETRANSLATE")) {
+            fprintf(stderr, "latc: unsupported native configuration replay mode\n");
+            return -1;
+        }
+        latx_translation_config_set_native_replay(&replay_config);
+        /* Relocation recording is internal to export, not a guest capability. */
+        replay_config.values[LAT_CONFIG_LEGACY_AOT] = 1;
+    }
+    /* Domain provenance is retained in native metadata, not a translator option. */
+    replay_config.native_replay_domain = false;
+    if (latx_translation_config_apply(&replay_config, error, sizeof(error))) {
+        fprintf(stderr, "latc: %s\n", error);
+        return -1;
+    }
+    return 0;
+}
+
 static void handle_arg_ld_prefix(const char *arg)
 {
     g_autofree char *setting = g_strdup_printf(
@@ -967,10 +1187,17 @@ static void handle_arg_latx_fork_unlink(const char *arg)
 #ifdef CONFIG_LATX_AOT
 static void handle_arg_latx_aot(const char *arg)
 {
+    explicit_legacy_aot = true;
     option_aot = strtol(arg, NULL, 0);
+    requested_legacy_aot = option_aot;
     if (option_softfpu || option_mem_test || option_masked_memory) {
         option_aot = 0;
     }
+}
+
+static void handle_arg_latx_aot_v2(const char *arg)
+{
+    lat_aot_config_option("LATX_AOT_V2", arg);
 }
 
 static void handle_arg_latx_aot_generate(const char *arg)
@@ -1123,6 +1350,8 @@ static const struct qemu_argument arg_table[] = {
 #ifdef CONFIG_LATX_AOT
     {"latx-aot",    "LATX_AOT",     true,  handle_arg_latx_aot,
     "",           "enable aot"},
+    {"latx-aot-v2", NULL, true, handle_arg_latx_aot_v2,
+    "0|1", "select AOT v2"},
     {"latx-aot-generate", "LATX_AOT_GENERATE", true,
     handle_arg_latx_aot_generate, "",
     "AOT generation: auto (-1), off (0), or force (1)"},
@@ -1224,6 +1453,16 @@ static const struct qemu_argument arg_table[] = {
      "path",       "set the elf interpreter prefix to 'path'"},
     {"runtime-info", NULL,             false, handle_arg_runtime_info,
      "",           "display selected guest runtime information and exit"},
+    {"latc-translation-config", NULL, false, handle_arg_translation_config,
+     "",           "display effective translation configuration for a guest"},
+    {"latc-translation-config-from", NULL, true, handle_arg_translation_config_input,
+     "path",       "replay a binary configuration for a diagnostic query"},
+    {"latc-translation-config-out", NULL, true, handle_arg_translation_config_output,
+     "path",       "export a binary configuration for a diagnostic query"},
+    {"latc-translation-config-native", NULL, false, handle_arg_translation_config_native,
+     "",           "restrict binary export to the native replay domain"},
+    {"latc-translation-config-aot-v2", NULL, false, handle_arg_translation_config_aot_v2,
+     "",           "query the effective AOT v2 configuration"},
     {"version",    "LAT_VERSION",     false, handle_arg_version,
      "",           "display version information and exit"},
     {NULL, NULL, false, NULL, NULL, NULL}
@@ -1318,6 +1557,7 @@ void find_option(const char* key, const char* val)
     if (runtime_info_requested && strcmp(key, "LAT_LD_PREFIX")) {
         return;
     }
+    if (lat_aot_config_option(key, val)) return;
 
 #define ENVFUN(NAME, name) \
     else if (!strcmp(key, #NAME)) { \
@@ -1342,6 +1582,7 @@ static void options_set(char **target_argv)
 {
     /* set latx.conf */
     conf_init(target_argv);
+    if (!runtime_info_requested) lat_aot_config_environment();
 
     const char *r;
     const struct qemu_argument *arginfo;
@@ -1434,11 +1675,18 @@ static int parse_args(int argc, char **argv)
                     }
                     parse_options[arg_count].opt_name = arginfo->argv;
                     parse_options[arg_count].opt_arg = argv[optind];
+                    if (arginfo->handle_opt == handle_arg_translation_config_input ||
+                        arginfo->handle_opt == handle_arg_translation_config_output) {
+                        arginfo->handle_opt(argv[optind]);
+                    }
                     optind++;
                 } else {
                     if (!strcmp(r, "version") || !strcmp(r, "h")
                         || !strcmp(r, "help")
                         || !strcmp(r, "runtime-info")
+                        || !strcmp(r, "latc-translation-config")
+                        || !strcmp(r, "latc-translation-config-native")
+                        || !strcmp(r, "latc-translation-config-aot-v2")
                         || !strcmp(r, "kzt-libs")) {
                         /*
                          * Query options must take effect here so they can be
@@ -1468,6 +1716,21 @@ static int parse_args(int argc, char **argv)
         exit(EXIT_FAILURE);
     }
 
+    if (runtime_info_requested &&
+        (translation_config_requested || translation_config_input)) {
+        fprintf(stderr, "runtime-info and latc-translation-config conflict\n");
+        exit(EXIT_FAILURE);
+    }
+    if (translation_config_export_domain && !translation_config_output) {
+        fprintf(stderr, "latc: native configuration query requires an output\n");
+        exit(EXIT_FAILURE);
+    }
+    if (translation_config_aot_v2 &&
+        (translation_config_export_domain || translation_config_input)) {
+        fprintf(stderr, "latc: AOT v2 configuration query cannot replay configuration\n");
+        exit(EXIT_FAILURE);
+    }
+
     if (optind < argc) {
         exec_path = argv[optind];
         real_path = realpath(exec_path, (char *)malloc(MAX_PATH));
@@ -1493,6 +1756,96 @@ int main(int argc, char **argv, char **envp)
     int log_mask;
     unsigned long max_reserved_va;
     bool preserve_argv0;
+    bool query_aot_v2 = false;
+
+    latc_aot_runtime_init();
+    int provider_status = latc_aot_provider_dispatch(&argc, &argv);
+    if (provider_status > 0) {
+        return provider_status;
+    }
+    bool provider_active = provider_status == 0;
+
+    if (argc == 2 && !strcmp(argv[1], "--latc-build-id")) {
+        puts(LATC_BUILD_ID);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--latc-print-x86-env-offsets")) {
+#ifdef TARGET_X86_64
+#define LATC_ENV_OFFSET(name, member) \
+        printf("#define LATC_X86_ENV_%s_OFFSET %zu\n", name, \
+               offsetof(CPUX86State, member))
+        puts("#ifndef LATC_X86_ENV_OFFSETS_H");
+        puts("#define LATC_X86_ENV_OFFSETS_H");
+        printf("#define LATC_X86_ENV_BUILD_ID \"%s\"\n", LATC_BUILD_ID);
+        LATC_ENV_OFFSET("EXCEPTION_NEXT_EIP", exception_next_eip);
+        LATC_ENV_OFFSET("RAX", regs[R_EAX]);
+        LATC_ENV_OFFSET("RCX", regs[R_ECX]);
+        LATC_ENV_OFFSET("RDX", regs[R_EDX]);
+        LATC_ENV_OFFSET("RBX", regs[R_EBX]);
+        LATC_ENV_OFFSET("RSP", regs[R_ESP]);
+        LATC_ENV_OFFSET("RBP", regs[R_EBP]);
+        LATC_ENV_OFFSET("RSI", regs[R_ESI]);
+        LATC_ENV_OFFSET("RDI", regs[R_EDI]);
+        LATC_ENV_OFFSET("R8", regs[R_R8]);
+        LATC_ENV_OFFSET("R9", regs[R_R9]);
+        LATC_ENV_OFFSET("R10", regs[R_R10]);
+        LATC_ENV_OFFSET("R11", regs[R_R11]);
+        LATC_ENV_OFFSET("R12", regs[R_R12]);
+        LATC_ENV_OFFSET("R13", regs[R_R13]);
+        LATC_ENV_OFFSET("R14", regs[R_R14]);
+        LATC_ENV_OFFSET("R15", regs[R_R15]);
+        LATC_ENV_OFFSET("EFLAGS", eflags);
+        LATC_ENV_OFFSET("FS_BASE", segs[R_FS].base);
+        LATC_ENV_OFFSET("GS_BASE", segs[R_GS].base);
+        LATC_ENV_OFFSET("TB_JMP_CACHE_PTR", tb_jmp_cache_ptr);
+        LATC_ENV_OFFSET("FPREG0", fpregs[0]);
+        LATC_ENV_OFFSET("FPREG1", fpregs[1]);
+        LATC_ENV_OFFSET("FPREG2", fpregs[2]);
+        LATC_ENV_OFFSET("FPREG3", fpregs[3]);
+        LATC_ENV_OFFSET("FPREG4", fpregs[4]);
+        LATC_ENV_OFFSET("FPREG5", fpregs[5]);
+        LATC_ENV_OFFSET("FPREG6", fpregs[6]);
+        LATC_ENV_OFFSET("FPREG7", fpregs[7]);
+        LATC_ENV_OFFSET("XMM0", xmm_regs[0]);
+        LATC_ENV_OFFSET("XMM1", xmm_regs[1]);
+        LATC_ENV_OFFSET("XMM2", xmm_regs[2]);
+        LATC_ENV_OFFSET("XMM3", xmm_regs[3]);
+        LATC_ENV_OFFSET("XMM4", xmm_regs[4]);
+        LATC_ENV_OFFSET("XMM5", xmm_regs[5]);
+        LATC_ENV_OFFSET("XMM6", xmm_regs[6]);
+        LATC_ENV_OFFSET("XMM7", xmm_regs[7]);
+        LATC_ENV_OFFSET("XMM8", xmm_regs[8]);
+        LATC_ENV_OFFSET("XMM9", xmm_regs[9]);
+        LATC_ENV_OFFSET("XMM10", xmm_regs[10]);
+        LATC_ENV_OFFSET("XMM11", xmm_regs[11]);
+        LATC_ENV_OFFSET("XMM12", xmm_regs[12]);
+        LATC_ENV_OFFSET("XMM13", xmm_regs[13]);
+        LATC_ENV_OFFSET("XMM14", xmm_regs[14]);
+        LATC_ENV_OFFSET("XMM15", xmm_regs[15]);
+        puts("#endif");
+#undef LATC_ENV_OFFSET
+        return 0;
+#else
+        fprintf(stderr, "latc: AOT v2 environment offsets require x86_64\n");
+        return EXIT_FAILURE;
+#endif
+    }
+
+    if (provider_active) {
+        argv0 = strdup(argv[0]);
+        if (!argv0) {
+            fprintf(stderr, "latc: cannot preserve guest argv[0]\n");
+            return EXIT_FAILURE;
+        }
+    }
+    const char *worker_config = getenv("LATC_TRANSLATION_CONFIG_FROM");
+    if (worker_config) {
+        if (!provider_active || !*worker_config) {
+            fprintf(stderr, "latc: configuration worker input requires an AOT provider\n");
+            return EXIT_FAILURE;
+        }
+        translation_config_input = worker_config;
+    }
 #ifdef TARGET_I386
     int initial_guest_exe_fd = -1;
     unsigned int inherited_guest_mdwe = 0;
@@ -1538,6 +1891,27 @@ int main(int argc, char **argv, char **envp)
     for (wrk = environ; *wrk != NULL; wrk++) {
         (void) envlist_setenv(envlist, *wrk);
     }
+
+#ifdef CONFIG_LATX
+    static const char *const lat_internal_environment[] = {
+        "LATC_COMPILE_TIMING", "LATC_DEBUG_CFG",
+        "LATC_DISABLE_PRETRANSLATE", "LATC_EMIT_AOT",
+        "LATC_PROFILE_OUT", "LATC_STATS_OUT",
+        "LATC_TRANSLATION_CONFIG_FROM",
+        "LATC_AOT_V2_CONFIG_VERIFY",
+        "LATX_AOT_V2_SOURCE", "LATX_AOT_V2_TEST_HWCAP",
+        "LATX_AOT_V2_TEST_LIFECYCLE_ROUNDS",
+        "LATX_AOT_V2_TEST_SIGNAL_INVALIDATION_RACE",
+        "LATX_AOT_V2_TRACE_MISSES",
+        "LATX_AOT_V2_SESSION_ID", "LATX_AOT_V2_PARTICIPANT_ID",
+        "LATX_AOT_V2_SESSION_HEARTBEAT_MS", "LATX_AOT_V2_TRACE_SESSION",
+        "LATX_AOT_V2_DEFER_WORKERS", "LATX_AOT_V2_COVERAGE_FILE",
+        "LATX_AOT_V2_COVERAGE_PREVIOUS", NULL,
+    };
+    for (i = 0; lat_internal_environment[i]; i++) {
+        (void)envlist_unsetenv(envlist, lat_internal_environment[i]);
+    }
+#endif
 
 #ifdef TARGET_I386
     {
@@ -1629,6 +2003,41 @@ int main(int argc, char **argv, char **envp)
 
     /* set environment variables */
     options_set(target_argv);
+    if (translation_config_input && load_translation_config()) {
+        return EXIT_FAILURE;
+    }
+#ifdef CONFIG_LATX
+    const char *effective_config_path = getenv("LATC_AOT_V2_CONFIG_VERIFY");
+    if (effective_config_path) {
+        char error[256] = {0};
+        const char *emit = getenv("LATC_EMIT_AOT");
+        const char *image = getenv("LATC_NATIVE_IMAGE_OUT");
+        uint8_t source[32];
+        if (!*effective_config_path || !emit || strcmp(emit, "1") ||
+            !image || !*image ||
+            translation_config_requested || translation_config_input ||
+            !latc_aot_export_eligible() ||
+            latc_aot_export_verified_guest_digest(source) != 1 ||
+            getenv("LATC_DISABLE_PRETRANSLATE") ||
+            read_translation_config(effective_config_path, &export_config) ||
+            !export_config.compatibility_complete ||
+            export_config.native_replay_domain ||
+            export_config.guest_abi != LAT_CONFIG_ABI_X86_64 ||
+            export_config.feature_count != FEATURE_WORDS ||
+            export_config.values[LAT_CONFIG_LEGACY_AOT] ||
+            export_config.values[LAT_CONFIG_PARALLEL] != 1) {
+            fprintf(stderr, "latc: invalid AOT v2 export configuration\n");
+            return EXIT_FAILURE;
+        }
+        LatTranslationConfig applied = export_config;
+        applied.values[LAT_CONFIG_LEGACY_AOT] = 1;
+        if (latx_translation_config_apply(&applied, error, sizeof(error))) {
+            fprintf(stderr, "latc: AOT v2 export configuration: %s\n", error);
+            return EXIT_FAILURE;
+        }
+        export_config_mode = true;
+    }
+#endif
 
 #if defined(CONFIG_LATX) && defined(TARGET_I386) && TARGET_ABI_BITS == 32
     if (option_mem_test) {
@@ -1660,12 +2069,43 @@ int main(int argc, char **argv, char **envp)
         print_runtime_info();
         return EXIT_SUCCESS;
     }
+#ifdef TARGET_X86_64
+    char aot_config_error[256];
+    int aot_selection = explicit_legacy_aot ? requested_legacy_aot : option_aot;
+    int aot_config_status = 0;
+    if (option_masked_memory) {
+        aot_selection = 0;
+    } else if (translation_config_requested) {
+        aot_config_status = lat_aot_config_select(
+            &aot_selection, explicit_legacy_aot, &query_aot_v2,
+            aot_config_error, sizeof(aot_config_error));
+    } else {
+        aot_config_status = lat_aot_config_init(&aot_selection, explicit_legacy_aot,
+                            CONFIG_BINDIR, CONFIG_LATC_LIBDIR,
+                            aot_config_error, sizeof(aot_config_error));
+    }
+    if (aot_config_status) {
+        error_report("%s", aot_config_error);
+        return EXIT_FAILURE;
+    }
+    if (!aot_selection) option_aot = 0;
+    if (translation_config_native_worker &&
+        (aot_selection != 1 || latc_aot_v2_mapping_enabled())) {
+        fprintf(stderr, "latc: native configuration replay requires export mode\n");
+        return EXIT_FAILURE;
+    }
+#endif
 
+#ifdef CONFIG_LATX
+    latc_aot_v2_consume_environment();
+#endif
     /* Scan interp_prefix dir for replacement files. */
     init_paths(interp_prefix);
 
 #ifdef CONFIG_LATX
-    latx_steam_prepare(exec_path, target_argv, envlist);
+    if (!translation_config_requested) {
+        latx_steam_prepare(exec_path, target_argv, envlist);
+    }
 #endif
 
     error_init(argv[0]);
@@ -1742,6 +2182,20 @@ int main(int argc, char **argv, char **envp)
     env = cpu->env_ptr;
     cpu_reset(cpu);
 
+#ifdef CONFIG_LATX
+    /* AOT v2 stores only the thread-safe CF_PARALLEL translation.  Keep JIT
+     * fallback and AOT execution on that same CPU mode from process start. */
+    if (latc_aot_v2_mapping_enabled() || query_aot_v2 || export_config_mode) {
+        cpu->tcg_cflags |= CF_PARALLEL;
+    }
+    if (translation_config_input) {
+        cpu->tcg_cflags &= ~CF_PARALLEL;
+        if (replay_config.values[LAT_CONFIG_PARALLEL]) {
+            cpu->tcg_cflags |= CF_PARALLEL;
+        }
+    }
+#endif
+
 #ifdef TARGET_I386
     if (inherited_guest_tsc_disabled) {
         env->cr[4] |= CR4_TSD_MASK;
@@ -1750,12 +2204,70 @@ int main(int argc, char **argv, char **envp)
 
 
 #ifdef CONFIG_LATX
+    if (export_config_mode &&
+        !export_config_compatible(env, cpu->tcg_cflags, NULL)) {
+        close(execfd);
+        return EXIT_FAILURE;
+    }
+    if (translation_config_requested) {
+        g_autoptr(GString) config = NULL;
+        LatTranslationConfig snapshot;
+
+        if (!translation_config_input) latx_handle_args(exec_path);
+        if (translation_config_input) {
+            char error[256];
+            if (latx_translation_config_verify(env, cpu->tcg_cflags,
+                    &replay_config, error, sizeof(error))) {
+                fprintf(stderr, "latc: %s\n", error);
+                close(execfd);
+                return EXIT_FAILURE;
+            }
+        }
+        if (translation_config_aot_v2) {
+            if (!query_aot_v2 || !aot_v2_config_capture(env, cpu->tcg_cflags,
+                                                        false, &snapshot)) {
+                fprintf(stderr, "latc: unsupported AOT v2 configuration\n");
+                close(execfd);
+                return EXIT_FAILURE;
+            }
+        } else {
+            latx_translation_config_capture(env, cpu->tcg_cflags, &snapshot);
+        }
+        if (translation_config_export_domain) {
+            if (!native_translation_config_domain() ||
+                snapshot.guest_abi != LAT_CONFIG_ABI_X86_64 ||
+                snapshot.values[LAT_CONFIG_LEGACY_AOT] != 0 ||
+                snapshot.values[LAT_CONFIG_PARALLEL] != 1) {
+                fprintf(stderr, "latc: unsupported native configuration export domain\n");
+                close(execfd);
+                return EXIT_FAILURE;
+            }
+            snapshot.native_replay_domain = true;
+        }
+        if (translation_config_output && write_translation_config(&snapshot)) {
+            close(execfd);
+            return EXIT_FAILURE;
+        }
+        config = latx_translation_config_json(&snapshot);
+        puts(config->str);
+        close(execfd);
+        return EXIT_SUCCESS;
+    }
     latx_init_fpu_regs(env);
     latx_lsenv_init(env);
     tcg_prologue_init(tcg_ctx);
     tcg_region_init();
     latx_dt_init();
-    latx_handle_args(exec_path);
+    if (!translation_config_input && !export_config_mode) latx_handle_args(exec_path);
+    if (translation_config_native_worker) {
+        char error[256];
+        if (latx_translation_config_verify(env, cpu->tcg_cflags, &replay_config,
+                                          error, sizeof(error))) {
+            fprintf(stderr, "latc: %s\n", error);
+            close(execfd);
+            return EXIT_FAILURE;
+        }
+    }
 #endif
     thread_cpu = cpu;
 #ifdef CONFIG_LATX
@@ -1860,8 +2372,6 @@ int main(int argc, char **argv, char **envp)
 
 #ifdef CONFIG_LATX_AOT
     GChecksum *ctx = g_checksum_new(G_CHECKSUM_SHA1);
-    unsigned char hash[20];
-    gsize hash_len = sizeof(hash);
     char *buf;
     char real[PATH_MAX], *temp;
     char *aot_dir;
@@ -1905,12 +2415,10 @@ int main(int argc, char **argv, char **envp)
             g_checksum_update(ctx, (const guchar *)target_argv[i], arglen);
         }
     }
-    g_checksum_get_digest(ctx, hash, &hash_len);
+    const char *hash = g_checksum_get_string(ctx);
+    strcpy(buf, hash);
+    buf += strlen(hash);
     g_checksum_free(ctx);
-    for (i = 0; i < hash_len; i++) {
-        sprintf(buf, "%02x", hash[i] & 0xff);
-        buf += 2;
-    }
     aot_file_lock = malloc(PATH_MAX);
     strcpy(aot_file_lock, aot_file_path);
     strcat(aot_file_lock, ".lock");
@@ -2030,6 +2538,56 @@ int main(int argc, char **argv, char **envp)
 #endif
 
     target_cpu_copy_regs(env, regs);
+
+#ifdef CONFIG_LATX
+    if (latc_aot_v2_mapping_enabled()) {
+        LatTranslationConfig config;
+        uint8_t digest[32];
+        GBytes *encoded = NULL;
+        if (aot_v2_config_capture(env, cpu->tcg_cflags, false, &config) &&
+            !lat_translation_config_digest(&config, digest, NULL, 0) &&
+            !lat_translation_config_encode(&config, &encoded, NULL, 0)) {
+            latc_aot_v2_set_config(digest, encoded);
+        }
+        g_clear_pointer(&encoded, g_bytes_unref);
+    }
+    if (export_config_mode) {
+        LatTranslationConfig actual;
+        uint8_t digest[32];
+        GBytes *encoded = NULL;
+        if (!aot_v2_config_capture(env, cpu->tcg_cflags, true, &actual) ||
+            !lat_translation_config_compatible(&export_config, &actual) ||
+            lat_translation_config_digest(&actual, digest, NULL, 0) ||
+            lat_translation_config_encode(&actual, &encoded, NULL, 0)) {
+            fprintf(stderr, "latc: AOT v2 worker configuration mismatch\n");
+            return EXIT_FAILURE;
+        }
+        latx_aot_v2_set_export_config(digest, encoded);
+        g_bytes_unref(encoded);
+    }
+    if (latc_aot_v2_prepare(env) && latc_aot_v2_strict_enabled()) {
+        exit(EXIT_FAILURE);
+    }
+#endif
+
+    if (translation_config_native_worker) {
+        char error[256];
+        if (latx_translation_config_verify(env, cpu->tcg_cflags, &replay_config,
+                                          error, sizeof(error)) ||
+            !native_translation_config_domain()) {
+            fprintf(stderr, "latc: native replay changed before translation\n");
+            exit(EXIT_FAILURE);
+        }
+    }
+    /* Translate every supplied provider key before entering the CPU loop. */
+    latc_aot_export_pretranslate(cpu, info->exec_entry);
+
+#ifdef CONFIG_LATX_AOT
+    if (getenv("LATC_EMIT_AOT")) {
+        aot_generate(cpu);
+        _exit(EXIT_SUCCESS);
+    }
+#endif
 
     if (gdbstub) {
         if (gdbserver_start(gdbstub) < 0) {

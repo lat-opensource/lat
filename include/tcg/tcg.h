@@ -658,6 +658,7 @@ struct TCGContext {
     void *data_gen_ptr;
 
     void *tb_gen_buffer;
+    size_t tb_gen_buffer_size;
     void *tb_gen_ptr;
     void *tb_gen_highwater;
 
@@ -707,7 +708,12 @@ struct TCGContext {
        It does not take into account fixed registers */
     TCGTemp *reg_to_temp[TCG_TARGET_NB_REGS];
 
+#ifdef CONFIG_LATX
+    /* LATX helper expansions can generate more than 64 KiB in one TB. */
+    uint32_t gen_insn_end_off[TCG_MAX_INSNS];
+#else
     uint16_t gen_insn_end_off[TCG_MAX_INSNS];
+#endif
     target_ulong gen_insn_data[TCG_MAX_INSNS][TARGET_INSN_START_WORDS];
 
     /* Exit to translator on overflow. */
@@ -905,6 +911,8 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s);
 TranslationBlock *tcg_tb_alloc_full(TCGContext *s);
 
 void tcg_region_init(void);
+bool tcg_region_alloc_aot(TCGContext *s);
+unsigned int tcg_aot_thread_count(void);
 void tb_destroy(TranslationBlock *tb);
 void tcg_region_reset_all(void);
 

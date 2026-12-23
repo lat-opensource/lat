@@ -37,6 +37,26 @@ genh = []
 target_dirs = config_host['TARGET_DIRS'].split()
 
 python = import('python').find_installation()
+latc_source_id_args = []
+latc_staged_source_id = meson.current_source_dir() / '.latc-source-id'
+if fs.exists(latc_staged_source_id)
+  latc_source_id_args = ['--source-id', run_command(
+    'cat', latc_staged_source_id, check: true).stdout().strip()]
+endif
+# Re-scan at build time so additions and removals also change the identity.
+# The generator leaves an unchanged header untouched for Ninja's restat.
+latc_build_id = custom_target(
+  'latc-build-id',
+  output: 'latc-build-id-generated.h',
+  command: [python, files('tools/latc/scripts/compute-aot-v2-build-id.py'),
+            project_source_root, '--config', project_build_root / 'config-host.mak',
+            latc_source_id_args, '--header', '@OUTPUT@'],
+  build_always_stale: true,
+)
+add_project_arguments(
+  '-DLATC_BUILD_ID_HEADER="latc-build-id-generated.h"',
+  language: 'c',
+)
 
 supported_oses = ['linux']
 supported_cpus = ['x86', 'x86_64', 'mips', 'mips64', 'loongarch64']
@@ -51,7 +71,16 @@ add_global_arguments(config_host['QEMU_CFLAGS'].split(),
                      native: false, language: ['c', 'objc'])
 add_global_arguments(config_host['QEMU_CXXFLAGS'].split(),
                      native: false, language: 'cpp')
-add_global_link_arguments(config_host['QEMU_LDFLAGS'].split(),
+qemu_link_args = []
+qemu_static_link_args = []
+foreach arg : config_host['QEMU_LDFLAGS'].split()
+  if arg in ['-static', '-static-pie']
+    qemu_static_link_args += arg
+  else
+    qemu_link_args += arg
+  endif
+endforeach
+add_global_link_arguments(qemu_link_args,
                           native: false, language: ['c', 'cpp', 'objc'])
 
 add_project_arguments('-isystem', meson.current_source_dir() / 'linux-headers',
@@ -220,6 +249,7 @@ has_statx = cc.links(statx_test)
 #################
 
 config_host_data.set_quoted('CONFIG_BINDIR', get_option('prefix') / get_option('bindir'))
+config_host_data.set_quoted('CONFIG_LATC_LIBDIR', get_option('prefix') / get_option('libdir'))
 config_host_data.set_quoted('CONFIG_PREFIX', get_option('prefix'))
 config_host_data.set_quoted('CONFIG_QEMU_HELPERDIR', get_option('prefix') / get_option('libexecdir'))
 config_host_data.set_quoted('CONFIG_QEMU_LOCALEDIR', get_option('prefix') / get_option('localedir'))
@@ -501,6 +531,186 @@ subdir('hw')
 subdir('fpu')
 subdir('accel')
 subdir('plugins')
+
+lat_file_digest_inc = include_directories('tools/latc/aot-v2/include')
+lat_file_digest_args = []
+lat_file_digest_libs = []
+if host_machine.system() == 'linux' and host_machine.cpu_family() == 'loongarch64' and cc.has_argument('-mlsx')
+  lat_file_digest_args += ['-DLAT_BLAKE3_HAS_LSX=1']
+  lat_file_digest_libs += [static_library('lat-file-digest-lsx',
+    'tools/latc/aot-v2/common/blake3/blake3_lsx.c',
+    c_args: lat_file_digest_args + ['-mlsx'],
+    override_options: ['b_lto=false'],
+  )]
+  if cc.has_argument('-mlasx')
+    lat_file_digest_args += ['-DLAT_BLAKE3_HAS_LASX=1']
+    lat_file_digest_libs = [static_library('lat-file-digest-lasx',
+      'tools/latc/aot-v2/common/blake3/blake3_lasx.c',
+      c_args: lat_file_digest_args + ['-mlasx'],
+      override_options: ['b_lto=false'],
+    )] + lat_file_digest_libs
+  endif
+endif
+lat_file_digest = static_library('lat-file-digest',
+  files('tools/latc/aot-v2/common/file-digest.c',
+        'tools/latc/aot-v2/common/blake3/blake3.c',
+        'tools/latc/aot-v2/common/blake3/blake3_dispatch.c',
+        'tools/latc/aot-v2/common/blake3/blake3_portable.c'),
+  include_directories: lat_file_digest_inc,
+  dependencies: glib,
+  c_args: lat_file_digest_args,
+)
+lat_file_digest_dep = declare_dependency(
+  link_with: [lat_file_digest] + lat_file_digest_libs,
+  include_directories: lat_file_digest_inc,
+)
+
+if 'CONFIG_LATX' in config_host
+  lat_aot_runtime_inc = include_directories(
+    'tools/latc/aot-v2/include',
+    'tools/latc/aot-v2/runtime',
+  )
+  lat_aot_runtime_map = files('tools/latc/aot-v2/runtime/runtime.map')
+  lat_aot_runtime_args = []
+  lat_aot_runtime_lsx = []
+  if host_machine.system() == 'linux' and host_machine.cpu_family() == 'loongarch64' and cc.has_argument('-mlsx')
+    lat_aot_runtime_args += ['-DLAT_AOT_PC_MAP_HAS_LSX=1']
+    lat_aot_runtime_lsx += [static_library('lat-aot-pc-map-lsx',
+      'tools/latc/aot-v2/runtime/pc-map-lsx.c',
+      include_directories: lat_aot_runtime_inc,
+      c_args: ['-mlsx'],
+      override_options: ['b_lto=false'],
+      pic: true,
+    )]
+  endif
+  lat_aot_runtime = shared_library(
+    'lat-aot-runtime',
+    latc_build_id,
+    files(
+      'tools/latc/aot-v2/runtime/runtime-abi.c',
+      'tools/latc/aot-v2/runtime/runtime-entry.S',
+      'tools/latc/aot-v2/runtime/elf-validate.c',
+      'tools/latc/aot-v2/runtime/module-loader.c',
+      'tools/latc/aot-v2/runtime/registry.c',
+    ),
+    include_directories: lat_aot_runtime_inc,
+    dependencies: [libdl, dependency('threads')],
+    c_args: lat_aot_runtime_args,
+    link_with: lat_aot_runtime_lsx,
+    link_args: [
+      '-Wl,-z,defs',
+      '-Wl,-z,now',
+      '-Wl,-z,relro',
+      '-Wl,--build-id=sha1',
+      '-Wl,--version-script=' + meson.current_source_dir() +
+        '/tools/latc/aot-v2/runtime/runtime.map',
+    ],
+    link_depends: lat_aot_runtime_map,
+    soversion: '2',
+    install: true,
+  )
+  lat_aot_runtime_dep = declare_dependency(link_with: lat_aot_runtime)
+  if enable_static
+    lat_aot_runtime_static = static_library(
+      'lat-aot-runtime-static',
+      latc_build_id,
+      files(
+        'tools/latc/aot-v2/runtime/runtime-abi.c',
+        'tools/latc/aot-v2/runtime/runtime-entry.S',
+        'tools/latc/aot-v2/runtime/elf-validate.c',
+        'tools/latc/aot-v2/runtime/module-loader.c',
+        'tools/latc/aot-v2/runtime/registry.c',
+      ),
+      include_directories: lat_aot_runtime_inc,
+      dependencies: [libdl, dependency('threads')],
+      c_args: lat_aot_runtime_args,
+      link_with: lat_aot_runtime_lsx,
+    )
+    lat_aot_runtime_dep = declare_dependency(link_with: lat_aot_runtime_static)
+  endif
+
+  latc_inc = include_directories(
+    'include',
+    'tools/latc/compiler',
+    'tools/latc/native/include',
+    'tools/latc/native/format',
+    'tools/latc/aot-v2/include',
+    'tools/latc/aot-v2/runtime',
+    'tools/latc/aot-v2/compiler',
+    'tools/latc/aot-v2/common',
+  )
+  latc_helper_dir = get_option('prefix') / get_option('libexecdir') / 'latc'
+  latc = executable(
+    'latc',
+    latc_build_id,
+    files(
+      'tools/latc/compiler/latc.c',
+      'tools/latc/compiler/tbset.c',
+      'tools/latc/aot-v2/common/latc-elf-source.c',
+      'tools/latc/aot-v2/common/tb-key-set.c',
+      'tools/latc/aot-v2/compiler/module-pack.c',
+      'tools/latc/aot-v2/compiler/module-inspect.c',
+      'tools/latc/aot-v2/runtime/elf-validate.c',
+      'tools/latc/native/format/native-image.c',
+      'tools/latc/native/format/native-tu-plan.c',
+      'tools/latc/native/format/native-tu-audit.c',
+      'tools/latc/aot-v2/common/translation-config.c',
+    ),
+    include_directories: latc_inc,
+    dependencies: [glib, lat_file_digest_dep],
+    link_args: qemu_static_link_args,
+    c_args: [
+      '-DLATC_INSTALLED_SCRIPT_DIR="' + latc_helper_dir / 'scripts' + '"',
+    ],
+    install: true,
+  )
+
+  install_data(
+    'tools/latc/scripts/compile-aot-v2-module.sh',
+    'tools/latc/scripts/compile-native-image.sh',
+    'tools/latc/scripts/compile-aot.sh',
+    'tools/latc/scripts/link-aot-v2-module.sh',
+    install_dir: latc_helper_dir / 'scripts',
+    install_mode: 'rwxr-xr-x',
+  )
+  install_data(
+    'tools/latc/aot-v2/include/lat-aot-v2.h',
+    install_dir: latc_helper_dir / 'aot-v2/include',
+  )
+  install_data(
+    'tools/latc/aot-v2/compiler/module.map',
+    install_dir: latc_helper_dir / 'aot-v2/compiler',
+  )
+
+  latcd_inc = include_directories(
+    'tools/latc/aot-v2/include',
+    'tools/latc/aot-v2/compiler',
+    'tools/latc/aot-v2/runtime',
+    'tools/latc/aot-v2/common',
+    'tools/latc/native/include',
+    'tools/latc/native/format',
+  )
+  latcd = executable(
+    'latcd',
+    latc_build_id,
+    files(
+      'tools/latc/latcd/main.c',
+      'tools/latc/latcd/protocol.c',
+      'tools/latc/latcd/journal-store.c',
+      'tools/latc/aot-v2/common/tb-key-set.c',
+      'tools/latc/aot-v2/common/key-journal.c',
+      'tools/latc/aot-v2/common/translation-config.c',
+      'tools/latc/aot-v2/compiler/module-inspect.c',
+      'tools/latc/aot-v2/runtime/elf-validate.c',
+      'tools/latc/native/format/native-image.c',
+    ),
+    include_directories: latcd_inc,
+    dependencies: [glib, libdl, dependency('threads'), lat_file_digest_dep],
+    link_args: qemu_static_link_args,
+    install: true,
+  )
+endif
+
 subdir('linux-user')
 
 linux_user_ss.add(files('gdbstub.c', 'thunk.c'))
@@ -578,7 +788,8 @@ foreach target : target_dirs
       endif
     if 'CONFIG_LATX' in config_host
       if config_host['ARCH'] in ['loongarch64', 'loongarch']
-        target_inc += include_directories('target/i386/latx/include')
+        target_inc += include_directories('target/i386/latx/include',
+                                          'tools/latc/aot-v2/include')
       endif
     endif
 
@@ -595,7 +806,7 @@ foreach target : target_dirs
   arch_deps += target_specific.dependencies()
 
   lib = static_library('qemu-' + target,
-                 sources: arch_srcs + genh,
+                 sources: arch_srcs + genh + [latc_build_id],
                  dependencies: arch_deps,
                  objects: objects,
                  include_directories: target_inc,
@@ -783,13 +994,17 @@ foreach target : target_dirs
       files(
         'target/i386/latx/sbt/tests/aot-segment-unmap-test.c',
         'target/i386/latx/sbt/tests/aot-shm-syscall-test.c',
+        'linux-user/latc-aot-v2-runner-stub.c',
         'target/i386/latx/sbt/segment.c',
         'target/i386/latx/sbt/aot_lib.c'
       ) + genh + tcg_trace_genh + [syscall_nr_generated,
                                    aot_shm_syscall_test_body],
       c_args: smc_reload_test_c_args + ['-fdata-sections'],
       dependencies: [glib],
-      include_directories: target_inc,
+      include_directories: target_inc + [include_directories(
+        'tools/latc/aot-v2/include',
+        'tools/latc/native/include',
+      )],
       link_args: smc_reload_test_link_args + ['-Wl,--wrap=readlink']
     )
     test('latx-aot-segment-unmap', aot_segment_unmap_test,
@@ -850,12 +1065,22 @@ foreach target : target_dirs
                objects: lib.extract_all_objects(recursive: true),
                link_language: link_language,
                link_depends: latx_link_depends,
-               link_args: link_args)
+               link_args: link_args + qemu_static_link_args)
 
     emulators += {exe['name']: emulator}
 
     if get_option('tests').enabled() and \
        'CONFIG_LATX' in config_target
+      test(
+        target + '-latx-translation-config',
+        python,
+        args: [files('tests/runtime/test-latx-translation-config.py'),
+               emulator.full_path(), target_name],
+        depends: emulator,
+        protocol: 'exitcode',
+        suite: 'lat-pr-fast',
+        timeout: 300,
+      )
       test(
         target + '-latx-runtime-info',
         find_program('tests/runtime/test-latx-runtime-info.sh'),
@@ -906,6 +1131,9 @@ if get_option('tests').enabled() and host_machine.system() == 'linux'
   endif
 
   latu_install_depends = [latu_runtime_manager]
+  if 'CONFIG_LATX' in config_host
+    latu_install_depends += [latc, latcd, lat_aot_runtime]
+  endif
   foreach name, emulator : emulators
     latu_install_depends += emulator
   endforeach
@@ -917,6 +1145,21 @@ if get_option('tests').enabled() and host_machine.system() == 'linux'
     depends: latu_install_depends,
     protocol: 'exitcode',
     suite: 'lat-pr-fast',
+    timeout: 90,
+  )
+endif
+
+if get_option('tests').enabled() and host_machine.cpu_family() == 'loongarch64' and \
+   'CONFIG_LATX_O1' in config_host and 'latx-x86_64' in emulators
+  test(
+    'test-aot-v2-userns',
+    find_program('tools/latc/tests/test-aot-v2-userns.sh'),
+    args: [emulators['latx-x86_64'].full_path(),
+           meson.current_build_dir() / 'aot-v2-userns-test'],
+    depends: [lat_aot_runtime, emulators['latx-x86_64']],
+    env: ['LD_LIBRARY_PATH=' + meson.current_build_dir()],
+    suite: 'latx-integration',
+    timeout: 150,
   )
 endif
 

@@ -46,6 +46,8 @@ if 'CONFIG_LATX' in config_host
     python,
     args: [files('test-callback-result.py'), project_source_root],
     suite: 'lat-pr-fast',
+    # Compiles assertion-enabled and NDEBUG fixtures under QEMU in CI.
+    timeout: 90,
   )
 
   test_callback_args = executable(

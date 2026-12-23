@@ -53,7 +53,11 @@ PRELUDE = r'''
 #define TARGET_GDT_ENTRIES 9
 typedef long abi_long;
 typedef struct { void *bucket; } IMM_CACHE;
-typedef struct { void *ir2_inst_array; IMM_CACHE *imm_cache; } TRANSLATION_DATA;
+typedef struct {
+    void *ir2_inst_array;
+    IMM_CACHE *imm_cache;
+    GHashTable *numeric_provenance;
+} TRANSLATION_DATA;
 typedef struct { unsigned long pc; unsigned marker; } TranslationBlock;
 typedef struct { GTree *tree; unsigned tb_num, ir1_num_in_tu; } TUControl;
 typedef struct { void *cpu_state; TRANSLATION_DATA *tr_data; } ENV;
@@ -203,6 +207,12 @@ int main(void) {
 '''
 
 NETLINK_STUBS = r'''
+#define TARGET_EACCES EACCES
+static bool scm_has_protected_fd(const struct msghdr *msg) {
+    CHECK(msg->msg_controllen == 0);
+    return false;
+}
+static void close_scm_fds(const struct msghdr *msg) { CHECK(false); }
 static bool buf_need_fix(struct msghdr *msg, int fd) { return true; }
 static int get_errno(int ret) { return ret; }
 static bool is_error(int ret) { return ret < 0; }

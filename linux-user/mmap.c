@@ -27,6 +27,9 @@
 #endif
 #ifdef CONFIG_LATX
 #include "latx-config.h"
+#ifdef TARGET_X86_64
+#include "latc-aot-v2-runner.h"
+#endif
 #include "latx-options.h"
 #endif
 #if defined(CONFIG_LATX_KZT) && defined(TARGET_X86_64)
@@ -41,6 +44,7 @@
 #include "aot_smc.h"
 #include "aot_page.h"
 #endif
+#include <elf.h>
 #include <sys/resource.h>
 
 static pthread_mutex_t mmap_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -151,6 +155,10 @@ static int target_mprotect_internal(abi_ulong start, abi_ulong len,
     abi_ulong end, host_start, host_end, addr;
     int prot1, ret, page_flags, host_prot;
     int prot_tmp, shadow_mask;
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    bool aot_invalidate = false;
+    bool aot_restore = false;
+#endif
 
     trace_target_mprotect(start, len, target_prot);
 
@@ -174,6 +182,21 @@ static int target_mprotect_internal(abi_ulong start, abi_ulong len,
         mmap_unlock();
         return -TARGET_ENOMEM;
     }
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    if (latc_aot_v2_mapping_enabled()) {
+        aot_invalidate = (target_prot & PROT_WRITE) ||
+                         !(target_prot & PROT_EXEC);
+        if (!aot_invalidate) {
+            for (addr = start; addr < end; addr += TARGET_PAGE_SIZE) {
+                int flags = page_get_flags(addr);
+                if ((flags & (PAGE_EXEC | PAGE_WRITE_ORG)) != PAGE_EXEC) {
+                    aot_restore = true;
+                    break;
+                }
+            }
+        }
+    }
+#endif
 
 #if defined(CONFIG_LATX_KZT) && defined(TARGET_X86_64)
     if (guest_request &&
@@ -281,6 +304,13 @@ static int target_mprotect_internal(abi_ulong start, abi_ulong len,
 
     page_set_flags_tb_reload(start, start + len, page_flags, true);
 
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    latc_aot_v2_observe_protect(start, len, target_prot);
+    if (aot_invalidate) {
+        latc_aot_v2_invalidate_range(thread_cpu, start, len,
+                                     LATC_AOT_V2_INVALIDATE_PROTECTION);
+    }
+#endif
 #if defined(CONFIG_LATX) && defined(TARGET_I386) && TARGET_ABI_BITS == 32
     if (option_minke_16k_page_check && (target_prot & PROT_EXEC)) {
         latx_minke_register_16k_tb_range(start, start + len);
@@ -296,6 +326,11 @@ static int target_mprotect_internal(abi_ulong start, abi_ulong len,
     }
 
     mmap_unlock();
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    if (aot_restore) {
+        latc_aot_v2_revalidate_range(start, len);
+    }
+#endif
     return 0;
 error:
     mmap_unlock();
@@ -956,6 +991,18 @@ static int create_shadow_file(int fd, uint64 offset, abi_ulong start, abi_ulong 
 #ifdef TARGET_X86_64
 extern int latx_wine;
 void kzt_wine_bridge(abi_ulong start, int fd);
+
+static int latc_aot_v2_probe_mapping_fd(int fd)
+{
+    unsigned char ident[EI_NIDENT];
+
+    if (pread(fd, ident, sizeof(ident), 0) == sizeof(ident) &&
+        !memcmp(ident, ELFMAG, SELFMAG) &&
+        ident[EI_CLASS] == ELFCLASS64 && ident[EI_DATA] == ELFDATA2LSB) {
+        return dup(fd);
+    }
+    return -1;
+}
 #endif
 abi_ulong option_mmap_fixed;
 abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
@@ -965,6 +1012,18 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
     int page_flags, temp_flags, host_prot;
     uint64_t host_offset;
     int shadow_fd = -1;
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    int aot_v2_fd = -1;
+    const int coverage_fd = fd;
+    abi_ulong coverage_len;
+    bool coverage_file_copy = false;
+    uint64_t aot_v2_offset = offset;
+    uint64_t aot_v2_size = len;
+    if (fd >= 0 && !(flags & MAP_ANONYMOUS) &&
+        !(target_prot & PROT_WRITE) && latc_aot_v2_mapping_enabled()) {
+        aot_v2_fd = latc_aot_v2_probe_mapping_fd(fd);
+    }
+#endif
 
     /* Hacking wine user_shared_data mapping to avoid shadow page */
     if (start == 0x7ffe0000 && len == 0x1000 && (flags == (MAP_FIXED | MAP_SHARED)) && fd > 0
@@ -973,7 +1032,7 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
         target_prot |= PROT_WRITE;
     }
     /* Hacking wine syscall dispatcher for signal x86_64 */
-    if (start == 0x7ffe1000 && len == 0x1000 && (flags == (MAP_FIXED | MAP_PRIVATE | MAP_ANON)) && fd == -1 
+    if (start == 0x7ffe1000 && len == 0x1000 && (flags == (MAP_FIXED | MAP_PRIVATE | MAP_ANON)) && fd == -1
         && (qemu_host_page_size > TARGET_PAGE_SIZE)) {
         return start;
     }
@@ -1002,6 +1061,10 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
         errno = ENOMEM;
         goto fail;
     }
+
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    coverage_len = len;
+#endif
 
 #ifdef MAP_FIXED_NOREPLACE
     /* Check guest mappings before replacing the pre-reserved host range. */
@@ -1165,7 +1228,6 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
             errno = ENOMEM;
             goto fail;
         }
-
         /* worst case: we cannot map the file because the offset is not
            aligned, so we read it */
         if (
@@ -1202,6 +1264,9 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
                                   -1, 0, 0);
             if (retaddr == -1)
                 goto fail;
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+            coverage_file_copy = true;
+#endif
 
             /*
              * The guest mapping is file-backed even though the host mapping
@@ -1371,6 +1436,15 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
     }
 
  the_end:
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    latc_aot_v2_observe_map(start, coverage_len, target_prot,
+                           flags & MAP_ANONYMOUS ? -1 : coverage_fd,
+                           aot_v2_offset, coverage_file_copy);
+    if (flags & MAP_FIXED) {
+        latc_aot_v2_invalidate_range(thread_cpu, start, len,
+                                     LATC_AOT_V2_INVALIDATE_MAP_FIXED);
+    }
+#endif
 #ifdef TARGET_I386
     guest_vma_name_reset(start, len);
 #endif
@@ -1417,12 +1491,32 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
     if (shadow_fd != -1) {
         close(shadow_fd);
     }
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    if (aot_v2_fd >= 0) {
+        if (target_prot & PROT_WRITE) {
+            close(aot_v2_fd);
+        } else {
+            latc_aot_v2_note_mmap(aot_v2_fd, start, aot_v2_size,
+                                  aot_v2_offset);
+        }
+    }
+#endif
     mmap_unlock();
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    if (aot_v2_fd >= 0 && !(target_prot & PROT_WRITE)) {
+        latc_aot_v2_drain_mmaps();
+    }
+#endif
     return start;
 fail:
     if (shadow_fd != -1) {
         close(shadow_fd);
     }
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    if (aot_v2_fd >= 0) {
+        close(aot_v2_fd);
+    }
+#endif
     mmap_unlock();
     return -1;
 }
@@ -1530,6 +1624,9 @@ int target_munmap(abi_ulong start, abi_ulong len, int rlimit_as_account)
     }
 
     mmap_lock();
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+    latc_aot_v2_note_munmap(thread_cpu, start, len);
+#endif
     ret = mmap_unmap_host_range(start, len);
 
     if (ret == 0) {
@@ -1539,6 +1636,9 @@ int target_munmap(abi_ulong start, abi_ulong len, int rlimit_as_account)
         }
 #endif
         page_set_flags(start, start + len, 0);
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+        latc_aot_v2_observe_unmap(start, len);
+#endif
 #ifdef TARGET_I386
         guest_vma_name_reset(start, len);
 #endif
@@ -1653,7 +1753,6 @@ abi_long target_mremap(abi_ulong old_addr, abi_ulong old_size,
      */
     start_exclusive();
     mmap_lock();
-
     prot = page_get_flags(old_addr);
 #if defined(CONFIG_LATX) && defined(TARGET_I386)
     for (addr = old_addr; addr < old_addr + source_size;
@@ -1904,6 +2003,13 @@ mremap_done:
         }
         page_set_flags(new_addr, new_addr + new_size,
                        prot | PAGE_VALID | PAGE_RESET);
+
+#if defined(CONFIG_LATX) && defined(TARGET_X86_64)
+        latc_aot_v2_observe_remap(old_addr, source_size, new_addr, new_size,
+                                  keep_old, prot);
+        latc_aot_v2_note_mremap(thread_cpu, old_addr, source_size,
+                                new_addr, new_size, keep_old);
+#endif
 
 #ifdef CONFIG_LATX_AOT
         if (option_aot) {

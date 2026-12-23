@@ -1,0 +1,2394 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include "module-pack.h"
+#include "config-host.h"
+
+#include "lat-aot-v2.h"
+#include "module-inspect.h"
+#include "native-image.h"
+#include "native-tu-audit.h"
+#include "lat-eflags-link.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <glib.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stddef.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+_Static_assert((unsigned int)LAT_NATIVE_PC_MAP_DYNAMIC_STATE ==
+               (unsigned int)LAT_AOT_PC_MAP_DYNAMIC_STATE,
+               "native and AOT PC map flags differ");
+_Static_assert((unsigned int)LAT_NATIVE_PC_MAP_STACK_POINTER_DELTA ==
+               (unsigned int)LAT_AOT_PC_MAP_STACK_POINTER_DELTA,
+               "native and AOT stack delta flags differ");
+
+/*
+ * Room reserved for one cross-shard fallback stub: build the absolute
+ * target guest PC in dbt_arg2, then return through EPILOGUE_RET_0 so the
+ * fallback PC is committed to env->eip before the dispatcher JIT/registry
+ * lookup happens.  Four words cover the non-PIE immediate and three-level
+ * guest-slot encodings plus the branch into the runtime entry stub.
+ */
+#define FALLBACK_STUB_WORDS 4u
+#define FALLBACK_STUB_SIZE (FALLBACK_STUB_WORDS * 4u)
+#define FALLBACK_PF_TABLE_SIZE 256u
+
+typedef struct ModulePack {
+    const LatNativeImageHeaderV2 *header;
+    LatNativeTbV1 *tbs;
+    LatNativeRelocationV1 *relocations;
+    LatNativePcMapV2 *pc_maps;
+    int *relocation_owners;
+    int *relocation_targets;
+    int *relocation_patch_targets;
+    int *pc_map_owners;
+    unsigned char *pc_maps_complete;
+    int *tb_primary_index;
+    int *tb_hash;
+    size_t tb_hash_mask;
+    unsigned char *code;
+    unsigned char *supported;
+    bool profiled_layout;
+    bool compact_tb_table;
+    bool compact_pc_map;
+    bool preserve_native_layout;
+    GArray *code_order;
+    GArray *guest_rvas;
+    uint32_t *guest_rva_indexes;
+    size_t guest_rva_capacity;
+    int three_level_guest_slots;
+    uint64_t runtime_trampolines;
+    uint64_t runtime_prefix;
+    uint64_t fallback_stubs;
+    uint64_t fallback_stub_count;
+    uint64_t *fallback_relocations;
+    GArray *fallback_targets;
+    GHashTable *fallback_indexes;
+    uint64_t pf_table;
+    uint64_t local_base;
+    uint64_t local_size;
+    uint32_t local_base_words;
+    unsigned char *local_dispatch;
+    unsigned char *local_dispatch_words;
+} ModulePack;
+
+static uint64_t runtime_target(const ModulePack *pack, uint64_t site,
+                               uint32_t symbol)
+{
+    uint64_t tail = symbol == LAT_NATIVE_SYMBOL_PFTABLE ? pack->pf_table :
+                    pack->runtime_trampolines + symbol * 4;
+    uint64_t front = symbol == LAT_NATIVE_SYMBOL_PFTABLE ?
+                     LAT_NATIVE_SYMBOL_COUNT * 8 : symbol * 8;
+    return pack->runtime_prefix && site < pack->runtime_trampolines / 2 ?
+           front : tail;
+}
+
+static void shift_runtime_prefix(ModulePack *pack)
+{
+    uint64_t prefix = pack->runtime_prefix;
+    /* Shift the whole native layout together, preserving physical TU edges. */
+    for (uint64_t i = 0; prefix && i < pack->header->tb_count; i++) {
+        pack->tbs[i].code_offset += prefix;
+    }
+    for (uint64_t i = 0; prefix && i < pack->header->relocation_count; i++) {
+        pack->relocations[i].code_offset += prefix;
+        if (pack->relocations[i].kind == LAT_NATIVE_RELOC_IMAGE_DATA) {
+            pack->relocations[i].addend += prefix;
+            pack->relocations[i].data_object_offset += prefix;
+        }
+    }
+    for (uint64_t i = 0; prefix && i < pack->header->pc_map_count; i++) {
+        pack->pc_maps[i].host_offset_begin += prefix;
+        pack->pc_maps[i].host_offset_end += prefix;
+    }
+}
+
+static gint compare_tb_code(gconstpointer left, gconstpointer right)
+{
+    const LatNativeTbV1 *a = *(const LatNativeTbV1 *const *)left;
+    const LatNativeTbV1 *b = *(const LatNativeTbV1 *const *)right;
+    if (a->code_offset != b->code_offset) {
+        return a->code_offset < b->code_offset ? -1 : 1;
+    }
+    return 0;
+}
+
+static gint compare_pc_map_code(gconstpointer left, gconstpointer right)
+{
+    const LatNativePcMapV2 *a = *(const LatNativePcMapV2 *const *)left;
+    const LatNativePcMapV2 *b = *(const LatNativePcMapV2 *const *)right;
+    if (a->host_offset_begin != b->host_offset_begin) {
+        return a->host_offset_begin < b->host_offset_begin ? -1 : 1;
+    }
+    if (a->host_offset_end != b->host_offset_end) {
+        return a->host_offset_end < b->host_offset_end ? -1 : 1;
+    }
+    if (a->guest_pc != b->guest_pc) {
+        return a->guest_pc < b->guest_pc ? -1 : 1;
+    }
+    return 0;
+}
+
+static int find_code_tb(const ModulePack *pack, uint64_t code_offset)
+{
+    guint left = 0;
+    guint right = pack->code_order->len;
+    while (left < right) {
+        guint middle = left + (right - left) / 2;
+        const LatNativeTbV1 *tb = g_array_index(
+            pack->code_order, const LatNativeTbV1 *, middle);
+        if (tb->code_offset <= code_offset) {
+            left = middle + 1;
+        } else {
+            right = middle;
+        }
+    }
+    if (!left) {
+        return -1;
+    }
+    const LatNativeTbV1 *tb = g_array_index(
+        pack->code_order, const LatNativeTbV1 *, left - 1);
+    if (code_offset >= tb->code_offset + tb->code_size) {
+        return -1;
+    }
+    return (int)(tb - pack->tbs);
+}
+
+static void assign_code_owners(const ModulePack *pack, const void *entries,
+                               int *owners, uint64_t count, size_t stride,
+                               size_t offset_member)
+{
+    guint cursor = 0;
+    uint64_t previous = 0;
+    int monotonic = 1;
+    for (uint64_t i = 0; i < count; i++) {
+        const uint8_t *entry = (const uint8_t *)entries + i * stride;
+        uint64_t offset;
+        memcpy(&offset, entry + offset_member, sizeof(offset));
+        if (i && offset < previous) {
+            monotonic = 0;
+        }
+        if (!monotonic || !pack->code_order->len) {
+            owners[i] = find_code_tb(pack, offset);
+            previous = offset;
+            continue;
+        }
+        while (cursor + 1 < pack->code_order->len) {
+            const LatNativeTbV1 *next = g_array_index(
+                pack->code_order, const LatNativeTbV1 *, cursor + 1);
+            if (next->code_offset > offset) {
+                break;
+            }
+            cursor++;
+        }
+        const LatNativeTbV1 *tb = g_array_index(
+            pack->code_order, const LatNativeTbV1 *, cursor);
+        owners[i] = tb->code_offset <= offset &&
+                    offset < tb->code_offset + tb->code_size ?
+                    (int)(tb - pack->tbs) : -1;
+        previous = offset;
+    }
+}
+
+static int pc_map_in_tb(const LatNativePcMapV2 *map,
+                        const LatNativeTbV1 *tb)
+{
+    return map->host_offset_begin >= tb->code_offset &&
+           map->host_offset_end <= tb->code_offset + tb->code_size;
+}
+
+static int pc_map_range_valid(const ModulePack *pack,
+                              const LatNativePcMapV2 *map)
+{
+    return map->host_offset_begin < map->host_offset_end &&
+           map->host_offset_end <= pack->header->code_size;
+}
+
+static int pc_map_compact_eligible(const LatNativePcMapV2 *map)
+{
+    const uint32_t known_flags = LAT_NATIVE_PC_MAP_DYNAMIC_STATE |
+        LAT_NATIVE_PC_MAP_STACK_POINTER_DELTA;
+    const int has_stack_delta = map->flags &
+        LAT_NATIVE_PC_MAP_STACK_POINTER_DELTA;
+    const int32_t state = (int32_t)map->state_record_offset;
+    uint64_t host_size = map->host_offset_end - map->host_offset_begin;
+
+    return (map->flags == LAT_NATIVE_PC_MAP_DYNAMIC_STATE ||
+            map->flags == known_flags) &&
+        map->host_offset_begin <= UINT32_MAX &&
+        host_size && host_size <= UINT16_MAX &&
+        (has_stack_delta ?
+            state >= INT16_MIN && state <= INT16_MAX && state != 0 :
+            state == 0);
+}
+
+static int tb_compact_eligible(const LatNativeTbV1 *tb)
+{
+    return tb->code_size && tb->code_size <= UINT16_MAX &&
+        tb->code_offset <= UINT32_MAX &&
+        tb->flags == (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL);
+}
+
+static size_t selected_pc_map_count(const ModulePack *pack)
+{
+    size_t count = 0;
+    for (uint64_t i = 0; i < pack->header->pc_map_count; i++) {
+        int owner = pack->pc_map_owners[i];
+        const LatNativePcMapV2 *map = &pack->pc_maps[i];
+        if (pack->preserve_native_layout) {
+            count += pc_map_range_valid(pack, map);
+            continue;
+        }
+        if (owner >= 0 && pack->supported[owner] &&
+            pc_map_in_tb(map, &pack->tbs[owner])) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static int selected_tb_ranges_valid(const ModulePack *pack)
+{
+    uint64_t previous_end = 0;
+    int have_previous = 0;
+    for (guint i = 0; i < pack->code_order->len; i++) {
+        const LatNativeTbV1 *tb = g_array_index(
+            pack->code_order, const LatNativeTbV1 *, i);
+        size_t index = (size_t)(tb - pack->tbs);
+        if (!pack->supported[index] || !tb->code_size) {
+            continue;
+        }
+        if (have_previous && tb->code_offset < previous_end) {
+            return 0;
+        }
+        previous_end = tb->code_offset + tb->code_size;
+        have_previous = 1;
+    }
+    return 1;
+}
+
+static int all_tb_ranges_valid(const ModulePack *pack)
+{
+    uint64_t previous_end = 0;
+    int have_previous = 0;
+    for (guint i = 0; i < pack->code_order->len; i++) {
+        const LatNativeTbV1 *tb = g_array_index(
+            pack->code_order, const LatNativeTbV1 *, i);
+        if (!tb->code_size) {
+            continue;
+        }
+        if (have_previous && tb->code_offset < previous_end) {
+            return 0;
+        }
+        previous_end = tb->code_offset + tb->code_size;
+        have_previous = 1;
+    }
+    return 1;
+}
+
+static int tb_pc_maps_complete(const ModulePack *pack, uint64_t index)
+{
+    return pack->pc_maps_complete[index];
+}
+
+static void compute_pc_map_completeness(ModulePack *pack)
+{
+    uint64_t *expected = g_new(uint64_t, pack->header->tb_count);
+    memset(pack->pc_maps_complete, 1, pack->header->tb_count);
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        expected[i] = pack->tbs[i].code_offset;
+    }
+    for (uint64_t i = 0; i < pack->header->pc_map_count; i++) {
+        const LatNativePcMapV2 *map = &pack->pc_maps[i];
+        int owner = pack->pc_map_owners[i];
+        if (owner < 0) {
+            continue;
+        }
+        const LatNativeTbV1 *tb = &pack->tbs[owner];
+        const uint32_t known_flags = LAT_NATIVE_PC_MAP_DYNAMIC_STATE |
+            LAT_NATIVE_PC_MAP_STACK_POINTER_DELTA;
+        const int has_stack_delta = map->flags &
+            LAT_NATIVE_PC_MAP_STACK_POINTER_DELTA;
+        if (!pc_map_in_tb(map, tb) ||
+            map->guest_pc < pack->header->preferred_guest_base ||
+            !(map->flags & LAT_NATIVE_PC_MAP_DYNAMIC_STATE) ||
+            (map->flags & ~known_flags) ||
+            (!!map->state_record_offset != !!has_stack_delta) ||
+            map->host_offset_begin != expected[owner]) {
+            pack->pc_maps_complete[owner] = 0;
+        }
+        expected[owner] = map->host_offset_end;
+    }
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        if (expected[i] != pack->tbs[i].code_offset +
+                           pack->tbs[i].code_size) {
+            pack->pc_maps_complete[i] = 0;
+        }
+    }
+    g_free(expected);
+}
+
+static int selected_pc_maps_complete(const ModulePack *pack)
+{
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        if (pack->supported[i] && !tb_pc_maps_complete(pack, i)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int fail(char *error, size_t error_size, const char *format, ...)
+{
+    if (error && error_size) {
+        va_list arguments;
+        va_start(arguments, format);
+        vsnprintf(error, error_size, format, arguments);
+        va_end(arguments);
+    }
+    return -1;
+}
+
+void lat_aot_v2_codegen_digest(const char *build_id, uint8_t digest[32])
+{
+    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    g_checksum_update(checksum, (const guchar *)build_id, strlen(build_id));
+    gsize size = 32;
+    g_checksum_get_digest(checksum, digest, &size);
+    g_checksum_free(checksum);
+}
+
+static int write_all(const char *path, const void *data, size_t size,
+                     char *error, size_t error_size)
+{
+    FILE *file = fopen(path, "wb");
+    if (!file) {
+        return fail(error, error_size, "cannot create %s: %s", path,
+                    strerror(errno));
+    }
+    int result = 0;
+    if (size && fwrite(data, size, 1, file) != 1) {
+        result = fail(error, error_size, "cannot write %s", path);
+    }
+    if (fclose(file) && !result) {
+        result = fail(error, error_size, "cannot close %s", path);
+    }
+    return result;
+}
+
+static const char *runtime_entry(uint32_t symbol)
+{
+    switch (symbol) {
+    case LAT_NATIVE_SYMBOL_EPILOGUE_RET_ID_1:
+        return "lat_aot_runtime_epilogue_ret_id_1";
+    case LAT_NATIVE_SYMBOL_EPILOGUE_RET_ID_0:
+        return "lat_aot_runtime_epilogue_ret_id_0";
+    case LAT_NATIVE_SYMBOL_JIRL_EPILOGUE_RET_ID_1:
+        return "lat_aot_runtime_jirl_epilogue_ret_id_1";
+    case LAT_NATIVE_SYMBOL_JIRL_EPILOGUE_RET_ID_0:
+        return "lat_aot_runtime_jirl_epilogue_ret_id_0";
+    case LAT_NATIVE_SYMBOL_EPILOGUE_RET_0:
+        return "lat_aot_runtime_epilogue_ret_0";
+    case LAT_NATIVE_SYMBOL_UPDATE_MXCSR_STATUS:
+        return "lat_aot_runtime_update_mxcsr_status";
+    case LAT_NATIVE_SYMBOL_FXSAVE:
+        return "lat_aot_runtime_fxsave";
+    case LAT_NATIVE_SYMBOL_FXRSTOR:
+        return "lat_aot_runtime_fxrstor";
+    case LAT_NATIVE_SYMBOL_FPREGS_X80_TO_64:
+        return "lat_aot_runtime_fpregs_x80_to_64";
+    case LAT_NATIVE_SYMBOL_FPREGS_64_TO_X80:
+        return "lat_aot_runtime_fpregs_64_to_x80";
+    case LAT_NATIVE_SYMBOL_UPDATE_FP_STATUS:
+        return "lat_aot_runtime_update_fp_status";
+    case LAT_NATIVE_SYMBOL_CPUID:
+        return "lat_aot_runtime_cpuid";
+    case LAT_NATIVE_SYMBOL_RAISE_ILLOP:
+        return "lat_aot_runtime_raise_illop";
+    case LAT_NATIVE_SYMBOL_RAISE_GPF:
+        return "lat_aot_runtime_raise_gpf";
+    case LAT_NATIVE_SYMBOL_RAISE_SYSCALL:
+        return LAT_AOT_V2_RUNTIME_SYSCALL_SYMBOL;
+    case LAT_NATIVE_SYMBOL_PCMPESTRI_XMM:
+        return "lat_aot_runtime_pcmpestri_xmm";
+    case LAT_NATIVE_SYMBOL_PCMPESTRM_XMM:
+        return "lat_aot_runtime_pcmpestrm_xmm";
+    case LAT_NATIVE_SYMBOL_PCMPISTRI_XMM:
+        return "lat_aot_runtime_pcmpistri_xmm";
+    case LAT_NATIVE_SYMBOL_PCMPISTRM_XMM:
+        return "lat_aot_runtime_pcmpistrm_xmm";
+    case LAT_NATIVE_SYMBOL_EFLAGTF:
+        return "lat_aot_runtime_eflagtf";
+    case LAT_NATIVE_SYMBOL_LOG2:
+        return "lat_aot_runtime_log2";
+    case LAT_NATIVE_SYMBOL_POW:
+        return "lat_aot_runtime_pow";
+    case LAT_NATIVE_SYMBOL_SIN:
+        return "lat_aot_runtime_sin";
+    case LAT_NATIVE_SYMBOL_COS:
+        return "lat_aot_runtime_cos";
+    case LAT_NATIVE_SYMBOL_ATAN2:
+        return "lat_aot_runtime_atan2";
+    case LAT_NATIVE_SYMBOL_LOGB:
+        return "lat_aot_runtime_logb";
+    case LAT_NATIVE_SYMBOL_SINCOS:
+        return "lat_aot_runtime_sincos";
+    case LAT_NATIVE_SYMBOL_FPATAN: return "lat_aot_runtime_fpatan";
+    case LAT_NATIVE_SYMBOL_FPTAN: return "lat_aot_runtime_fptan";
+    case LAT_NATIVE_SYMBOL_FPREM: return "lat_aot_runtime_fprem";
+    case LAT_NATIVE_SYMBOL_FPREM1: return "lat_aot_runtime_fprem1";
+    case LAT_NATIVE_SYMBOL_FRNDINT: return "lat_aot_runtime_frndint";
+    case LAT_NATIVE_SYMBOL_F2XM1: return "lat_aot_runtime_f2xm1";
+    case LAT_NATIVE_SYMBOL_FXTRACT: return "lat_aot_runtime_fxtract";
+    case LAT_NATIVE_SYMBOL_FYL2X: return "lat_aot_runtime_fyl2x";
+    case LAT_NATIVE_SYMBOL_FYL2XP1: return "lat_aot_runtime_fyl2xp1";
+    case LAT_NATIVE_SYMBOL_FSINCOS: return "lat_aot_runtime_fsincos";
+    case LAT_NATIVE_SYMBOL_FSIN: return "lat_aot_runtime_fsin";
+    case LAT_NATIVE_SYMBOL_FCOS: return "lat_aot_runtime_fcos";
+    case LAT_NATIVE_SYMBOL_FBLD_ST0: return "lat_aot_runtime_fbld_st0";
+    case LAT_NATIVE_SYMBOL_FBST_ST0: return "lat_aot_runtime_fbst_st0";
+    case LAT_NATIVE_SYMBOL_AESIMC_XMM:
+        return "lat_aot_runtime_aesimc_xmm";
+    case LAT_NATIVE_SYMBOL_AESKEYGENASSIST_XMM:
+        return "lat_aot_runtime_aeskeygenassist_xmm";
+    case LAT_NATIVE_SYMBOL_AESDEC_XMM:
+        return "lat_aot_runtime_aesdec_xmm";
+    case LAT_NATIVE_SYMBOL_AESDECLAST_XMM:
+        return "lat_aot_runtime_aesdeclast_xmm";
+    case LAT_NATIVE_SYMBOL_AESENC_XMM:
+        return "lat_aot_runtime_aesenc_xmm";
+    case LAT_NATIVE_SYMBOL_AESENCLAST_XMM:
+        return "lat_aot_runtime_aesenclast_xmm";
+    case LAT_NATIVE_SYMBOL_SHA1NEXTE: return "lat_aot_runtime_sha1nexte";
+    case LAT_NATIVE_SYMBOL_SHA1MSG1: return "lat_aot_runtime_sha1msg1";
+    case LAT_NATIVE_SYMBOL_SHA1MSG2: return "lat_aot_runtime_sha1msg2";
+    case LAT_NATIVE_SYMBOL_SHA256MSG1: return "lat_aot_runtime_sha256msg1";
+    case LAT_NATIVE_SYMBOL_SHA256MSG2: return "lat_aot_runtime_sha256msg2";
+    case LAT_NATIVE_SYMBOL_SHA1RNDS4_F0:
+        return "lat_aot_runtime_sha1rnds4_f0";
+    case LAT_NATIVE_SYMBOL_SHA1RNDS4_F1:
+        return "lat_aot_runtime_sha1rnds4_f1";
+    case LAT_NATIVE_SYMBOL_SHA1RNDS4_F2:
+        return "lat_aot_runtime_sha1rnds4_f2";
+    case LAT_NATIVE_SYMBOL_SHA1RNDS4_F3:
+        return "lat_aot_runtime_sha1rnds4_f3";
+    case LAT_NATIVE_SYMBOL_SHA256RNDS2_XMM0:
+        return "lat_aot_runtime_sha256rnds2_xmm0";
+    case LAT_NATIVE_SYMBOL_RAISE_INT: return "lat_aot_runtime_raise_int";
+    case LAT_NATIVE_SYMBOL_RAISE_TRAPOP:
+        return "lat_aot_runtime_raise_trapop";
+    case LAT_NATIVE_SYMBOL_RAISE_INTO: return "lat_aot_runtime_raise_into";
+    case LAT_NATIVE_SYMBOL_RAISE_BOUND: return "lat_aot_runtime_raise_bound";
+    case LAT_NATIVE_SYMBOL_XGETBV: return "lat_aot_runtime_xgetbv";
+    case LAT_NATIVE_SYMBOL_XSAVE: return "lat_aot_runtime_xsave";
+    case LAT_NATIVE_SYMBOL_XSAVEOPT: return "lat_aot_runtime_xsaveopt";
+    case LAT_NATIVE_SYMBOL_XRSTOR: return "lat_aot_runtime_xrstor";
+    case LAT_NATIVE_SYMBOL_XSETBV: return "lat_aot_runtime_xsetbv";
+    case LAT_NATIVE_SYMBOL_KZT_GET_ALTERNATE:
+        return "lat_aot_runtime_kzt_get_alternate";
+    default:
+        return NULL;
+    }
+}
+
+static int runtime_symbol_supported(uint32_t symbol)
+{
+    return symbol == LAT_NATIVE_SYMBOL_PFTABLE || runtime_entry(symbol);
+}
+
+static bool runtime_symbol_noreturn(uint32_t symbol)
+{
+    switch (symbol) {
+    case LAT_NATIVE_SYMBOL_RAISE_ILLOP:
+    case LAT_NATIVE_SYMBOL_RAISE_GPF:
+    case LAT_NATIVE_SYMBOL_RAISE_SYSCALL:
+    case LAT_NATIVE_SYMBOL_RAISE_INT:
+    case LAT_NATIVE_SYMBOL_RAISE_TRAPOP:
+    case LAT_NATIVE_SYMBOL_RAISE_INTO:
+    case LAT_NATIVE_SYMBOL_RAISE_BOUND:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static int instruction_falls_through(uint32_t instruction)
+{
+    uint32_t opcode = instruction & 0xfc000000u;
+    if (opcode == 0x50000000u) {
+        return 0;
+    }
+    if (opcode == 0x4c000000u && !(instruction & 0x1f)) {
+        return 0;
+    }
+    return 1;
+}
+
+static size_t tb_hash_slot(uint64_t guest_pc, uint32_t flags, size_t mask)
+{
+    uint64_t value = guest_pc ^ ((uint64_t)flags << 32);
+    value ^= value >> 30;
+    value *= UINT64_C(0xbf58476d1ce4e5b9);
+    value ^= value >> 27;
+    value *= UINT64_C(0x94d049bb133111eb);
+    value ^= value >> 31;
+    return value & mask;
+}
+
+static void build_tb_primary_index(ModulePack *pack)
+{
+    pack->tb_primary_index = g_new(int, pack->header->tb_count);
+    int primary = 0;
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        if (i && (pack->tbs[i - 1].guest_pc != pack->tbs[i].guest_pc ||
+                  pack->tbs[i - 1].flags != pack->tbs[i].flags)) {
+            primary = (int)i;
+        }
+        pack->tb_primary_index[i] = primary;
+    }
+}
+
+static void build_tb_hash(ModulePack *pack)
+{
+    size_t capacity = 1;
+    while (capacity < pack->header->tb_count * 2) {
+        capacity <<= 1;
+    }
+    if (!pack->tb_hash) {
+        pack->tb_hash = g_new(int, capacity);
+    }
+    memset(pack->tb_hash, 0xff, capacity * sizeof(*pack->tb_hash));
+    pack->tb_hash_mask = capacity - 1;
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        if (pack->tb_primary_index[i] != (int)i) {
+            continue;
+        }
+        const LatNativeTbV1 *tb = &pack->tbs[i];
+        size_t slot = tb_hash_slot(tb->guest_pc, tb->flags,
+                                   pack->tb_hash_mask);
+        while (pack->tb_hash[slot] >= 0) {
+            slot = (slot + 1) & pack->tb_hash_mask;
+        }
+        pack->tb_hash[slot] = (int)i;
+    }
+}
+
+static void select_supported_primaries(ModulePack *pack)
+{
+    uint64_t first = 0;
+    while (first < pack->header->tb_count) {
+        uint64_t end = first + 1;
+        int primary = (int)first;
+        while (end < pack->header->tb_count &&
+               pack->tbs[end].guest_pc == pack->tbs[first].guest_pc &&
+               pack->tbs[end].flags == pack->tbs[first].flags) {
+            if (!pack->supported[primary] && pack->supported[end]) {
+                primary = (int)end;
+            }
+            end++;
+        }
+        for (uint64_t i = first; i < end; i++) {
+            pack->tb_primary_index[i] = primary;
+        }
+        first = end;
+    }
+    build_tb_hash(pack);
+}
+
+static int supported_primary(ModulePack *pack, int index)
+{
+    int primary = pack->tb_primary_index[index];
+    if (pack->supported[primary]) {
+        return primary;
+    }
+    uint64_t first = index;
+    while (first && pack->tbs[first - 1].guest_pc == pack->tbs[index].guest_pc &&
+           pack->tbs[first - 1].flags == pack->tbs[index].flags) {
+        first--;
+    }
+    uint64_t end = first;
+    while (end < pack->header->tb_count &&
+           pack->tbs[end].guest_pc == pack->tbs[index].guest_pc &&
+           pack->tbs[end].flags == pack->tbs[index].flags) {
+        if (!pack->supported[primary] && pack->supported[end]) {
+            primary = (int)end;
+        }
+        end++;
+    }
+    for (uint64_t i = first; i < end; i++) {
+        pack->tb_primary_index[i] = primary;
+    }
+    return primary;
+}
+
+static int find_tb(const ModulePack *pack, uint64_t guest_pc, uint32_t flags)
+{
+    size_t slot = tb_hash_slot(guest_pc, flags, pack->tb_hash_mask);
+    while (pack->tb_hash[slot] >= 0) {
+        int index = pack->tb_hash[slot];
+        if (pack->tbs[index].guest_pc == guest_pc &&
+            pack->tbs[index].flags == flags) {
+            return index;
+        }
+        slot = (slot + 1) & pack->tb_hash_mask;
+    }
+    uint64_t left = 0;
+    uint64_t right = pack->header->tb_count;
+    while (left < right) {
+        uint64_t middle = left + (right - left) / 2;
+        if (pack->tbs[middle].guest_pc < guest_pc) {
+            left = middle + 1;
+        } else {
+            right = middle;
+        }
+    }
+    return left < pack->header->tb_count &&
+           pack->tbs[left].guest_pc == guest_pc &&
+           (left + 1 == pack->header->tb_count ||
+            pack->tbs[left + 1].guest_pc != guest_pc) ? (int)left : -1;
+}
+
+static int guest_slot(ModulePack *pack, uint64_t guest_rva);
+static int find_guest_slot(const ModulePack *pack, uint64_t guest_rva);
+static int patch_address(uint32_t *instructions, uint32_t slots,
+                         uint64_t patch, uint64_t target);
+static int patch_absolute_guest_address(uint32_t *instructions,
+                                        uint32_t slots, uint64_t target);
+static int patch_tb_target_pair(uint32_t *instructions,
+                                uint64_t patch, uint64_t target,
+                                uint32_t exit_symbol);
+static int patch_runtime_target(uint32_t *instructions, uint32_t slots,
+                                uint64_t patch, uint64_t target);
+static int patch_noreturn_target(uint32_t *instructions, uint32_t slots,
+                                 uint64_t patch, uint64_t target);
+
+static void configure_local_dispatch(ModulePack *pack)
+{
+    uint64_t first = UINT64_MAX, last = 0;
+    int have_exit = 0;
+    if (getenv("LATC_DISABLE_LOCAL_DISPATCH") ||
+        pack->header->code_size > (64u << 20) ||
+        pack->header->tb_count > (1u << 20) ||
+        pack->header->pc_map_count > (1u << 20)) {
+        return;
+    }
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        const LatNativeTbV1 *tb = &pack->tbs[i];
+        if (tb->flags != (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL) ||
+            tb->guest_pc < pack->header->preferred_guest_base) {
+            continue;
+        }
+        first = MIN(first, tb->guest_pc);
+        last = MAX(last, tb->guest_pc);
+        have_exit |= tb->indirect_exit_offset != 0;
+    }
+    if (!have_exit || first == UINT64_MAX || last >> 48) {
+        return;
+    }
+    first = MAX(first & ~(uint64_t)4095,
+                pack->header->preferred_guest_base);
+    uint64_t end = (last + 4096) & ~(uint64_t)4095;
+    uint64_t size = (end - first + 4095) & ~(uint64_t)4095;
+    if (size <= (4u << 20)) {
+        pack->local_base = first;
+        pack->local_size = size;
+    }
+}
+
+static uint64_t fallback_stub_for_relocation(
+    ModulePack *pack, const LatNativeRelocationV1 *relocation);
+
+static void select_supported_tbs(ModulePack *pack)
+{
+    const char *trace_text = getenv("LATC_TRACE_UNSUPPORTED_RVA");
+    uint64_t trace_rva = trace_text && *trace_text ?
+                         strtoull(trace_text, NULL, 0) : UINT64_MAX;
+#define TRACE_LOSS(owner, reason) do {                                      \
+    if (trace_rva != UINT64_MAX && (int64_t)(owner) >= 0 &&                \
+        (uint64_t)(owner) < pack->header->tb_count &&                     \
+        pack->tbs[owner].guest_pc == trace_rva) {                         \
+        fprintf(stderr, "latc: support loss rva=0x%llx index=%d reason=%s\n",\
+                (unsigned long long)trace_rva, (int)(owner), reason);      \
+    }                                                                        \
+} while (0)
+    memset(pack->supported, 1, pack->header->tb_count);
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        if (pack->tbs[i].guest_pc < pack->header->preferred_guest_base ||
+            !tb_pc_maps_complete(pack, i)) {
+            TRACE_LOSS(i, "pc-map");
+            pack->supported[i] = 0;
+        }
+    }
+    for (uint64_t i = 0; i < pack->header->relocation_count; i++) {
+        const LatNativeRelocationV1 *relocation = &pack->relocations[i];
+        int owner = pack->relocation_owners[i];
+        if (owner < 0) {
+            continue;
+        }
+        if (relocation->kind == LAT_NATIVE_RELOC_RUNTIME_SYMBOL &&
+            !runtime_symbol_supported(relocation->target)) {
+            TRACE_LOSS(owner, "runtime-symbol-unsupported");
+            pack->supported[owner] = 0;
+            continue;
+        }
+        if (relocation->kind == LAT_NATIVE_RELOC_RUNTIME_SYMBOL) {
+            if (!relocation->slots || relocation->slots > 3) {
+                TRACE_LOSS(owner, "runtime-symbol-slots");
+                pack->supported[owner] = 0;
+                continue;
+            }
+            uint32_t instructions[3] = {0};
+            memcpy(instructions, pack->code + relocation->code_offset,
+                   relocation->slots * sizeof(*instructions));
+            uint64_t target = runtime_target(pack, relocation->code_offset,
+                                             relocation->target);
+            bool zero_placeholder = !instructions[0] && !instructions[1] &&
+                (relocation->slots < 3 || !instructions[2]);
+            int patch_result = zero_placeholder &&
+                runtime_symbol_noreturn(relocation->target) ?
+                patch_noreturn_target(instructions, relocation->slots,
+                                      relocation->code_offset, target) :
+                patch_runtime_target(instructions, relocation->slots,
+                                     relocation->code_offset, target);
+            if (patch_result) {
+                TRACE_LOSS(owner, "runtime-symbol-patch");
+                pack->supported[owner] = 0;
+            }
+        }
+        if (relocation->kind == LAT_NATIVE_RELOC_IMAGE_DATA) {
+            uint32_t instructions[3];
+            memcpy(instructions, pack->code + relocation->code_offset,
+                   relocation->slots * sizeof(*instructions));
+            if (patch_address(instructions, relocation->slots,
+                              relocation->code_offset, relocation->addend)) {
+                TRACE_LOSS(owner, "image-data-patch");
+                pack->supported[owner] = 0;
+            }
+        }
+        if (relocation->kind == LAT_NATIVE_RELOC_GUEST_ABSOLUTE) {
+            uint32_t instructions[3];
+            memcpy(instructions, pack->code + relocation->code_offset,
+                   relocation->slots * sizeof(*instructions));
+            if (patch_absolute_guest_address(
+                    instructions, relocation->slots, relocation->addend)) {
+                TRACE_LOSS(owner, "guest-absolute-patch");
+                pack->supported[owner] = 0;
+            }
+        }
+    }
+#define TRACE_SUPPORT(phase) do {                                            \
+    if (trace_rva != UINT64_MAX) {                                           \
+        for (uint64_t trace_i = 0; trace_i < pack->header->tb_count;       \
+             trace_i++) {                                                    \
+            if (pack->tbs[trace_i].guest_pc == trace_rva &&                \
+                pack->tbs[trace_i].flags ==                                \
+                    (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL)) {           \
+                fprintf(stderr,                                              \
+                        "latc: support trace rva=0x%llx phase=%s "            \
+                        "index=%llu supported=%u primary=%d\\n",             \
+                        (unsigned long long)trace_rva, phase,                 \
+                        (unsigned long long)trace_i,                         \
+                        pack->supported[trace_i],                            \
+                        pack->tb_primary_index[trace_i]);                    \
+            }                                                                \
+        }                                                                    \
+    }                                                                        \
+} while (0)
+    TRACE_SUPPORT("initial-relocations");
+    int changed;
+    do {
+        changed = 0;
+        /* Logical keys can use a complete delta without discarding physical
+         * aliases referenced by relocations in the base native image. */
+        select_supported_primaries(pack);
+        TRACE_SUPPORT("primaries");
+        for (uint64_t i = 0; i < pack->header->relocation_count; i++) {
+            int target = pack->relocation_targets[i];
+            if (target >= 0) {
+                pack->relocation_targets[i] = pack->tb_primary_index[target];
+            }
+        }
+        g_array_set_size(pack->guest_rvas, 0);
+        if (pack->guest_rva_indexes) {
+            memset(pack->guest_rva_indexes, 0,
+                   pack->guest_rva_capacity * sizeof(*pack->guest_rva_indexes));
+        }
+        pack->three_level_guest_slots = 0;
+        if (pack->header->flags & LAT_NATIVE_IMAGE_PIE) {
+            for (uint64_t i = 0; i < pack->header->relocation_count; i++) {
+                const LatNativeRelocationV1 *relocation = &pack->relocations[i];
+                if (relocation->kind != LAT_NATIVE_RELOC_GUEST_ADDRESS) {
+                    continue;
+                }
+                int owner = pack->relocation_owners[i];
+                if (owner < 0 || !pack->supported[owner]) {
+                    continue;
+                }
+                int slot = -1;
+                if (relocation->addend >= 0 &&
+                    (uint64_t)relocation->addend >= pack->header->preferred_guest_base) {
+                    slot = guest_slot(pack, (uint64_t)relocation->addend -
+                                           pack->header->preferred_guest_base);
+                }
+                /* For guest relocations this scratch entry stores the guest
+                 * slot, not a TB index. Recompute it each selection pass. */
+                pack->relocation_patch_targets[i] = slot;
+                if (slot < 0) {
+                    pack->supported[owner] = 0;
+                    changed = 1;
+                }
+            }
+            for (guint k = 0; k < pack->fallback_targets->len; k++) {
+                uint64_t rva = g_array_index(pack->fallback_targets,
+                                             uint64_t, k);
+                if (guest_slot(pack, rva) < 0) {
+                    fprintf(stderr,
+                            "latc: fallback guest slot overflow at 0x%llx\n",
+                            (unsigned long long)rva);
+                }
+            }
+            if (pack->local_size) {
+                uint64_t local_rva = pack->local_base -
+                                     pack->header->preferred_guest_base;
+                int existing = find_guest_slot(pack, local_rva);
+                if (existing < 0 && pack->guest_rvas->len ==
+                        LAT_AOT_V2_TWO_LEVEL_GUEST_ADDRESS_LIMIT) {
+                    pack->local_size = 0;
+                } else if (guest_slot(pack, local_rva) < 0) {
+                    pack->local_size = 0;
+                }
+            }
+            pack->three_level_guest_slots =
+                pack->guest_rvas->len >
+                LAT_AOT_V2_TWO_LEVEL_GUEST_ADDRESS_LIMIT;
+            if (pack->three_level_guest_slots) {
+                for (uint64_t i = 0;
+                     i < pack->header->relocation_count; i++) {
+                    const LatNativeRelocationV1 *relocation = &pack->relocations[i];
+                    if (relocation->kind != LAT_NATIVE_RELOC_GUEST_ADDRESS ||
+                        relocation->slots >= 3) {
+                        continue;
+                    }
+                    int owner = pack->relocation_owners[i];
+                    if (owner >= 0 && pack->supported[owner]) {
+                        pack->supported[owner] = 0;
+                        changed = 1;
+                    }
+                }
+            }
+        }
+        TRACE_SUPPORT("guest-slots");
+        guint fallback_before = pack->fallback_targets->len;
+        for (uint64_t i = 0; i < pack->header->relocation_count; i++) {
+            const LatNativeRelocationV1 *relocation = &pack->relocations[i];
+            if (relocation->kind != LAT_NATIVE_RELOC_TB_TARGET) {
+                continue;
+            }
+            int owner = pack->relocation_owners[i];
+            if (owner < 0 || !pack->supported[owner]) {
+                continue;
+            }
+            int target = pack->relocation_targets[i];
+            if (target >= 0) {
+                target = supported_primary(pack, target);
+                pack->relocation_targets[i] = target;
+            }
+            if (target >= 0 && !pack->supported[target]) {
+                uint64_t stub = pack->fallback_relocations[i];
+                if (!stub) {
+                    stub = fallback_stub_for_relocation(pack, relocation);
+                }
+                uint32_t instructions[3] = {0};
+                memcpy(instructions, pack->code + relocation->code_offset,
+                       relocation->slots * sizeof(*instructions));
+                if (stub && relocation->slots && relocation->slots <= 3 &&
+                    !patch_runtime_target(instructions, relocation->slots,
+                                          relocation->code_offset, stub)) {
+                    pack->fallback_relocations[i] = stub;
+                } else {
+                    pack->supported[owner] = 0;
+                    changed = 1;
+                }
+                continue;
+            }
+            if (!relocation->slots || relocation->slots > 3) {
+                pack->supported[owner] = 0;
+                changed = 1;
+                continue;
+            }
+            /*
+             * Same-key aliases can live at very different code offsets.
+             * A conditional branch only reaches +-128 KiB, so try every
+             * supported alias before giving up on the owner TB.
+             */
+            int candidates[8];
+            size_t candidate_count = 0;
+            if (target >= 0 && pack->supported[target]) {
+                candidates[candidate_count++] = target;
+                uint64_t first = (uint64_t)target;
+                while (first &&
+                       pack->tbs[first - 1].guest_pc ==
+                           pack->tbs[target].guest_pc &&
+                       pack->tbs[first - 1].flags ==
+                           pack->tbs[target].flags) {
+                    first--;
+                }
+                for (uint64_t alias = first;
+                     alias < pack->header->tb_count &&
+                     pack->tbs[alias].guest_pc ==
+                         pack->tbs[target].guest_pc &&
+                     pack->tbs[alias].flags == pack->tbs[target].flags;
+                     alias++) {
+                    if ((int)alias == target || !pack->supported[alias]) {
+                        continue;
+                    }
+                    if (candidate_count == G_N_ELEMENTS(candidates)) {
+                        break;
+                    }
+                    candidates[candidate_count++] = (int)alias;
+                }
+            }
+            uint32_t physical = relocation->physical_target_plus_one;
+            if (physical && pack->supported[physical - 1] &&
+                pack->tbs[physical - 1].guest_pc ==
+                    (uint64_t)relocation->addend &&
+                pack->tbs[physical - 1].flags == relocation->target &&
+                (physical - 1) != (uint32_t)target &&
+                candidate_count < G_N_ELEMENTS(candidates)) {
+                /* Encoded runtime exits are not logical guest targets. */
+                candidates[candidate_count++] = (int)(physical - 1);
+            }
+            int patchable = 0;
+            for (size_t candidate_index = 0;
+                 candidate_index < candidate_count; candidate_index++) {
+                int candidate = candidates[candidate_index];
+                uint32_t instructions[3] = {0};
+                memcpy(instructions, pack->code + relocation->code_offset,
+                       relocation->slots * sizeof(*instructions));
+                bool candidate_patchable = relocation->slots == 2 ?
+                    !patch_tb_target_pair(instructions,
+                        relocation->code_offset,
+                        pack->tbs[candidate].code_offset,
+                        relocation->reserved) :
+                    !patch_runtime_target(instructions, relocation->slots,
+                        relocation->code_offset,
+                        pack->tbs[candidate].code_offset);
+                if (candidate_patchable) {
+                    pack->relocation_patch_targets[i] = candidate;
+                    patchable = 1;
+                    break;
+                }
+            }
+            if (!patchable) {
+                uint32_t instructions[3] = {0};
+                memcpy(instructions, pack->code + relocation->code_offset,
+                       relocation->slots * sizeof(*instructions));
+                uint64_t fallback = pack->fallback_relocations[i];
+                if (!fallback) {
+                    fallback = fallback_stub_for_relocation(pack, relocation);
+                }
+                if (fallback && relocation->slots && relocation->slots <= 3 &&
+                    !patch_runtime_target(instructions, relocation->slots,
+                                          relocation->code_offset, fallback)) {
+                    pack->fallback_relocations[i] = fallback;
+                    pack->relocation_patch_targets[i] = -1;
+                    patchable = 1;
+                } else if (target < 0 &&
+                           runtime_entry(relocation->reserved) &&
+                           !patch_runtime_target(
+                               instructions, relocation->slots,
+                               relocation->code_offset,
+                               runtime_target(pack, relocation->code_offset,
+                                              relocation->reserved))) {
+                    patchable = 1;
+                }
+            }
+            if (!patchable) {
+                pack->supported[owner] = 0;
+                changed = 1;
+            }
+        }
+        TRACE_SUPPORT("tb-targets");
+        if (pack->fallback_targets->len != fallback_before) {
+            changed = 1;
+        }
+        for (guint i = 0; i + 1 < pack->code_order->len; i++) {
+            const LatNativeTbV1 *owner = g_array_index(
+                pack->code_order, const LatNativeTbV1 *, i);
+            size_t owner_index = (size_t)(owner - pack->tbs);
+            if (!owner->code_size || !pack->supported[owner_index]) {
+                continue;
+            }
+            uint64_t end = owner->code_offset + owner->code_size;
+            const LatNativeTbV1 *next = NULL;
+            for (guint j = i + 1; j < pack->code_order->len; j++) {
+                const LatNativeTbV1 *candidate = g_array_index(
+                    pack->code_order, const LatNativeTbV1 *, j);
+                if (candidate->code_offset > end) {
+                    break;
+                }
+                if (candidate->code_offset == end && candidate->code_size) {
+                    next = candidate;
+                    break;
+                }
+            }
+            uint32_t last_instruction;
+            memcpy(&last_instruction,
+                   pack->code + end - sizeof(last_instruction),
+                   sizeof(last_instruction));
+            if (next && instruction_falls_through(last_instruction)) {
+                int target = next - pack->tbs;
+                if (!pack->supported[target]) {
+                    pack->supported[owner_index] = 0;
+                    changed = 1;
+                }
+            }
+        }
+        TRACE_SUPPORT("fallthrough");
+    } while (changed);
+#undef TRACE_SUPPORT
+#undef TRACE_LOSS
+}
+
+static int patch_branch(uint32_t *instruction, uint64_t patch, uint64_t target)
+{
+    int64_t difference = (int64_t)target - (int64_t)patch;
+    if (difference & 3) {
+        return -1;
+    }
+    int64_t offset = difference >> 2;
+    uint32_t opcode = *instruction & 0xfc000000u;
+    if (opcode == 0x50000000u || opcode == 0x54000000u) {
+        if (offset < -(1 << 25) || offset >= (1 << 25)) {
+            return -1;
+        }
+        *instruction = opcode | ((uint32_t)offset & 0xffffu) << 10 |
+                       (((uint32_t)offset >> 16) & 0x3ffu);
+        return 0;
+    }
+    uint32_t opcode20 = *instruction & 0xfc000100u;
+    if (opcode == 0x40000000u || opcode == 0x44000000u ||
+        opcode20 == 0x48000000u || opcode20 == 0x48000100u) {
+        if (offset < -(1 << 19) || offset >= (1 << 19)) {
+            return -1;
+        }
+        *instruction = (*instruction & 0xfc0003e0u) |
+                       ((uint32_t)offset & 0xffffu) << 10 |
+                       (((uint32_t)offset >> 16) & 0x1fu);
+        return 0;
+    }
+    if (opcode >= 0x58000000u && opcode <= 0x6c000000u) {
+        if (offset < -(1 << 15) || offset >= (1 << 15)) {
+            return -1;
+        }
+        *instruction = (*instruction & 0xfc0003ffu) |
+                       ((uint32_t)offset & 0xffffu) << 10;
+        return 0;
+    }
+    return -1;
+}
+
+static int patch_address(uint32_t *instructions, uint32_t slots,
+                         uint64_t patch, uint64_t target)
+{
+    if (slots == 2 &&
+        (instructions[0] & 0xfe000000u) == 0x1e000000u &&
+        (instructions[1] & 0xfc000000u) == 0x4c000000u) {
+        int64_t difference = (int64_t)target - (int64_t)patch;
+        if (difference & 3) {
+            return -1;
+        }
+        int64_t offset = difference >> 2;
+        uint32_t base = instructions[0] & 0x1f;
+        uint32_t destination = instructions[1] & 0x1f;
+        uint32_t upper = (uint32_t)((offset + (1 << 15)) >> 16) & 0xfffff;
+        uint32_t lower = (uint32_t)offset & 0xffff;
+        instructions[0] = 0x1e000000u | upper << 5 | base;
+        instructions[1] = 0x4c000000u | lower << 10 |
+                          base << 5 | destination;
+        return 0;
+    }
+    if (slots < 2 || slots > 3 ||
+        (instructions[0] & 0xfe000000u) != 0x14000000u ||
+        (instructions[1] & 0xffc00000u) != 0x03800000u) {
+        return -1;
+    }
+    int64_t pages = ((int64_t)(target & ~(uint64_t)0xfff) -
+                     (int64_t)(patch & ~(uint64_t)0xfff)) >> 12;
+    if (pages < -(1 << 19) || pages >= (1 << 19)) {
+        return -1;
+    }
+    uint32_t destination = instructions[0] & 0x1f;
+    instructions[0] = 0x1a000000u |
+        ((uint32_t)pages & 0xfffff) << 5 | destination;
+    instructions[1] = 0x03800000u | ((uint32_t)target & 0xfff) << 10 |
+        destination << 5 | destination;
+    if (slots == 3) {
+        instructions[2] = 0x03400000u;
+    }
+    return 0;
+}
+
+static int patch_tb_target_pair(uint32_t *instructions,
+                                uint64_t patch, uint64_t target,
+                                uint32_t exit_symbol)
+{
+    if ((instructions[0] & 0xfe00001fu) == 0x1e00000cu &&
+        (instructions[1] & 0xfc0003e0u) == 0x4c000180u) {
+        uint32_t destination = instructions[1] & 0x1fu;
+        /* A linked local exit does not return through the runtime epilogue. */
+        if (destination == 4 &&
+            (exit_symbol == LAT_NATIVE_SYMBOL_JIRL_EPILOGUE_RET_ID_0 ||
+             exit_symbol == LAT_NATIVE_SYMBOL_JIRL_EPILOGUE_RET_ID_1)) {
+            int64_t difference = (int64_t)target - (int64_t)patch;
+            int64_t offset = difference >> 2;
+            if (!(difference & 3) && offset >= -(1 << 25) &&
+                offset < (1 << 25)) {
+                instructions[0] = 0x50000000u |
+                    ((uint32_t)offset & 0xffffu) << 10 |
+                    (((uint32_t)offset >> 16) & 0x3ffu);
+                instructions[1] = 0x03400000u;
+                return 0;
+            }
+        }
+        int64_t difference = (int64_t)target - (int64_t)(patch + 4);
+        int64_t offset = difference >> 2;
+        if (!(difference & 3) && offset >= -(1 << 25) &&
+            offset < (1 << 25)) {
+            instructions[0] = destination ?
+                0x18000040u | destination : 0x03400000u;
+            instructions[1] = 0x50000000u |
+                ((uint32_t)offset & 0xffffu) << 10 |
+                (((uint32_t)offset >> 16) & 0x3ffu);
+            return 0;
+        }
+    }
+    int64_t difference = (int64_t)target - (int64_t)patch;
+    if (!(difference & 3)) {
+        int64_t offset = difference >> 2;
+        if (offset >= -(1 << 25) && offset < (1 << 25)) {
+            instructions[0] = 0x50000000u |
+                ((uint32_t)offset & 0xffffu) << 10 |
+                (((uint32_t)offset >> 16) & 0x3ffu);
+            instructions[1] = 0x03400000u;
+            return 0;
+        }
+        int64_t upper = ((offset + (1 << 15)) >> 16) & 0xfffff;
+        int64_t lower = offset & 0xffff;
+        instructions[0] = 0x1e000000u | (uint32_t)upper << 5 | 12u;
+        instructions[1] = 0x4c000000u | (uint32_t)lower << 10 | 12u << 5;
+        return 0;
+    }
+    return -1;
+}
+
+static int patch_jrra_target(uint32_t *instructions, uint32_t slots,
+                             uint64_t patch, uint64_t target, int enabled)
+{
+    if (slots != 4) {
+        return -1;
+    }
+    if (!enabled) {
+        for (uint32_t i = 0; i < slots; i++) {
+            instructions[i] = 0x03400000u;
+        }
+        return 0;
+    }
+    int64_t pages = ((int64_t)(target & ~(uint64_t)0xfff) -
+                     (int64_t)(patch & ~(uint64_t)0xfff)) >> 12;
+    if (pages < -(1 << 19) || pages >= (1 << 19)) {
+        return -1;
+    }
+    uint32_t destination = instructions[0] & 0x1f;
+    instructions[0] = 0x1a000000u |
+        ((uint32_t)pages & 0xfffff) << 5 | destination;
+    instructions[1] = 0x03800000u | ((uint32_t)target & 0xfff) << 10 |
+        destination << 5 | destination;
+    return 0;
+}
+
+static int patch_runtime_target(uint32_t *instructions, uint32_t slots,
+                                uint64_t patch, uint64_t target)
+{
+    /* Native tail exits reserve a second word for an out-of-range jump. */
+    if (slots == 2 &&
+        (instructions[0] & 0xfc000000u) == 0x50000000u &&
+        instructions[1] == 0x03400000u) {
+        return patch_tb_target_pair(instructions, patch, target, 0);
+    }
+    if ((instructions[0] & 0xfc000000u) == 0x50000000u ||
+        (instructions[0] & 0xfc000000u) == 0x54000000u ||
+        (instructions[0] & 0xfc000000u) == 0x40000000u ||
+        (instructions[0] & 0xfc000000u) == 0x44000000u ||
+        ((instructions[0] & 0xfc000000u) == 0x48000000u &&
+         ((instructions[0] >> 8) & 3u) <= 1u) ||
+        ((instructions[0] & 0xfc000000u) >= 0x58000000u &&
+         (instructions[0] & 0xfc000000u) <= 0x6c000000u)) {
+        return patch_branch(instructions, patch, target);
+    }
+    return patch_address(instructions, slots, patch, target);
+}
+
+static int patch_noreturn_target(uint32_t *instructions, uint32_t slots,
+                                 uint64_t patch, uint64_t target)
+{
+    if (slots != 3 || instructions[0] || instructions[1] || instructions[2]) {
+        return -1;
+    }
+    int64_t difference = (int64_t)target - (int64_t)patch;
+    if (difference & 3) {
+        return -1;
+    }
+    int64_t offset = difference >> 2;
+    uint32_t upper = (uint32_t)((offset + (1 << 15)) >> 16) & 0xfffff;
+    uint32_t lower = (uint32_t)offset & 0xffff;
+    instructions[0] = 0x1e000000u | upper << 5 | 12u;
+    instructions[1] = 0x4c000000u | lower << 10 | 12u << 5;
+    instructions[2] = 0x03400000u;
+    return 0;
+}
+
+static size_t guest_slot_probe(const ModulePack *pack, uint64_t rva)
+{
+    const uint64_t *keys = (const void *)pack->guest_rvas->data;
+    size_t mask = pack->guest_rva_capacity - 1;
+    size_t bucket = tb_hash_slot(rva, 0, mask);
+    uint32_t index;
+    while ((index = pack->guest_rva_indexes[bucket]) && keys[index - 1] != rva) {
+        bucket = (bucket + 1) & mask;
+    }
+    return bucket;
+}
+
+static int find_guest_slot(const ModulePack *pack, uint64_t guest_rva)
+{
+    if (!pack->guest_rva_capacity) return -1;
+    return (int)pack->guest_rva_indexes[guest_slot_probe(pack, guest_rva)] - 1;
+}
+
+static void grow_guest_slots(ModulePack *pack)
+{
+    size_t capacity = pack->guest_rva_capacity ? pack->guest_rva_capacity * 2 : 64;
+    size_t mask = capacity - 1;
+    uint32_t *indexes = g_new0(uint32_t, capacity);
+    const uint64_t *keys = (const void *)pack->guest_rvas->data;
+    for (guint i = 0; i < pack->guest_rvas->len; i++) {
+        size_t bucket = tb_hash_slot(keys[i], 0, mask);
+        while (indexes[bucket]) bucket = (bucket + 1) & mask;
+        indexes[bucket] = i + 1;
+    }
+    g_free(pack->guest_rva_indexes);
+    pack->guest_rva_indexes = indexes;
+    pack->guest_rva_capacity = capacity;
+}
+
+static int guest_slot(ModulePack *pack, uint64_t guest_rva)
+{
+    if (!pack->guest_rva_capacity) grow_guest_slots(pack);
+    size_t bucket = guest_slot_probe(pack, guest_rva);
+    uint32_t found = pack->guest_rva_indexes[bucket];
+    if (found) return (int)found - 1;
+    if (pack->guest_rvas->len >= LAT_AOT_V2_GUEST_ADDRESS_LIMIT) {
+        return -1;
+    }
+    if (pack->guest_rvas->len >= pack->guest_rva_capacity / 2) {
+        grow_guest_slots(pack);
+        bucket = guest_slot_probe(pack, guest_rva);
+    }
+    pack->guest_rva_indexes[bucket] = pack->guest_rvas->len + 1;
+    g_array_append_val(pack->guest_rvas, guest_rva);
+    return (int)pack->guest_rvas->len - 1;
+}
+
+/*
+ * Value encoded by a fallback stub.  PIE modules materialize the absolute
+ * guest PC through the per-instance guest-slot table, so the stub stores the
+ * slot RVA.  Non-PIE images use the absolute address directly.
+ */
+static uint64_t fallback_stub_value(const ModulePack *pack, int64_t addend)
+{
+    if (addend < 0) {
+        return UINT64_MAX;
+    }
+    uint64_t value = (uint64_t)addend;
+    if (pack->header->flags & LAT_NATIVE_IMAGE_PIE) {
+        if (value < pack->header->preferred_guest_base) {
+            return UINT64_MAX;
+        }
+        return value - pack->header->preferred_guest_base;
+    }
+    return value;
+}
+
+static int fallback_stub_for(ModulePack *pack, uint64_t target)
+{
+    gpointer found = g_hash_table_lookup(pack->fallback_indexes, &target);
+    if (found) {
+        return (int)GPOINTER_TO_UINT(found) - 1;
+    }
+    uint64_t *key = g_new(uint64_t, 1);
+    *key = target;
+    g_array_append_val(pack->fallback_targets, target);
+    guint index = pack->fallback_targets->len - 1;
+    g_hash_table_insert(pack->fallback_indexes, key,
+                        GUINT_TO_POINTER(index + 1));
+    return (int)index;
+}
+
+static void allocate_fallback_stubs(ModulePack *pack)
+{
+    pack->pf_table = pack->runtime_trampolines +
+        LAT_NATIVE_SYMBOL_COUNT * sizeof(uint32_t);
+    pack->fallback_stubs = pack->pf_table + FALLBACK_PF_TABLE_SIZE;
+    for (uint64_t i = 0; i < pack->header->relocation_count; i++) {
+        const LatNativeRelocationV1 *relocation = &pack->relocations[i];
+        if (relocation->kind != LAT_NATIVE_RELOC_TB_TARGET ||
+            pack->relocation_targets[i] >= 0) {
+            continue;
+        }
+        uint64_t value = fallback_stub_value(pack, relocation->addend);
+        if (value == UINT64_MAX) {
+            continue;
+        }
+        int index = fallback_stub_for(pack, value);
+        if (index < 0) {
+            continue;
+        }
+        pack->fallback_relocations[i] = pack->fallback_stubs +
+            (uint64_t)index * FALLBACK_STUB_SIZE;
+    }
+}
+
+static uint64_t fallback_stub_for_relocation(
+    ModulePack *pack, const LatNativeRelocationV1 *relocation)
+{
+    uint64_t value = fallback_stub_value(pack, relocation->addend);
+    if (value == UINT64_MAX) {
+        return 0;
+    }
+    int index = fallback_stub_for(pack, value);
+    if (index < 0) {
+        return 0;
+    }
+    return pack->fallback_stubs + (uint64_t)index * FALLBACK_STUB_SIZE;
+}
+
+static int patch_absolute_guest_address(uint32_t *instructions,
+                                        uint32_t slots, uint64_t target)
+{
+    if (slots < 2 || slots > 3 ||
+        (instructions[0] & 0xfe000000u) != 0x14000000u ||
+        (instructions[1] & 0xffc00000u) != 0x03800000u ||
+        (slots == 3 &&
+         (instructions[2] & 0xfe000000u) != 0x16000000u) ||
+        (slots == 2 && target >> 32)) {
+        return -1;
+    }
+    uint32_t destination = instructions[0] & 0x1f;
+    instructions[0] = 0x14000000u |
+                      ((uint32_t)(target >> 12) & 0xfffff) << 5 |
+                      destination;
+    instructions[1] = 0x03800000u | ((uint32_t)target & 0xfff) << 10 |
+                      destination << 5 | destination;
+    if (slots == 3) {
+        instructions[2] = 0x16000000u |
+                          ((uint32_t)(target >> 32) & 0xfffff) << 5 |
+                          destination;
+    }
+    return 0;
+}
+
+static int patch_guest_address(const ModulePack *pack,
+                               const LatNativeRelocationV1 *relocation,
+                               uint32_t *instructions, int slot)
+{
+    if (relocation->addend < 0 ||
+        (uint64_t)relocation->addend < pack->header->preferred_guest_base) {
+        return -1;
+    }
+    uint64_t target = (uint64_t)relocation->addend;
+    if (!(pack->header->flags & LAT_NATIVE_IMAGE_PIE)) {
+        return patch_absolute_guest_address(instructions, relocation->slots,
+                                            target);
+    }
+    if (slot < 0 || relocation->slots < 2 || relocation->slots > 3 ||
+        (pack->three_level_guest_slots && relocation->slots < 3)) {
+        return -1;
+    }
+    uint32_t destination = instructions[0] & 0x1f;
+    uint32_t page = (uint32_t)slot / LAT_AOT_V2_GUEST_PAGE_SLOT_COUNT;
+    uint32_t entry = (uint32_t)slot % LAT_AOT_V2_GUEST_PAGE_SLOT_COUNT;
+    uint32_t root = pack->three_level_guest_slots ?
+        page / LAT_AOT_V2_GUEST_PAGE_SLOT_COUNT : page;
+    uint32_t middle = page % LAT_AOT_V2_GUEST_PAGE_SLOT_COUNT;
+    int32_t offset = -(int32_t)((root + 1) * 8);
+    instructions[0] = 0x28c00000u | ((uint32_t)offset & 0xfff) << 10 |
+                      22u << 5 | destination;
+    instructions[1] = 0x28c00000u |
+                      ((pack->three_level_guest_slots ? middle : entry) * 8)
+                          << 10 |
+                      destination << 5 | destination;
+    if (pack->three_level_guest_slots) {
+        instructions[2] = 0x28c00000u | (entry * 8) << 10 |
+                          destination << 5 | destination;
+    } else {
+        for (uint32_t i = 2; i < relocation->slots; i++) {
+            instructions[i] = 0x03400000u;
+        }
+    }
+    return 0;
+}
+
+static void eliminate_edge_flags(ModulePack *pack,
+                                 const LatNativeRelocationV1 *relocation,
+                                 int owner, int target)
+{
+    int edge;
+    if (relocation->reserved == LAT_NATIVE_SYMBOL_JIRL_EPILOGUE_RET_ID_0) {
+        edge = 0;
+    } else if (relocation->reserved == LAT_NATIVE_SYMBOL_JIRL_EPILOGUE_RET_ID_1) {
+        edge = 1;
+    } else {
+        return;
+    }
+    const LatNativeTbV1 *tb = &pack->tbs[owner];
+    unsigned actions = lat_eflags_link_actions(
+        !(pack->tbs[target].optimization_flags & LAT_NATIVE_TB_ENTRY_FLAGS_DEAD),
+        0, tb->eflags_offset[edge] ? tb->eflags_offset[edge] - 1 : UINT16_MAX,
+        tb->eflags_stub_offset[edge] ?
+            tb->eflags_stub_offset[edge] - 1 : UINT16_MAX);
+    if (actions & LAT_EFLAGS_LINK_NOP) {
+        uint64_t offset = tb->code_offset + tb->eflags_offset[edge] - 1;
+        if (offset + 4 <= relocation->code_offset) {
+            /* Preserve the original native code and all PC-map offsets. */
+            uint32_t nop = 0x03400000u;
+            memcpy(pack->code + offset, &nop, sizeof(nop));
+        }
+    }
+    if (actions & LAT_EFLAGS_LINK_BYPASS) {
+        uint64_t offset = tb->code_offset + tb->eflags_stub_offset[edge] - 1;
+        uint32_t branch = 0x50000000u;
+        if (offset + 4 <= relocation->code_offset &&
+            !patch_branch(&branch, offset, pack->tbs[target].code_offset)) {
+            memcpy(pack->code + offset, &branch, sizeof(branch));
+        }
+    }
+}
+
+static void thread_conditional_exits(ModulePack *pack)
+{
+    const bool allow_wide = !g_getenv("LATC_DIAG_SKIP_WIDE_COND_THREADING");
+    size_t wide_count = 0;
+    const uint64_t code_size = pack->header->code_size;
+
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        const LatNativeTbV1 *tb = &pack->tbs[i];
+        if (!pack->supported[i] || !tb->conditional_exit_offset) {
+            continue;
+        }
+        uint64_t site = tb->code_offset + tb->conditional_exit_offset - 1;
+        uint32_t branch;
+        memcpy(&branch, pack->code + site, sizeof(branch));
+        bool wide = branch >> 26 < 0x16;
+        uint64_t stub;
+        if ((wide && !allow_wide) ||
+            !lat_native_is_conditional_branch(branch) ||
+            !lat_native_decode_local_branch_target(&branch, 1, site,
+                                                     code_size, &stub)) {
+            continue;
+        }
+
+        uint64_t end = tb->code_offset + tb->code_size;
+        uint32_t instruction = 0;
+        /* Remaining flag operations or other side effects stop threading. */
+        while (stub >= tb->code_offset && stub <= end - 4) {
+            memcpy(&instruction, pack->code + stub, sizeof(instruction));
+            if (instruction != 0x03400000u) {
+                break;
+            }
+            stub += 4;
+        }
+        uint64_t target;
+        if (stub < tb->code_offset || stub > end - 4 ||
+            instruction >> 26 != 0x14 ||
+            !lat_native_decode_local_branch_target(&instruction, 1, stub,
+                                                    code_size, &target)) {
+            continue;
+        }
+        int index = find_code_tb(pack, target);
+        if (index < 0 || !pack->supported[index] ||
+            pack->tbs[index].code_offset != target ||
+            pack->tbs[index].flags != tb->flags ||
+            patch_branch(&branch, site, target)) {
+            continue;
+        }
+        memcpy(pack->code + site, &branch, sizeof(branch));
+        wide_count += wide;
+    }
+    if (g_getenv("LATC_COMPILE_TIMING")) {
+        fprintf(stderr, "latc: 21-bit conditional exits threaded=%zu\n", wide_count);
+    }
+}
+
+/* Encode one relocation in the supplied words. The layout pass uses scratch
+ * words and the proposed TB offsets to check reach before updating the pack. */
+static int encode_relocation(const ModulePack *pack,
+                             const LatNativeRelocationV1 *relocation,
+                             uint32_t *instructions, uint64_t index,
+                             int *linked_tb)
+{
+    int result = -1;
+    if (relocation->kind == LAT_NATIVE_RELOC_GUEST_ADDRESS) {
+        result = patch_guest_address(pack, relocation, instructions,
+                                     pack->relocation_patch_targets[index]);
+    } else if (relocation->kind == LAT_NATIVE_RELOC_GUEST_ABSOLUTE) {
+        result = patch_absolute_guest_address(
+            instructions, relocation->slots, relocation->addend);
+    } else if (relocation->kind == LAT_NATIVE_RELOC_IMAGE_DATA) {
+        result = patch_address(instructions, relocation->slots,
+                               relocation->code_offset, relocation->addend);
+    } else if (relocation->kind == LAT_NATIVE_RELOC_RUNTIME_SYMBOL &&
+               relocation->target == LAT_NATIVE_SYMBOL_PFTABLE) {
+        result = patch_runtime_target(instructions, relocation->slots,
+                                      relocation->code_offset,
+                                      runtime_target(pack,
+                                          relocation->code_offset,
+                                          LAT_NATIVE_SYMBOL_PFTABLE));
+    } else if (relocation->kind == LAT_NATIVE_RELOC_RUNTIME_SYMBOL &&
+               runtime_entry(relocation->target)) {
+        uint64_t target = runtime_target(pack, relocation->code_offset,
+                                         relocation->target);
+        bool zero_placeholder = !instructions[0] && !instructions[1] &&
+            (relocation->slots < 3 || !instructions[2]);
+        result = zero_placeholder &&
+                 runtime_symbol_noreturn(relocation->target) ?
+            patch_noreturn_target(instructions, relocation->slots,
+                                  relocation->code_offset, target) :
+            patch_runtime_target(instructions, relocation->slots,
+                                 relocation->code_offset, target);
+    } else if (relocation->kind == LAT_NATIVE_RELOC_TB_TARGET) {
+        int target = pack->relocation_patch_targets[index];
+        if (target >= 0 && pack->supported[target]) {
+            result = relocation->slots == 2 ?
+                patch_tb_target_pair(
+                    instructions, relocation->code_offset,
+                    pack->tbs[target].code_offset,
+                    relocation->reserved) :
+                patch_runtime_target(
+                    instructions, relocation->slots,
+                    relocation->code_offset,
+                    pack->tbs[target].code_offset);
+            *linked_tb = target;
+        } else if (pack->fallback_relocations[index]) {
+            result = patch_runtime_target(
+                instructions, relocation->slots,
+                relocation->code_offset,
+                pack->fallback_relocations[index]);
+        } else if (target < 0 && runtime_entry(relocation->reserved)) {
+            result = patch_runtime_target(
+                instructions, relocation->slots,
+                relocation->code_offset,
+                runtime_target(pack, relocation->code_offset,
+                               relocation->reserved));
+        }
+    } else if (relocation->kind == LAT_NATIVE_RELOC_JRRA_TARGET) {
+        int target = pack->relocation_targets[index];
+        int enabled = target >= 0 && pack->supported[target];
+        result = patch_jrra_target(
+            instructions, relocation->slots, relocation->code_offset,
+            enabled ? pack->tbs[target].code_offset : 0, enabled);
+    }
+    return result;
+}
+
+static int patch_relocations(ModulePack *pack, char *error, size_t error_size)
+{
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        if (!pack->supported[i]) {
+            memset(pack->code + pack->tbs[i].code_offset, 0,
+                   pack->tbs[i].code_size);
+        }
+    }
+    for (uint64_t i = 0; i < pack->header->relocation_count; i++) {
+        const LatNativeRelocationV1 *relocation = &pack->relocations[i];
+        int owner = pack->relocation_owners[i];
+        if (owner < 0 || !pack->supported[owner]) {
+            continue;
+        }
+        uint32_t *instructions = (void *)(pack->code +
+                                          relocation->code_offset);
+        int target = -1;
+        int result = encode_relocation(pack, relocation, instructions, i, &target);
+        if (!result && target >= 0) {
+            eliminate_edge_flags(pack, relocation, owner, target);
+        }
+        if (result) {
+            return fail(error, error_size,
+                        "cannot convert relocation %llu at code offset 0x%llx "
+                        "(kind=%u target=%u slots=%u insn=%08x,%08x)",
+                        (unsigned long long)i,
+                        (unsigned long long)relocation->code_offset,
+                        relocation->kind, relocation->target,
+                        relocation->slots, instructions[0], instructions[1]);
+        }
+    }
+    return 0;
+}
+
+#include "module-pack-fallthrough.inc.c"
+
+static void print_bytes(FILE *file, const uint8_t bytes[32])
+{
+    for (size_t i = 0; i < 32; i++) {
+        fprintf(file, "%s0x%02x", i ? ", " : "", bytes[i]);
+    }
+}
+
+static int emit_metadata(const char *path, const ModulePack *pack,
+                         char *error, size_t error_size)
+{
+    FILE *file = fopen(path, "w");
+    if (!file) {
+        return fail(error, error_size, "cannot create %s: %s", path,
+                    strerror(errno));
+    }
+    uint8_t codegen[32];
+    lat_aot_v2_codegen_digest(pack->header->lat_build_id, codegen);
+    const char *guest_slot_flag = pack->three_level_guest_slots ?
+        "LAT_AOT_MODULE_THREE_LEVEL_GUEST_SLOTS" :
+        "LAT_AOT_MODULE_TWO_LEVEL_GUEST_SLOTS";
+    const char *relocatable_flag =
+        pack->header->flags & LAT_NATIVE_IMAGE_PIE ?
+        "LAT_AOT_MODULE_RELOCATABLE_GUEST|" : "";
+    const char *compact_pc_map_flag = pack->compact_pc_map ?
+        "LAT_AOT_MODULE_COMPACT_PC_MAP|" : "";
+    const char *compact_tb_flag = pack->compact_tb_table ?
+        "LAT_AOT_MODULE_COMPACT_TB_TABLE|" : "";
+    fprintf(file,
+        "#include \"lat-aot-v2.h\"\n#include <elf.h>\n"
+        "#define MAGIC { 'L','A','T','A','O','T','2',0 }\n"
+        "extern const uint8_t lat_aot_generated_text_begin[];\n"
+        "extern const uint8_t lat_aot_generated_text_end[];\n"
+        "typedef struct { Elf64_Nhdr h; char name[4]; LatAotNoteV2 d; } Note;\n"
+        "__attribute__((section(\".note.lat.aot\"),aligned(4),used))\n"
+        "static const Note note = { {4,sizeof(LatAotNoteV2),0x4c415432},"
+        "\"LAT\", { MAGIC,2,sizeof(LatAotNoteV2),"
+        "LAT_AOT_MODULE_PARTIAL|LAT_AOT_MODULE_READONLY_TEXT|"
+        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s%s%s,"
+        "LAT_AOT_V2_REQUIRED_BASE_FEATURES|LAT_AOT_FEATURE_LASX,{ ",
+        relocatable_flag, compact_tb_flag, compact_pc_map_flag,
+        guest_slot_flag);
+    print_bytes(file, pack->header->guest_sha256);
+    fprintf(file, " },{ ");
+    print_bytes(file, codegen);
+    fprintf(file, " },{0} } };\n");
+
+    fprintf(file,
+        "extern const LatAotTbV2 lat_aot_generated_tbs_begin[];\n"
+        "extern const LatAotTbV2 lat_aot_generated_tbs_end[];\n"
+        "extern const LatAotPcMapV2 lat_aot_generated_maps_begin[];\n"
+        "extern const LatAotPcMapV2 lat_aot_generated_maps_end[];\n"
+        "extern const LatAotGuestSlotV2 lat_aot_generated_slots_begin[];\n"
+        "extern const LatAotGuestSlotV2 lat_aot_generated_slots_end[];\n"
+        "__attribute__((visibility(\"default\"),"
+        "section(\".data.rel.ro.lat.module\"),used))\n"
+        "const LatAotModuleV2 lat_aot_module_v2 = {"
+        "MAGIC,2,sizeof(LatAotModuleV2),"
+        "LAT_AOT_MODULE_PARTIAL|LAT_AOT_MODULE_READONLY_TEXT|"
+        "LAT_AOT_MODULE_PRECISE_PC_MAP|%s%s%s%s,"
+        "LAT_AOT_V2_REQUIRED_BASE_FEATURES|LAT_AOT_FEATURE_LASX,{ ",
+        relocatable_flag, compact_tb_flag, compact_pc_map_flag,
+        guest_slot_flag);
+    print_bytes(file, pack->header->guest_sha256);
+    fprintf(file, " },{ ");
+    print_bytes(file, codegen);
+    fprintf(file,
+        " },{0},lat_aot_generated_text_begin,lat_aot_generated_text_end,"
+        "lat_aot_generated_tbs_begin,lat_aot_generated_tbs_end,"
+        "lat_aot_generated_maps_begin,lat_aot_generated_maps_end,"
+        "lat_aot_generated_slots_begin,lat_aot_generated_slots_end};\n");
+    int result = 0;
+    if (fclose(file)) {
+        result = fail(error, error_size, "cannot close %s", path);
+    }
+    return result;
+}
+
+static int emit_tables(const char *directory, ModulePack *pack,
+                       char *error, size_t error_size)
+{
+    char *tb_path = g_build_filename(directory, "tbs.bin", NULL);
+    char *map_path = g_build_filename(directory, "pc-maps.bin", NULL);
+    char *slot_path = g_build_filename(directory, "guest-slots.bin", NULL);
+    FILE *tb_file = fopen(tb_path, "wb");
+    FILE *map_file = fopen(map_path, "wb");
+    FILE *slot_file = fopen(slot_path, "wb");
+    GArray *map_order = g_array_sized_new(
+        FALSE, FALSE, sizeof(const LatNativePcMapV2 *), selected_pc_map_count(pack));
+    int result = 0;
+    if (!tb_file || !map_file || !slot_file) {
+        result = fail(error, error_size, "cannot create binary module tables");
+        goto out;
+    }
+    pack->compact_tb_table = true;
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        if (!pack->supported[i] ||
+            pack->tb_primary_index[i] != (int)i) {
+            continue;
+        }
+        if (!tb_compact_eligible(&pack->tbs[i])) {
+            pack->compact_tb_table = false;
+            break;
+        }
+    }
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        if (!pack->supported[i] ||
+            pack->tb_primary_index[i] != (int)i) {
+            continue;
+        }
+        if (pack->compact_tb_table) {
+            LatAotTbCompactV1 tb = {
+                .guest_rva = pack->tbs[i].guest_pc -
+                             pack->header->preferred_guest_base,
+                .host_offset = pack->tbs[i].code_offset,
+                .host_size = pack->tbs[i].code_size,
+                .flags = pack->tbs[i].flags,
+            };
+            if (fwrite(&tb, sizeof(tb), 1, tb_file) != 1) {
+                result = fail(error, error_size,
+                              "cannot write compact binary TB table");
+                goto out;
+            }
+        } else {
+            LatAotTbV2 tb = {
+                .guest_rva = pack->tbs[i].guest_pc -
+                             pack->header->preferred_guest_base,
+                .host_offset = pack->tbs[i].code_offset,
+                .host_size = pack->tbs[i].code_size,
+                .flags = pack->tbs[i].flags,
+            };
+            if (fwrite(&tb, sizeof(tb), 1, tb_file) != 1) {
+                result = fail(error, error_size,
+                              "cannot write binary TB table");
+                goto out;
+            }
+        }
+    }
+    for (uint64_t i = 0; i < pack->header->pc_map_count; i++) {
+        int owner = pack->pc_map_owners[i];
+        const LatNativePcMapV2 *map = &pack->pc_maps[i];
+        if (!pack->preserve_native_layout &&
+            (owner < 0 || !pack->supported[owner] ||
+             !pc_map_in_tb(map, &pack->tbs[owner]))) {
+            continue;
+        }
+        if (!pc_map_range_valid(pack, map)) {
+            continue;
+        }
+        g_array_append_val(map_order, map);
+    }
+    if (pack->profiled_layout) {
+        g_array_sort(map_order, compare_pc_map_code);
+    }
+    pack->compact_pc_map = true;
+    for (guint i = 0; i < map_order->len; i++) {
+        const LatNativePcMapV2 *map = g_array_index(
+            map_order, const LatNativePcMapV2 *, i);
+        if (!pc_map_compact_eligible(map)) {
+            pack->compact_pc_map = false;
+            break;
+        }
+    }
+    for (guint i = 0; i < map_order->len; i++) {
+        const LatNativePcMapV2 *native_map = g_array_index(
+            map_order, const LatNativePcMapV2 *, i);
+        if (pack->compact_pc_map) {
+            LatAotPcMapCompactV1 map = {
+                .guest_rva = native_map->guest_pc -
+                             pack->header->preferred_guest_base,
+                .host_offset_begin = native_map->host_offset_begin,
+                .host_size = native_map->host_offset_end -
+                             native_map->host_offset_begin,
+                .stack_pointer_delta = native_map->flags &
+                    LAT_NATIVE_PC_MAP_STACK_POINTER_DELTA ?
+                    (int16_t)(int32_t)native_map->state_record_offset : 0,
+            };
+            if (fwrite(&map, sizeof(map), 1, map_file) != 1) {
+                result = fail(error, error_size,
+                              "cannot write compact binary PC map");
+                goto out;
+            }
+        } else {
+            LatAotPcMapV2 map = {
+                .guest_rva = native_map->guest_pc -
+                             pack->header->preferred_guest_base,
+                .host_offset_begin = native_map->host_offset_begin,
+                .host_offset_end = native_map->host_offset_end,
+                .state_record_offset = native_map->state_record_offset,
+                .flags = native_map->flags,
+            };
+            if (fwrite(&map, sizeof(map), 1, map_file) != 1) {
+                result = fail(error, error_size,
+                              "cannot write binary PC map");
+                goto out;
+            }
+        }
+    }
+    for (guint i = 0; i < pack->guest_rvas->len; i++) {
+        guint page = i / LAT_AOT_V2_GUEST_PAGE_SLOT_COUNT;
+        guint root = pack->three_level_guest_slots ?
+            page / LAT_AOT_V2_GUEST_PAGE_SLOT_COUNT : page;
+        guint middle_offset = pack->three_level_guest_slots ?
+            (page % LAT_AOT_V2_GUEST_PAGE_SLOT_COUNT) * 8 : 0;
+        guint entry_offset =
+            (i % LAT_AOT_V2_GUEST_PAGE_SLOT_COUNT) * 8;
+        LatAotGuestSlotV2 slot = {
+            .guest_rva = g_array_index(pack->guest_rvas, uint64_t, i),
+            .fp_offset = -(int32_t)((root + 1) * 8),
+            .reserved = pack->three_level_guest_slots ?
+                (middle_offset << 16) | entry_offset : entry_offset,
+        };
+        if (fwrite(&slot, sizeof(slot), 1, slot_file) != 1) {
+            result = fail(error, error_size, "cannot write binary guest slots");
+            goto out;
+        }
+    }
+out:
+    if (tb_file && fclose(tb_file) && !result) result = -1;
+    if (map_file && fclose(map_file) && !result) result = -1;
+    if (slot_file && fclose(slot_file) && !result) result = -1;
+    g_free(tb_path);
+    g_free(map_path);
+    g_free(slot_path);
+    g_array_free(map_order, TRUE);
+    return result;
+}
+
+static int prepare_local_dispatch(ModulePack *pack)
+{
+    if (!pack->local_size) {
+        return 0;
+    }
+    if (pack->header->flags & LAT_NATIVE_IMAGE_PIE) {
+        pack->local_base_words = pack->three_level_guest_slots ? 3 : 2;
+    } else if (pack->local_base < 0x80000000u) {
+        pack->local_base_words = (pack->local_base & 0xfff) ? 2 : 1;
+    } else {
+        pack->local_base_words = 3;
+    }
+    for (uint64_t i = 0; i < pack->header->pc_map_count; i++) {
+        int owner = pack->pc_map_owners[i];
+        if (owner < 0 || !pack->supported[owner] ||
+            pack->tb_primary_index[owner] != owner) {
+            continue;
+        }
+        const LatNativeTbV1 *tb = &pack->tbs[owner];
+        const LatNativePcMapV2 *map = &pack->pc_maps[i];
+        if (!tb->indirect_exit_offset ||
+            tb->flags != (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL)) {
+            continue;
+        }
+        uint64_t site = tb->code_offset + tb->indirect_exit_offset - 1;
+        unsigned int words = lat_native_indirect_exit_words(
+            pack->code + site, tb->code_size - (tb->indirect_exit_offset - 1));
+        if (words && (map->flags & LAT_NATIVE_PC_MAP_DYNAMIC_STATE) &&
+            map->host_offset_begin <= site && map->host_offset_end >=
+                site + words * 4) {
+            pack->local_dispatch[owner] = 1;
+        }
+    }
+    for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+        if (!pack->local_dispatch[i] ||
+            pack->tb_primary_index[i] != (int)i) {
+            continue;
+        }
+        uint64_t site = pack->tbs[i].code_offset +
+                        pack->tbs[i].indirect_exit_offset - 1;
+        unsigned int words = lat_native_indirect_exit_words(
+            pack->code + site,
+            pack->tbs[i].code_size - (pack->tbs[i].indirect_exit_offset - 1));
+        if (!words) {
+            pack->local_dispatch[i] = 0;
+            continue;
+        }
+        pack->local_dispatch_words[i] = words;
+        uint32_t base[3] = {0x1400000cu, 0x0380018cu, 0x1600000cu};
+        memcpy(pack->code + site, base, sizeof(base));
+        LatNativeRelocationV1 relocation = {
+            .code_offset = site, .addend = pack->local_base,
+            .kind = LAT_NATIVE_RELOC_GUEST_ADDRESS,
+            .slots = MAX(pack->local_base_words, 2u),
+        };
+        int slot = (pack->header->flags & LAT_NATIVE_IMAGE_PIE) ?
+            find_guest_slot(pack, pack->local_base - pack->header->preferred_guest_base) : -1;
+        uint32_t *instructions = (void *)(pack->code + relocation.code_offset);
+        if (patch_guest_address(pack, &relocation, instructions, slot)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int emit_local_dispatch(FILE *file, const ModulePack *pack,
+                               uint64_t index, uint64_t site,
+                               unsigned int words)
+{
+    uint32_t base[3];
+    memcpy(base, pack->code + site, sizeof(base));
+    for (uint32_t i = 0; i < pack->local_base_words; i++) {
+        fprintf(file, ".word 0x%08x\n", base[i]);
+    }
+    fprintf(file, "sub.d $t0,$r21,$t0\n");
+    /* la.pcrel expands to two instructions; keep the replacement window
+       exact. */
+    fprintf(file,
+        "lu12i.w $t2,%llu\n"
+        "bgeu $t0,$t2,.Llat_local_miss_%llu\n"
+        "la.pcrel $t1,.Llat_local_targets\n"
+        "alsl.d $t2,$t0,$t1,2\n"
+        "ld.w $a7,$t2,0\n"
+        "beqz $a7,.Llat_local_miss_%llu\n"
+        "add.d $a7,$a7,$t1\n"
+        "jr $a7\n"
+        ".Llat_local_miss_%llu:\n"
+        "srli.d $a7,$r21,16\n"
+        "xor $a7,$r21,$a7\n"
+        "bstrpick.d $a7,$a7,15,0\n"
+        "alsl.d $a7,$a7,$fp,4\n"
+        "ld.d $t0,$a7,0\n"
+        "bne $t0,$r21,.Llat_local_end_%llu\n"
+        "ld.d $a7,$a7,8\n"
+        "jr $a7\n"
+        ".rept %u\nnop\n.endr\n"
+        ".Llat_local_end_%llu:\n",
+        (unsigned long long)(pack->local_size >> 12),
+        (unsigned long long)index,
+        (unsigned long long)index,
+        (unsigned long long)index,
+        (unsigned long long)index,
+        words - 18 - pack->local_base_words,
+        (unsigned long long)index);
+    return 0;
+}
+
+static void emit_local_dispatch_gap(FILE *file, uint64_t entries)
+{
+    fprintf(file, ".zero %llu\n", (unsigned long long)(entries * 4));
+}
+
+static int emit_assembly(const char *path, const ModulePack *pack,
+                          char *error, size_t error_size)
+{
+    FILE *file = fopen(path, "w");
+    if (!file) {
+        return fail(error, error_size, "cannot create %s: %s", path,
+                    strerror(errno));
+    }
+    fprintf(file,
+        ".section .text.lat.tu,\"ax\",@progbits\n.p2align 12\n"
+        ".global lat_aot_generated_text_begin\n"
+        ".hidden lat_aot_generated_text_begin\n"
+        "lat_aot_generated_text_begin:\n");
+    uint64_t cursor = pack->runtime_prefix;
+    if (cursor) {
+        for (uint32_t symbol = 0; symbol < LAT_NATIVE_SYMBOL_COUNT; symbol++) {
+            uint32_t words[2] = {0x1e00000cu, 0x4c000180u};
+            if (patch_address(words, 2, symbol * 8,
+                              pack->runtime_trampolines + symbol * 4)) {
+                fclose(file);
+                return fail(error, error_size, "cannot encode runtime prefix");
+            }
+            fprintf(file, ".word 0x%08x,0x%08x\n", words[0], words[1]);
+        }
+        for (unsigned value = 0; value < FALLBACK_PF_TABLE_SIZE; value++) {
+            fprintf(file, ".byte %u\n", __builtin_parity(value) ? 0 : 4);
+        }
+        fprintf(file, ".zero %llu\n", (unsigned long long)(cursor -
+                LAT_NATIVE_SYMBOL_COUNT * 8 - FALLBACK_PF_TABLE_SIZE));
+    }
+    int have_local_dispatch = 0;
+    for (guint i = 0; i < pack->code_order->len; i++) {
+        const LatNativeTbV1 *tb = g_array_index(
+            pack->code_order, const LatNativeTbV1 *, i);
+        uint64_t index = tb - pack->tbs;
+        if (!pack->local_dispatch[index]) {
+            continue;
+        }
+        uint64_t site = tb->code_offset + tb->indirect_exit_offset - 1;
+        unsigned int words = pack->local_dispatch_words[index];
+        unsigned int used = 18 + pack->local_base_words;
+        if (pack->tb_primary_index[index] != (int)index ||
+            (words != LAT_NATIVE_INDIRECT_EXIT_WORDS &&
+             words != LAT_NATIVE_AOT_V2_INDIRECT_EXIT_WORDS) ||
+            words < used ||
+            site < cursor || site > pack->header->code_size ||
+            (uint64_t)words * 4 > pack->header->code_size - site) {
+            fclose(file);
+            return fail(error, error_size, "invalid local dispatch window");
+        }
+        if (site > cursor) {
+            fprintf(file, ".incbin \"text.bin\",%llu,%llu\n",
+                    (unsigned long long)cursor,
+                    (unsigned long long)(site - cursor));
+        }
+        if (emit_local_dispatch(file, pack, index, site, words)) {
+            fclose(file);
+            return fail(error, error_size,
+                        "cannot encode local dispatch");
+        }
+        cursor = site + words * 4;
+        have_local_dispatch = 1;
+    }
+    fprintf(file, ".incbin \"text.bin\",%llu,%llu\n.align 2\n",
+            (unsigned long long)cursor,
+            (unsigned long long)(pack->header->code_size - cursor));
+    for (uint32_t symbol = 0; symbol < LAT_NATIVE_SYMBOL_COUNT; symbol++) {
+        const char *entry = runtime_entry(symbol);
+        fprintf(file, ".Llat_aot_runtime_%u:\n", symbol);
+        if (entry) {
+            fprintf(file, "b .Llat_aot_runtime_target_%u\n", symbol);
+        } else {
+            fprintf(file, "nop\n");
+        }
+    }
+    fprintf(file, ".Llat_aot_pf_table:\n");
+    for (unsigned int value = 0; value < FALLBACK_PF_TABLE_SIZE; value++) {
+        unsigned int bits = value;
+        unsigned int parity = 0;
+        while (bits) {
+            parity ^= bits & 1;
+            bits >>= 1;
+        }
+        fprintf(file, "%s%u%s", value % 16 ? "," : ".byte ",
+                parity ? 0 : 4, value % 16 == 15 ? "\n" : "");
+    }
+    for (uint64_t i = 0; i < pack->fallback_targets->len; i++) {
+        uint64_t rva = g_array_index(pack->fallback_targets, uint64_t, i);
+        uint64_t stub = pack->fallback_stubs + i * FALLBACK_STUB_SIZE;
+        uint32_t words[FALLBACK_STUB_WORDS] = {
+            0x03400000u, 0x03400000u, 0x03400000u, 0x03400000u,
+        };
+        if (pack->header->flags & LAT_NATIVE_IMAGE_PIE) {
+            int found = find_guest_slot(pack, rva);
+            if (found < 0) {
+                fprintf(file, ".Llat_aot_fallback_%llu:\nbreak 0\n",
+                        (unsigned long long)i);
+                continue;
+            }
+            uint32_t slot = found;
+            uint32_t page = slot / LAT_AOT_V2_GUEST_PAGE_SLOT_COUNT;
+            uint32_t entry = slot % LAT_AOT_V2_GUEST_PAGE_SLOT_COUNT;
+            uint32_t root = pack->three_level_guest_slots ?
+                page / LAT_AOT_V2_GUEST_PAGE_SLOT_COUNT : page;
+            uint32_t middle = page % LAT_AOT_V2_GUEST_PAGE_SLOT_COUNT;
+            int32_t offset = -(int32_t)((root + 1) * 8);
+            words[0] = 0x28c00000u | ((uint32_t)offset & 0xfff) << 10 |
+                       22u << 5 | 21u;
+            words[1] = 0x28c00000u |
+                ((pack->three_level_guest_slots ? middle : entry) * 8) << 10 |
+                21u << 5 | 21u;
+            if (pack->three_level_guest_slots) {
+                words[2] = 0x28c00000u | (entry * 8) << 10 |
+                           21u << 5 | 21u;
+            }
+        } else {
+            words[0] = 0x14000000u |
+                ((uint32_t)(rva >> 12) & 0xfffff) << 5 | 21u;
+            words[1] = 0x03800000u | ((uint32_t)rva & 0xfff) << 10 |
+                       21u << 5 | 21u;
+            words[2] = 0x16000000u |
+                ((uint32_t)(rva >> 32) & 0xfffff) << 5 | 21u;
+        }
+        int64_t branch = (int64_t)(pack->runtime_trampolines +
+            LAT_NATIVE_SYMBOL_EPILOGUE_RET_0 * 4) -
+            (int64_t)(stub + (FALLBACK_STUB_WORDS - 1) * 4);
+        branch >>= 2;
+        words[3] = 0x50000000u | ((uint32_t)branch & 0xffffu) << 10 |
+                   (((uint32_t)branch >> 16) & 0x3ffu);
+        fprintf(file, ".Llat_aot_fallback_%llu:\n", (unsigned long long)i);
+        for (unsigned int w = 0; w < FALLBACK_STUB_WORDS; w++) {
+            fprintf(file, ".word 0x%08x\n", words[w]);
+        }
+    }
+    /* Keep four-byte entry slots stable; distant PLT entries need GOT jumps. */
+    for (uint32_t symbol = 0; symbol < LAT_NATIVE_SYMBOL_COUNT; symbol++) {
+        const char *entry = runtime_entry(symbol);
+        if (entry) {
+#ifdef CONFIG_LOONGARCH_NEW_WORLD
+            fprintf(file,
+                ".Llat_aot_runtime_target_%u:\n"
+                "pcalau12i $t0,%%got_pc_hi20(%s)\n"
+                "ld.d $t0,$t0,%%got_pc_lo12(%s)\n"
+                "jirl $zero,$t0,0\n", symbol, entry, entry);
+#else
+            fprintf(file,
+                ".Llat_aot_runtime_target_%u:\n"
+                "la.got $t0,%s\n"
+                "jirl $zero,$t0,0\n", symbol, entry);
+#endif
+        }
+    }
+    /* Keep the ABI import independent of the generated text's branch range. */
+    fprintf(file,
+        ".global lat_aot_generated_text_end\n"
+        ".hidden lat_aot_generated_text_end\n"
+        "lat_aot_generated_text_end:\n"
+        ".section .data.rel.ro.lat.abi,\"aw\",@progbits\n.p2align 3\n"
+        ".hidden lat_aot_generated_abi_anchor\n"
+        "lat_aot_generated_abi_anchor:\n"
+        ".8byte lat_aot_runtime_abi_version\n"
+        ".section .rodata.lat.tb,\"a\",@progbits\n.p2align 3\n"
+        ".global lat_aot_generated_tbs_begin\n.hidden lat_aot_generated_tbs_begin\n"
+        "lat_aot_generated_tbs_begin:\n.incbin \"tbs.bin\"\n"
+        ".global lat_aot_generated_tbs_end\n.hidden lat_aot_generated_tbs_end\n"
+        "lat_aot_generated_tbs_end:\n"
+        ".section .rodata.lat.map,\"a\",@progbits\n.p2align 3\n"
+        ".global lat_aot_generated_maps_begin\n.hidden lat_aot_generated_maps_begin\n"
+        "lat_aot_generated_maps_begin:\n.incbin \"pc-maps.bin\"\n"
+        ".global lat_aot_generated_maps_end\n.hidden lat_aot_generated_maps_end\n"
+        "lat_aot_generated_maps_end:\n"
+        ".section .rodata.lat.guest,\"a\",@progbits\n.p2align 3\n"
+        ".global lat_aot_generated_slots_begin\n.hidden lat_aot_generated_slots_begin\n"
+        "lat_aot_generated_slots_begin:\n.incbin \"guest-slots.bin\"\n"
+        ".global lat_aot_generated_slots_end\n.hidden lat_aot_generated_slots_end\n"
+        "lat_aot_generated_slots_end:\n.zero 16\n");
+    if (have_local_dispatch) {
+        fprintf(file, ".section .rodata.lat.local,\"a\",@progbits\n"
+                      ".p2align 12\n.Llat_local_targets:\n");
+        uint64_t next = pack->local_base;
+        for (uint64_t i = 0; i < pack->header->tb_count; i++) {
+            const LatNativeTbV1 *tb = &pack->tbs[i];
+            if (!pack->supported[i] ||
+                pack->tb_primary_index[i] != (int)i ||
+                tb->flags != (LAT_AOT_TB_CODE64 | LAT_AOT_TB_PARALLEL)) {
+                continue;
+            }
+            if (tb->guest_pc > next) {
+                emit_local_dispatch_gap(file, tb->guest_pc - next);
+            }
+            fprintf(file, ".word lat_aot_generated_text_begin+%llu"
+                          "-.Llat_local_targets\n",
+                    (unsigned long long)tb->code_offset);
+            next = tb->guest_pc + 1;
+        }
+        emit_local_dispatch_gap(
+            file, pack->local_base + pack->local_size - next);
+    }
+    if (pack->header->flags & LAT_NATIVE_IMAGE_CONFIG_VERIFIED) {
+        fprintf(file, ".section " LAT_AOT_CONFIG_SECTION ",\"\",@progbits\n");
+        for (size_t i = 0; i < sizeof(pack->header->translation_config_sha256); i++) {
+            fprintf(file, ".byte 0x%02x\n", pack->header->translation_config_sha256[i]);
+        }
+    }
+    int result = 0;
+    if (fclose(file)) {
+        result = fail(error, error_size, "cannot close %s", path);
+    }
+    return result;
+}
+
+static void populate_image(ModulePack *pack, const LatNativeImageHeaderV2 *h)
+{
+    const unsigned char *image = (const unsigned char *)h;
+    memcpy(pack->tbs, image + h->tb_table_offset,
+           h->tb_count * sizeof(*pack->tbs));
+    memcpy(pack->relocations, image + h->relocation_offset,
+           h->relocation_count * sizeof(*pack->relocations));
+    memcpy(pack->pc_maps, image + h->pc_map_offset,
+           h->pc_map_count * sizeof(*pack->pc_maps));
+    memset(pack->code, 0, pack->runtime_prefix);
+    memcpy(pack->code + pack->runtime_prefix, image + h->code_offset,
+           h->code_size);
+}
+
+static int emit_module_pack(const LatNativeImageHeaderV2 *original,
+                            size_t image_size, const char *output_directory,
+                            const uint8_t guest_sha256[32],
+                            char *error, size_t error_size)
+{
+    if (g_mkdir_with_parents(output_directory, 0700)) {
+        return fail(error, error_size, "cannot create output directory %s",
+                    output_directory);
+    }
+    if (original->flags & LAT_NATIVE_IMAGE_CONFIG_UNVERIFIED) {
+        return fail(error, error_size,
+                    "native configuration replay is not authorized for modules");
+    }
+    LatNativeImageHeaderV2 adjusted = *original;
+    uint64_t prefix = original->code_size >= (UINT64_C(1) << 31) ? 4096 : 0;
+    if (original->code_size > SIZE_MAX - prefix) {
+        return fail(error, error_size, "native code prefix overflows");
+    }
+    adjusted.code_size += prefix;
+    const LatNativeImageHeaderV2 *header = &adjusted;
+    if (guest_sha256 &&
+        memcmp(header->guest_sha256, guest_sha256, 32)) {
+        return fail(error, error_size,
+                    "guest digest differs from native image");
+    }
+    ModulePack pack = {
+        .header = header,
+        .tbs = g_new(LatNativeTbV1, header->tb_count),
+        .relocations = g_new(LatNativeRelocationV1, header->relocation_count),
+        .pc_maps = g_new(LatNativePcMapV2, header->pc_map_count),
+        .relocation_owners = g_new(int, header->relocation_count),
+        .relocation_targets = g_new(int, header->relocation_count),
+        .relocation_patch_targets = g_new(int, header->relocation_count),
+        .pc_map_owners = g_new(int, header->pc_map_count),
+        .pc_maps_complete = g_new(unsigned char, header->tb_count),
+        .code = g_malloc(header->code_size),
+        .supported = g_malloc0(header->tb_count),
+        .local_dispatch = g_malloc0(header->tb_count),
+        .local_dispatch_words = g_malloc0(header->tb_count),
+        .code_order = g_array_sized_new(FALSE, FALSE,
+                                        sizeof(const LatNativeTbV1 *),
+                                        header->tb_count),
+        .guest_rvas = g_array_new(FALSE, FALSE, sizeof(uint64_t)),
+        .runtime_trampolines = (header->code_size + 3) & ~(uint64_t)3,
+        .runtime_prefix = prefix,
+        .fallback_relocations = g_new0(uint64_t, header->relocation_count),
+        .fallback_targets = g_array_new(FALSE, FALSE, sizeof(uint64_t)),
+        .fallback_indexes = g_hash_table_new_full(
+            g_int64_hash, g_int64_equal, g_free, NULL),
+    };
+    populate_image(&pack, original);
+    shift_runtime_prefix(&pack);
+    for (uint64_t i = 0; i < header->tb_count; i++) {
+        const LatNativeTbV1 *tb = &pack.tbs[i];
+        g_array_append_val(pack.code_order, tb);
+    }
+    g_array_sort(pack.code_order, compare_tb_code);
+    build_tb_primary_index(&pack);
+    build_tb_hash(&pack);
+    assign_code_owners(&pack, pack.relocations, pack.relocation_owners,
+                       header->relocation_count, sizeof(*pack.relocations),
+                       offsetof(LatNativeRelocationV1, code_offset));
+    assign_code_owners(&pack, pack.pc_maps, pack.pc_map_owners,
+                       header->pc_map_count, sizeof(*pack.pc_maps),
+                       offsetof(LatNativePcMapV2, host_offset_begin));
+    for (uint64_t i = 0; i < header->relocation_count; i++) {
+        const LatNativeRelocationV1 *relocation = &pack.relocations[i];
+        pack.relocation_targets[i] =
+            relocation->kind == LAT_NATIVE_RELOC_TB_TARGET ||
+            relocation->kind == LAT_NATIVE_RELOC_JRRA_TARGET ?
+            find_tb(&pack, (uint64_t)relocation->addend,
+                    relocation->target) : -1;
+        pack.relocation_patch_targets[i] = pack.relocation_targets[i];
+    }
+    allocate_fallback_stubs(&pack);
+    int all_ranges_valid = all_tb_ranges_valid(&pack);
+    pack.preserve_native_layout = header->tu_count != 0;
+    compute_pc_map_completeness(&pack);
+    configure_local_dispatch(&pack);
+    select_supported_tbs(&pack);
+    size_t supported_count = 0;
+    for (uint64_t i = 0; i < header->tb_count; i++) {
+        supported_count += pack.supported[i] != 0;
+    }
+    if (all_ranges_valid && supported_count && image_size) {
+        layout_conditional_fallthrough(&pack, &adjusted, original, image_size);
+    }
+    int result = 0;
+    size_t pc_map_count = selected_pc_map_count(&pack);
+    if (!all_ranges_valid) {
+        result = fail(error, error_size,
+                      "native image has overlapping TB host ranges");
+    } else if (!supported_count) {
+        result = fail(error, error_size,
+                      "native image has no TB supported by AOT v2 M1");
+    } else if (!selected_tb_ranges_valid(&pack)) {
+        result = fail(error, error_size,
+                      "supported AOT v2 TB host ranges overlap");
+    } else if (!pc_map_count || !selected_pc_maps_complete(&pack)) {
+        result = fail(error, error_size,
+                      "supported AOT v2 TBs have no complete PC map");
+    } else if (patch_relocations(&pack, error, error_size)) {
+        result = -1;
+    } else if (prepare_local_dispatch(&pack)) {
+        result = fail(error, error_size, "cannot prepare local indirect dispatch");
+    } else {
+        thread_conditional_exits(&pack);
+        char *text_path = g_build_filename(output_directory, "text.bin", NULL);
+        char *metadata_path = g_build_filename(output_directory, "module.c", NULL);
+        char *assembly_path = g_build_filename(output_directory, "module.S", NULL);
+        if (write_all(text_path, pack.code, header->code_size,
+                      error, error_size) ||
+            emit_tables(output_directory, &pack, error, error_size) ||
+            emit_metadata(metadata_path, &pack, error, error_size) ||
+            emit_assembly(assembly_path, &pack, error, error_size)) {
+            result = -1;
+        }
+        g_free(text_path);
+        g_free(metadata_path);
+        g_free(assembly_path);
+    }
+    g_free(pack.guest_rva_indexes);
+    g_array_free(pack.guest_rvas, TRUE);
+    g_array_free(pack.code_order, TRUE);
+    g_free(pack.pc_map_owners);
+    g_free(pack.pc_maps_complete);
+    g_free(pack.tb_primary_index);
+    g_free(pack.tb_hash);
+    g_free(pack.relocation_targets);
+    g_free(pack.relocation_patch_targets);
+    g_free(pack.relocation_owners);
+    g_hash_table_destroy(pack.fallback_indexes);
+    g_array_free(pack.fallback_targets, TRUE);
+    g_free(pack.fallback_relocations);
+    g_free(pack.supported);
+    g_free(pack.local_dispatch);
+    g_free(pack.local_dispatch_words);
+    g_free(pack.code);
+    g_free(pack.pc_maps);
+    g_free(pack.relocations);
+    g_free(pack.tbs);
+    return result;
+}
+
+static int emit_module_sources(const char *native_image,
+                               const char *output_directory,
+                               const uint8_t guest_sha256[32],
+                               char *error, size_t error_size)
+{
+    g_autofree gchar *image = NULL;
+    gsize image_size = 0;
+    if (!native_image || !output_directory ||
+        !g_file_get_contents(native_image, &image, &image_size, NULL)) {
+        return fail(error, error_size, "cannot read native image %s",
+                    native_image ? native_image : "(null)");
+    }
+    if (lat_native_image_validate(image, image_size, error, error_size)) {
+        return -1;
+    }
+    const LatNativeImageHeaderV2 *header = (const void *)image;
+    return emit_module_pack(header, image_size, output_directory, guest_sha256,
+                            error, error_size);
+}
+
+int lat_aot_v2_emit_module_sources(const char *native_image,
+                                   const char *output_directory,
+                                   char *error, size_t error_size)
+{
+    return emit_module_sources(native_image, output_directory, NULL,
+                               error, error_size);
+}
+
+int lat_aot_v2_emit_module_sources_verified(
+    const char *native_image, const char *output_directory,
+    const uint8_t guest_sha256[32], char *error, size_t error_size)
+{
+    if (!guest_sha256) {
+        return fail(error, error_size, "missing guest digest");
+    }
+    return emit_module_sources(native_image, output_directory, guest_sha256,
+                               error, error_size);
+}
