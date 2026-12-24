@@ -1554,6 +1554,28 @@ static void test_tls_snapshot_does_not_consume_binding_visit(void)
     CHECK(log.objects[0].link_map_addr == MAP2_ADDR);
 }
 
+typedef struct flipping_fixture {
+    fixture_t *fixture;
+    uintptr_t trigger_addr;
+    uint32_t next_debug_state;
+    int flipped;
+} flipping_fixture_t;
+
+static int flipping_fixture_read(uintptr_t guest_addr,
+                                 void *dst,
+                                 size_t size,
+                                 void *opaque)
+{
+    flipping_fixture_t *ctx = opaque;
+    int rc = fixture_read(guest_addr, dst, size, ctx->fixture);
+
+    if (rc == 0 && !ctx->flipped && guest_addr == ctx->trigger_addr) {
+        ctx->flipped = 1;
+        write_debug(ctx->fixture, ctx->next_debug_state, MAP1_ADDR);
+    }
+    return rc;
+}
+
 static void test_tls_snapshot_distinguishes_non_tls_and_absent_filter(void)
 {
     fixture_t fixture;
@@ -1562,6 +1584,16 @@ static void test_tls_snapshot_distinguishes_non_tls_and_absent_filter(void)
     const kzt_public_loader_reader_t reader = {
         .read_memory = fixture_read,
         .opaque = &fixture,
+    };
+    flipping_fixture_t flip_ctx = {
+        .fixture = &fixture,
+        .trigger_addr = MAP1_ADDR,
+        .next_debug_state = KZT_LOADER_DEBUG_CONSISTENT,
+        .flipped = 0,
+    };
+    const kzt_public_loader_reader_t flipping_reader = {
+        .read_memory = flipping_fixture_read,
+        .opaque = &flip_ctx,
     };
     kzt_public_loader_tls_object_t tls_objects[2];
     size_t tls_count = 0;
@@ -1594,6 +1626,18 @@ static void test_tls_snapshot_distinguishes_non_tls_and_absent_filter(void)
               tls_objects, 2, &tls_count) == KZT_PUBLIC_LOADER_NOT_FOUND);
     CHECK(tls_count == 0);
 
+    /* Mid-walk r_debug state flip must report BUSY, not NOT_FOUND. */
+    CHECK(kzt_public_loader_snapshot_tls(
+              &observer, DYNAMIC_ADDR, 16, &flipping_reader, MAP2_ADDR,
+              tls_objects, 2, &tls_count) == KZT_PUBLIC_LOADER_BUSY);
+    CHECK(flip_ctx.flipped == 1);
+
+    write_debug(&fixture, KZT_LOADER_DEBUG_DELETE, MAP1_ADDR);
+    CHECK(kzt_public_loader_snapshot_tls(
+              &observer, DYNAMIC_ADDR, 16, &reader, MAP1_ADDR,
+              tls_objects, 2, &tls_count) == KZT_PUBLIC_LOADER_BUSY);
+
+    write_debug(&fixture, KZT_LOADER_DEBUG_CONSISTENT, MAP1_ADDR);
     fixture.reject_reads = 1;
     CHECK(kzt_public_loader_snapshot_tls(
               &observer, DYNAMIC_ADDR, 16, &reader, MAP1_ADDR,

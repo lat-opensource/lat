@@ -315,4 +315,42 @@ static inline int kzt_guest_tls_preinitialize_static(
 
 #endif
 
+typedef enum kzt_guest_tls_callback_decision {
+    KZT_GUEST_TLS_CALLBACK_CONTINUE = 0,
+    KZT_GUEST_TLS_CALLBACK_RETRY_ONCE,
+    KZT_GUEST_TLS_CALLBACK_FATAL,
+} kzt_guest_tls_callback_decision_t;
+
+/*
+ * Decide how kzt_dynamic_library_change_callback() handles a local Guest TLS
+ * refresh before dynamic-library constructors run.  A transient BUSY without
+ * any deferred pre-RELRO static TLS confirmation remains non-fatal (for
+ * example when RT_CONSISTENT precedes relocations on older glibc, or during
+ * concurrent loader activity).  Once pre-RELRO preparation deferred static
+ * TLS confirmation, constructors may proceed only after a local refresh
+ * succeeds and clears the owning thread's pending flag.
+ */
+static inline kzt_guest_tls_callback_decision_t
+kzt_guest_tls_callback_refresh_decision(
+    int tls_result,
+    int pending_before_refresh,
+    int pending_after_refresh,
+    int retried)
+{
+    if (tls_result == 0) {
+        return pending_after_refresh
+                   ? KZT_GUEST_TLS_CALLBACK_FATAL
+                   : KZT_GUEST_TLS_CALLBACK_CONTINUE;
+    }
+    if (tls_result == KZT_GUEST_TLS_REFRESH_BUSY) {
+        if (!pending_before_refresh && !pending_after_refresh) {
+            return KZT_GUEST_TLS_CALLBACK_CONTINUE;
+        }
+        return retried
+                   ? KZT_GUEST_TLS_CALLBACK_FATAL
+                   : KZT_GUEST_TLS_CALLBACK_RETRY_ONCE;
+    }
+    return KZT_GUEST_TLS_CALLBACK_FATAL;
+}
+
 #endif

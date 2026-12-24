@@ -354,6 +354,21 @@ test(
   suite: 'lat-pr-fast',
 )
 
+test_kzt_guest_tls_preinit_policy = executable(
+  'test-kzt-guest-tls-preinit-policy',
+  files('kzt/test_kzt_guest_tls_preinit_policy.c'),
+  include_directories: include_directories(
+    '../../target/i386/latx/include',
+  ),
+  build_by_default: false,
+)
+
+test(
+  'test-kzt-guest-tls-preinit-policy',
+  test_kzt_guest_tls_preinit_policy,
+  suite: 'lat-pr-fast',
+)
+
 test_kzt_relocation_transaction = executable(
   'test-kzt-relocation-transaction',
   files(
