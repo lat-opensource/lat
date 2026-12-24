@@ -17,6 +17,8 @@ if "kzt_guest_tls_rseq_mark_unregistered(" not in guest_tls:
 if "kzt_guest_tls_mark_rseq_unregistered(aligned_static, child_tp" \
         not in guest_tls:
     fail("Guest TLS construction must mark the new thread's rseq area")
+if "guest_rseq_offset_resolved = 0" not in guest_tls:
+    fail("Guest rseq lookup cache must reset with loader tracking")
 
 if "case TARGET_NR_rseq:" not in syscall:
     fail("rseq must be handled explicitly in the syscall switch")

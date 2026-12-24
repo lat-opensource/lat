@@ -10,14 +10,37 @@
 #define CHECK(condition)                                                     \
     do {                                                                     \
         if (!(condition)) {                                                  \
-            fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__,       \
+            fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__,           \
                     __LINE__, #condition);                                   \
             exit(1);                                                         \
         }                                                                    \
     } while (0)
 
-#define BLOCK_BYTES 512
+#define BLOCK_BYTES 4096
+#define TLS_BELOW_BYTES 1024
+#define TCB_BYTES (BLOCK_BYTES - TLS_BELOW_BYTES)
+#define TEST_TCBHEAD_SIZE 80
+#define TEST_TID_OFFSET 720
+#define TEST_ROBUST_PREV_OFFSET 728
+#define TEST_ROBUST_HEAD_OFFSET 736
+#define TEST_ROBUST_HEAD_SIZE 24
 #define SENTINEL UINT8_C(0xa5)
+
+static kzt_guest_tls_rseq_layout_t make_layout(uint8_t *block)
+{
+    uintptr_t start = (uintptr_t)block;
+
+    return (kzt_guest_tls_rseq_layout_t) {
+        .static_start = start,
+        .thread_pointer = start + TLS_BELOW_BYTES,
+        .static_size = BLOCK_BYTES,
+        .tcbhead_size = TEST_TCBHEAD_SIZE,
+        .tid_offset = TEST_TID_OFFSET,
+        .robust_prev_offset = TEST_ROBUST_PREV_OFFSET,
+        .robust_head_offset = TEST_ROBUST_HEAD_OFFSET,
+        .robust_head_size = TEST_ROBUST_HEAD_SIZE,
+    };
+}
 
 static void check_block_untouched(const uint8_t *block)
 {
@@ -38,132 +61,171 @@ static void check_only_cpu_id_written(const uint8_t *block,
     CHECK(memcmp(block, expected, sizeof(expected)) == 0);
 }
 
-static void expect_rejected(uint8_t *block, uintptr_t static_start,
-                            uintptr_t thread_pointer, size_t static_size,
+static void expect_rejected(uint8_t *block,
+                            const kzt_guest_tls_rseq_layout_t *layout,
                             intptr_t rseq_offset)
 {
     memset(block, SENTINEL, BLOCK_BYTES);
-    CHECK(kzt_guest_tls_rseq_mark_unregistered(
-        static_start, thread_pointer, static_size, rseq_offset) == -1);
+    CHECK(kzt_guest_tls_rseq_mark_unregistered(layout, rseq_offset) == -1);
     check_block_untouched(block);
 }
 
-static void test_valid_layout_marks_only_cpu_id(void)
+static void test_valid_negative_layout_marks_only_cpu_id(void)
 {
     static uint8_t block[BLOCK_BYTES] __attribute__((aligned(64)));
-    uintptr_t start = (uintptr_t)block;
-    uintptr_t thread_pointer = start + BLOCK_BYTES;
+    kzt_guest_tls_rseq_layout_t layout = make_layout(block);
+
+    memset(block, SENTINEL, sizeof(block));
+    CHECK(kzt_guest_tls_rseq_mark_unregistered(&layout, -160) == 0);
+    check_only_cpu_id_written(
+        block, TLS_BELOW_BYTES - 160 + KZT_GUEST_RSEQ_CPU_ID_OFFSET);
+}
+
+static void test_minimum_negative_area_is_accepted(void)
+{
+    static uint8_t block[BLOCK_BYTES] __attribute__((aligned(64)));
+    kzt_guest_tls_rseq_layout_t layout = make_layout(block);
 
     memset(block, SENTINEL, sizeof(block));
     CHECK(kzt_guest_tls_rseq_mark_unregistered(
-        start, thread_pointer, BLOCK_BYTES, -160) == 0);
+        &layout, -(intptr_t)KZT_GUEST_RSEQ_MIN_SIZE) == 0);
     check_only_cpu_id_written(
-        block, BLOCK_BYTES - 160 + sizeof(uint32_t));
+        block,
+        TLS_BELOW_BYTES - KZT_GUEST_RSEQ_MIN_SIZE +
+            KZT_GUEST_RSEQ_CPU_ID_OFFSET);
 }
 
-static void test_minimum_fitting_area_is_accepted(void)
+static void test_valid_positive_layout_marks_only_cpu_id(void)
 {
     static uint8_t block[BLOCK_BYTES] __attribute__((aligned(64)));
-    uintptr_t start = (uintptr_t)block;
-    uintptr_t thread_pointer = start + BLOCK_BYTES;
+    kzt_guest_tls_rseq_layout_t layout = make_layout(block);
 
     memset(block, SENTINEL, sizeof(block));
-    CHECK(kzt_guest_tls_rseq_mark_unregistered(
-        start, thread_pointer, BLOCK_BYTES,
-        -(intptr_t)KZT_GUEST_RSEQ_CPU_ID_OFFSET) == 0);
+    CHECK(kzt_guest_tls_rseq_mark_unregistered(&layout, 2464) == 0);
     check_only_cpu_id_written(
-        block, BLOCK_BYTES - KZT_GUEST_RSEQ_CPU_ID_OFFSET +
-                   sizeof(uint32_t));
+        block, TLS_BELOW_BYTES + 2464 + KZT_GUEST_RSEQ_CPU_ID_OFFSET);
+
+    /* Highest aligned positive slot within TCB: TCB_BYTES - 32. */
+    memset(block, SENTINEL, sizeof(block));
+    CHECK(kzt_guest_tls_rseq_mark_unregistered(
+        &layout, (intptr_t)(TCB_BYTES - KZT_GUEST_RSEQ_MIN_SIZE)) == 0);
+    check_only_cpu_id_written(
+        block,
+        TLS_BELOW_BYTES + TCB_BYTES - KZT_GUEST_RSEQ_MIN_SIZE +
+            KZT_GUEST_RSEQ_CPU_ID_OFFSET);
 }
 
-static void test_rejects_non_negative_offset(void)
+static void test_rejects_zero_and_tcbhead_overlap(void)
 {
     static uint8_t block[BLOCK_BYTES] __attribute__((aligned(64)));
-    uintptr_t start = (uintptr_t)block;
-    uintptr_t thread_pointer = start + BLOCK_BYTES;
+    kzt_guest_tls_rseq_layout_t layout = make_layout(block);
 
-    expect_rejected(block, start, thread_pointer, BLOCK_BYTES, 0);
-    expect_rejected(block, start, thread_pointer, BLOCK_BYTES, 64);
+    expect_rejected(block, &layout, 0);
+    expect_rejected(block, &layout, 32);
+    expect_rejected(block, &layout, 64);
 }
 
-static void test_rejects_short_offset(void)
+static void test_rejects_known_tcb_field_overlaps(void)
 {
     static uint8_t block[BLOCK_BYTES] __attribute__((aligned(64)));
-    uintptr_t start = (uintptr_t)block;
-    uintptr_t thread_pointer = start + BLOCK_BYTES;
+    kzt_guest_tls_rseq_layout_t layout = make_layout(block);
 
-    expect_rejected(block, start, thread_pointer, BLOCK_BYTES, -4);
+    /* 704..736 overlaps tid (720..724) and robust_prev (728..736). */
+    expect_rejected(block, &layout, 704);
+    /* 736..768 overlaps robust_head (736..760). */
+    expect_rejected(block, &layout, 736);
+    /* 768..800 is clear of robust_head (736..760) and 32-byte aligned. */
+    memset(block, SENTINEL, sizeof(block));
+    CHECK(kzt_guest_tls_rseq_mark_unregistered(&layout, 768) == 0);
+    check_only_cpu_id_written(
+        block, TLS_BELOW_BYTES + 768 + KZT_GUEST_RSEQ_CPU_ID_OFFSET);
 }
 
-static void test_rejects_misaligned_offset(void)
+static void test_rejects_short_and_misaligned_offsets(void)
 {
     static uint8_t block[BLOCK_BYTES] __attribute__((aligned(64)));
-    uintptr_t start = (uintptr_t)block;
-    uintptr_t thread_pointer = start + BLOCK_BYTES;
+    kzt_guest_tls_rseq_layout_t layout = make_layout(block);
 
-    expect_rejected(block, start, thread_pointer, BLOCK_BYTES, -9);
+    expect_rejected(block, &layout, -4);
+    expect_rejected(block, &layout, -8);
+    expect_rejected(block, &layout, -16);
+    expect_rejected(block, &layout, -36);
+    expect_rejected(block, &layout, -48);
+    expect_rejected(block, &layout, 96 + 4);
+    expect_rejected(block, &layout, 96 + 16);
 }
 
-static void test_rejects_intptr_min_offset(void)
+static void test_rejects_extreme_offsets(void)
 {
     static uint8_t block[BLOCK_BYTES] __attribute__((aligned(64)));
-    uintptr_t start = (uintptr_t)block;
-    uintptr_t thread_pointer = start + BLOCK_BYTES;
+    kzt_guest_tls_rseq_layout_t layout = make_layout(block);
 
-    expect_rejected(block, start, thread_pointer, BLOCK_BYTES, INTPTR_MIN);
+    expect_rejected(block, &layout, INTPTR_MIN);
+    expect_rejected(block, &layout, INTPTR_MAX);
 }
 
-static void test_rejects_offset_outside_static_tls(void)
+static void test_rejects_offsets_outside_static_block(void)
 {
     static uint8_t block[BLOCK_BYTES] __attribute__((aligned(64)));
-    uintptr_t start = (uintptr_t)block;
-    uintptr_t thread_pointer = start + BLOCK_BYTES;
+    kzt_guest_tls_rseq_layout_t layout = make_layout(block);
 
-    expect_rejected(block, start, thread_pointer, BLOCK_BYTES,
-                    -(intptr_t)(BLOCK_BYTES + 8));
-    expect_rejected(block, start, thread_pointer, 64, -160);
+    expect_rejected(block, &layout, -(intptr_t)(TLS_BELOW_BYTES + 32));
+    expect_rejected(block, &layout, (intptr_t)TCB_BYTES);
+    expect_rejected(block, &layout, (intptr_t)(TCB_BYTES - 16));
+    expect_rejected(block, &layout, (intptr_t)(TCB_BYTES + 32));
 }
 
-static void test_rejects_area_below_static_start(void)
+static void test_rejects_inconsistent_bounds_and_null_inputs(void)
 {
     static uint8_t block[BLOCK_BYTES] __attribute__((aligned(64)));
-    uintptr_t thread_pointer = (uintptr_t)block + BLOCK_BYTES;
-    uintptr_t static_start = (uintptr_t)block + 100;
+    kzt_guest_tls_rseq_layout_t layout;
 
-    expect_rejected(block, static_start, thread_pointer, BLOCK_BYTES, -500);
-}
+    CHECK(kzt_guest_tls_rseq_mark_unregistered(NULL, -160) == -1);
 
-static void test_rejects_inconsistent_static_bounds(void)
-{
-    static uint8_t block[BLOCK_BYTES] __attribute__((aligned(64)));
-    uintptr_t start = (uintptr_t)block;
-    uintptr_t thread_pointer = start + BLOCK_BYTES;
+    layout = make_layout(block);
+    layout.thread_pointer = 0;
+    expect_rejected(block, &layout, -160);
 
-    expect_rejected(block, start + 256, start + 128, BLOCK_BYTES, -8);
-    expect_rejected(block, start, thread_pointer, BLOCK_BYTES / 2, -8);
-    expect_rejected(block, start, thread_pointer, 0, -8);
-    expect_rejected(block, start, thread_pointer, UINTPTR_MAX, -8);
-}
+    layout = make_layout(block);
+    layout.static_start = 0;
+    expect_rejected(block, &layout, -160);
 
-static void test_rejects_missing_thread_pointer(void)
-{
-    static uint8_t block[BLOCK_BYTES] __attribute__((aligned(64)));
+    layout = make_layout(block);
+    layout.thread_pointer = layout.static_start - 32;
+    expect_rejected(block, &layout, -32);
 
-    expect_rejected(block, 0x1000, 0, BLOCK_BYTES, -160);
+    layout = make_layout(block);
+    layout.static_size = TLS_BELOW_BYTES / 2;
+    expect_rejected(block, &layout, -32);
+
+    layout = make_layout(block);
+    layout.static_size = 0;
+    expect_rejected(block, &layout, -32);
+
+    layout = make_layout(block);
+    layout.static_size = UINTPTR_MAX;
+    expect_rejected(block, &layout, -32);
+
+    layout = make_layout(block);
+    layout.tcbhead_size = 0;
+    expect_rejected(block, &layout, 2464);
+
+    layout = make_layout(block);
+    layout.robust_head_size = 0;
+    expect_rejected(block, &layout, 2464);
 }
 
 int main(void)
 {
-    test_valid_layout_marks_only_cpu_id();
-    test_minimum_fitting_area_is_accepted();
-    test_rejects_non_negative_offset();
-    test_rejects_short_offset();
-    test_rejects_misaligned_offset();
-    test_rejects_intptr_min_offset();
-    test_rejects_offset_outside_static_tls();
-    test_rejects_area_below_static_start();
-    test_rejects_inconsistent_static_bounds();
-    test_rejects_missing_thread_pointer();
+    test_valid_negative_layout_marks_only_cpu_id();
+    test_minimum_negative_area_is_accepted();
+    test_valid_positive_layout_marks_only_cpu_id();
+    test_rejects_zero_and_tcbhead_overlap();
+    test_rejects_known_tcb_field_overlaps();
+    test_rejects_short_and_misaligned_offsets();
+    test_rejects_extreme_offsets();
+    test_rejects_offsets_outside_static_block();
+    test_rejects_inconsistent_bounds_and_null_inputs();
     puts("kzt Guest TLS rseq unregistered marking tests: PASS");
     return 0;
 }

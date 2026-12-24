@@ -94,6 +94,9 @@ static uintptr_t guest_get_tls_static_info;
 static uintptr_t guest_allocate_tls_init;
 static uintptr_t guest_free;
 static uintptr_t guest_dlinfo;
+static uintptr_t guest_rseq_offset_addr;
+static int guest_rseq_offset_resolved;
+static int guest_rseq_layout_warned;
 static GMutex kzt_guest_tls_states_lock;
 static GRecMutex kzt_guest_tls_refresh_lock;
 static gsize kzt_guest_tls_refresh_lock_initialized;
@@ -137,6 +140,9 @@ void kzt_guest_tls_loader_tracking_reset(void)
     kzt_guest_tls_loader_inventory_count = 0;
     qatomic_set(&kzt_guest_tls_loader_generation, 0);
     kzt_guest_tls_loader_inventory_initialized = 0;
+    guest_rseq_offset_addr = 0;
+    guest_rseq_offset_resolved = 0;
+    guest_rseq_layout_warned = 0;
 }
 
 void kzt_guest_tls_loader_event_begin(void)
@@ -1636,38 +1642,132 @@ static int kzt_guest_tls_propagate_inventory(
  * try to register again, and turns the unsupported syscall into a fatal
  * "rseq registration failed" abort.
  */
-static void kzt_guest_tls_mark_rseq_unregistered(uintptr_t static_start,
-                                                 uintptr_t thread_pointer,
-                                                 size_t static_size)
+static void kzt_guest_tls_mark_rseq_unregistered(
+    uintptr_t static_start,
+    uintptr_t thread_pointer,
+    size_t static_size,
+    const kzt_guest_parent_tls_snapshot_t *parent_snapshot)
 {
-    static uintptr_t rseq_offset_addr;
+    kzt_guest_tls_rseq_layout_t layout;
     intptr_t rseq_offset;
+    void *locked;
 
-    if (!thread_pointer) {
+    if (!thread_pointer || !parent_snapshot ||
+        guest_rseq_offset_resolved < 0) {
         return;
     }
-    if (!rseq_offset_addr) {
-        rseq_offset_addr = kzt_resolve_guest_symbol("__rseq_offset");
-        if (!rseq_offset_addr) {
-            rseq_offset_addr = kzt_resolve_guest_object_symbol(
+    if (guest_rseq_offset_resolved == 0) {
+        static const char *const libc_names[2] = { "__rseq_offset", "free" };
+        static const char *const ld_names[2] = {
+            "__rseq_offset", "_dl_get_tls_static_info"
+        };
+        void *libc_addrs[2] = { NULL, NULL };
+        void *ld_addrs[2] = { NULL, NULL };
+        uintptr_t resolved = 0;
+
+        (void)kzt_resolve_guest_symbols("libc.so.6", libc_names,
+                                        libc_addrs, 2);
+        resolved = (uintptr_t)libc_addrs[0];
+        if (!resolved) {
+            (void)kzt_resolve_guest_symbols("ld-linux-x86-64.so.2",
+                                            ld_names, ld_addrs, 2);
+            resolved = (uintptr_t)ld_addrs[0];
+        }
+        if (!resolved) {
+            resolved = kzt_resolve_guest_object_symbol(
+                "libc.so.6", "__rseq_offset");
+        }
+        if (!resolved) {
+            resolved = kzt_resolve_guest_object_symbol(
                 "ld-linux-x86-64.so.2", "__rseq_offset");
         }
+        if (!resolved) {
+            resolved = kzt_find_guest_libc_symbol("__rseq_offset");
+        }
+        if (resolved) {
+            guest_rseq_offset_addr = resolved;
+            guest_rseq_offset_resolved = 1;
+        } else {
+            /*
+             * Commit negative cache only when single consistent snapshots
+             * proved both libc.so.6 and ld-linux-x86-64.so.2 were readable
+             * without exporting __rseq_offset, preventing a concurrent BUSY
+             * from poisoning the cache.
+             */
+            if (libc_addrs[1] != NULL && ld_addrs[1] != NULL) {
+                guest_rseq_offset_resolved = -1;
+                printf_log(LOG_DEBUG,
+                           "KZT Guest TLS did not find Guest __rseq_offset; "
+                           "skipping per-thread rseq marking\n");
+            }
+            return;
+        }
     }
-    if (!rseq_offset_addr) {
-        fprintf(stderr,
-                "KZT Guest TLS could not resolve Guest __rseq_offset; "
-                "new thread rseq state was not marked unregistered\n");
+    locked = lock_user(VERIFY_READ, (abi_ulong)guest_rseq_offset_addr,
+                       sizeof(rseq_offset), 1);
+    if (!locked) {
+        if (!guest_rseq_layout_warned) {
+            guest_rseq_layout_warned = 1;
+            printf_log(LOG_INFO,
+                       "KZT Guest TLS could not read Guest __rseq_offset at %#"
+                       PRIxPTR "\n",
+                       guest_rseq_offset_addr);
+        }
         return;
     }
-    rseq_offset = *(const intptr_t *)rseq_offset_addr;
-    if (kzt_guest_tls_rseq_mark_unregistered(
-        static_start, thread_pointer, static_size,
-        rseq_offset) != 0) {
-        fprintf(stderr,
-                "KZT Guest TLS rejected Guest rseq layout for new thread: "
-                "offset=%" PRIdPTR " static_start=%#" PRIxPTR
-                " thread_pointer=%#" PRIxPTR " static_size=%zu\n",
-                rseq_offset, static_start, thread_pointer, static_size);
+    memcpy(&rseq_offset, locked, sizeof(rseq_offset));
+    unlock_user(locked, (abi_ulong)guest_rseq_offset_addr, 0);
+
+    if (rseq_offset > 0) {
+        uintptr_t offset = (uintptr_t)rseq_offset;
+        uint32_t parent_cpu_id = 0;
+
+        if (offset > parent_snapshot->tcb_bytes_size ||
+            parent_snapshot->tcb_bytes_size - offset <
+                KZT_GUEST_RSEQ_MIN_SIZE) {
+            if (!guest_rseq_layout_warned) {
+                guest_rseq_layout_warned = 1;
+                printf_log(LOG_INFO,
+                           "KZT Guest TLS skipped positive Guest rseq offset "
+                           "%" PRIdPTR " outside parent TCB snapshot\n",
+                           rseq_offset);
+            }
+            return;
+        }
+        memcpy(&parent_cpu_id,
+               parent_snapshot->tcb_bytes + offset +
+                   KZT_GUEST_RSEQ_CPU_ID_OFFSET,
+               sizeof(parent_cpu_id));
+        if (parent_cpu_id != KZT_GUEST_RSEQ_CPU_ID_REGISTRATION_FAILED) {
+            if (!guest_rseq_layout_warned) {
+                guest_rseq_layout_warned = 1;
+                printf_log(LOG_INFO,
+                           "KZT Guest TLS skipped positive Guest rseq offset "
+                           "%" PRIdPTR ": parent cpu_id=%#" PRIx32 "\n",
+                           rseq_offset, parent_cpu_id);
+            }
+            return;
+        }
+    }
+
+    layout = (kzt_guest_tls_rseq_layout_t) {
+        .static_start = static_start,
+        .thread_pointer = thread_pointer,
+        .static_size = static_size,
+        .tcbhead_size = sizeof(kzt_x86_64_tcbhead_t),
+        .tid_offset = parent_snapshot->tid_offset,
+        .robust_prev_offset = parent_snapshot->robust_prev_offset,
+        .robust_head_offset = parent_snapshot->robust_head_offset,
+        .robust_head_size = sizeof(struct robust_list_head),
+    };
+    if (kzt_guest_tls_rseq_mark_unregistered(&layout, rseq_offset) != 0 &&
+        !guest_rseq_layout_warned) {
+        guest_rseq_layout_warned = 1;
+        printf_log(LOG_INFO,
+                   "KZT Guest TLS rejected Guest rseq layout for new thread: "
+                   "offset=%" PRIdPTR " static_start=%#" PRIxPTR
+                   " thread_pointer=%#" PRIxPTR " static_size=%zu\n",
+                   rseq_offset, static_start, thread_pointer, static_size);
     }
 }
 
@@ -1842,7 +1942,7 @@ static int kzt_guest_tls_clone_static(CPUX86State *parent,
     }
     state->inventory_generation = qatomic_read(&kzt_guest_tls_inventory_generation);
     kzt_guest_tls_mark_rseq_unregistered(aligned_static, child_tp,
-                                         static_size);
+                                         static_size, parent_snapshot);
     state->refreshing = 0;
     return 0;
 
