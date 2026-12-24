@@ -102,6 +102,20 @@ static u8 xlat_default(u64 base, u8 idx)
     return al;
 }
 
+static int check_xlat_preserves_regs(u64 base, u8 idx, u8 expected)
+{
+#ifdef __x86_64__
+    u64 hi = 0x1122334455667700UL;
+#else
+    u64 hi = 0x12345600UL;
+#endif
+    u64 ax = hi | idx;
+    u64 bx = base;
+
+    __asm__ volatile("xlatb" : "+a"(ax), "+b"(bx) : : "memory");
+    return ax != (hi | expected) || bx != base;
+}
+
 static u8 xlat_ds(u64 base, u8 idx)
 {
     u8 al = idx;
@@ -225,12 +239,19 @@ static int check_addr32_wrap(void)
     return 1;
 }
 
+static void fail_exit(int code)
+{
+    syscall1(SYS_EXIT, code);
+    for (;;) {
+        __asm__ volatile("pause");
+    }
+}
+
 void _start(void)
 {
     u64 pa = (u64)(unsigned long)buf.a;
     u64 pb = (u64)(unsigned long)buf.b;
     u64 delta = pb - pa;
-    int fail = 0;
     int i;
 
     for (i = 0; i < 256; i++) {
@@ -239,45 +260,94 @@ void _start(void)
     }
 
     for (i = 0; i < 256; i += 0x3f) {
-        fail |= xlat_default(pa, (u8)i) != buf.a[i] ? 1 : 0;
-        fail |= xlat_ds(pa, (u8)i) != buf.a[i] ? 2 : 0;
+        if (xlat_default(pa, (u8)i) != buf.a[i]) {
+            fail_exit(2);
+        }
+        if (xlat_ds(pa, (u8)i) != buf.a[i]) {
+            fail_exit(3);
+        }
+    }
+    if (check_xlat_preserves_regs(pa, 0x3f, buf.a[0x3f])) {
+        fail_exit(4);
     }
 
 #ifdef __x86_64__
-    fail |= set_seg_base(ARCH_SET_FS, (long)delta) ? 4 : 0;
-    fail |= set_seg_base(ARCH_SET_GS, (long)delta) ? 8 : 0;
-
-    for (i = 0; i < 256; i += 0x3f) {
-        fail |= xlat_fs(pa, (u8)i) != buf.b[i] ? 0x10 : 0;
-        fail |= xlat_gs(pa, (u8)i) != buf.b[i] ? 0x20 : 0;
-        fail |= xlat_addr32(0x100000000ULL + pa, (u8)i) != buf.a[i] ?
-                0x40 : 0;
-        fail |= xlat_fs_addr32(0x100000000ULL + pa, (u8)i) != buf.b[i] ?
-                0x80 : 0;
+    if (set_seg_base(ARCH_SET_FS, (long)delta)) {
+        fail_exit(5);
     }
-#else
-    fail |= set_fs_base((u32)delta) ? 4 : 0;
-    fail |= xlat_nonflat_ds(pa, 1) != buf.b[1] ? 8 : 0;
+    if (set_seg_base(ARCH_SET_GS, (long)delta)) {
+        fail_exit(6);
+    }
 
     for (i = 0; i < 256; i += 0x3f) {
-        fail |= xlat_fs(pa, (u8)i) != buf.b[i] ? 0x10 : 0;
+        if (xlat_fs(pa, (u8)i) != buf.b[i]) {
+            fail_exit(7);
+        }
+        if (xlat_gs(pa, (u8)i) != buf.b[i]) {
+            fail_exit(8);
+        }
+        if (xlat_addr32(0x100000000ULL + pa, (u8)i) != buf.a[i]) {
+            fail_exit(9);
+        }
+        if (xlat_fs_addr32(0x100000000ULL + pa, (u8)i) != buf.b[i]) {
+            fail_exit(10);
+        }
     }
 
     /*
-     * BX + AL wraps at 64K before the FS base is added.  wide[0x10000]
-     * holds a different byte so a missing wrap reads the wrong value.
+     * In 64-bit mode with addr32, (EBX + AL) wraps at 32 bits before
+     * adding the full 64-bit FS base.
+     */
+    if (set_seg_base(ARCH_SET_FS, (long)pb)) {
+        fail_exit(11);
+    }
+    if (xlat_fs_addr32(0x1ffffffffULL, 1) != buf.b[0]) {
+        fail_exit(12);
+    }
+#else
+    if (set_fs_base((u32)delta)) {
+        fail_exit(5);
+    }
+    if (xlat_nonflat_ds(pa, 1) != buf.b[1]) {
+        fail_exit(6);
+    }
+
+    for (i = 0; i < 256; i += 0x3f) {
+        if (xlat_fs(pa, (u8)i) != buf.b[i]) {
+            fail_exit(7);
+        }
+    }
+
+    /*
+     * In 32-bit mode, adding the segment base to a negative 32-bit offset
+     * must wrap the linear address modulo 2^32.
+     */
+    if (set_fs_base((u32)pb)) {
+        fail_exit(8);
+    }
+    if (xlat_nonflat_ds((u32)(pa - pb), 1) != buf.a[1]) {
+        fail_exit(9);
+    }
+    for (i = 0; i < 256; i += 0x3f) {
+        if (xlat_fs((u32)(pa - pb), (u8)i) != buf.a[i]) {
+            fail_exit(10);
+        }
+    }
+
+    /*
+     * BX + AL wraps at 64K before the FS base is added, and upper bits of
+     * EBX are ignored.  wide[0x10000] holds a different byte so a missing
+     * wrap reads the wrong value.
      */
     wide[0] = 0x42;
     wide[0x10000] = 0x99;
-    fail |= set_fs_base((u32)(unsigned long)wide) ? 0x20 : 0;
-    fail |= xlat_fs_addr16(0xffff, 1) != wide[0] ? 0x20 : 0;
+    if (set_fs_base((u32)(unsigned long)wide)) {
+        fail_exit(11);
+    }
+    if (xlat_fs_addr16(0x1ffff, 1) != wide[0]) {
+        fail_exit(12);
+    }
 #endif
 
-    if (!fail) {
-        fail = check_addr32_wrap();
-    }
-    syscall1(SYS_EXIT, fail);
-    for (;;) {
-        __asm__ volatile("pause");
-    }
+    fail_exit(check_addr32_wrap());
 }
