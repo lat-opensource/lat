@@ -55,21 +55,19 @@ callback = function_body(
     myalign, "static void kzt_dynamic_library_change_callback(")
 refresh = find(callback, "kzt_guest_tls_refresh_local(env)",
                "dynamic-library callback must refresh local Guest TLS")
-pending = find(callback,
-               "kzt_guest_tls_static_confirmation_pending(env)",
-               "constructor-time refresh must track deferred static TLS")
+decision = find(callback[refresh:],
+                "kzt_guest_tls_callback_refresh_decision(",
+                "constructor-time refresh must route through policy decision") + refresh
 fatal = find(callback[refresh:], "_exit(EXIT_FAILURE)",
              "unconfirmed static TLS must fail before constructors") + refresh
-if "tls_result == 0" not in callback[refresh:pending]:
-    fail("constructor-time refresh must require a successful local refresh")
-if pending > fatal:
-    fail("constructor-time refresh must confirm pending state before return")
-retry = " ".join(callback[refresh:pending].split())
-if "if (tls_result == KZT_GUEST_TLS_REFRESH_BUSY) { " \
-        "tls_result = kzt_guest_tls_refresh_local(env); }" not in retry:
-    fail("only a busy local refresh should be retried before confirmation")
-if retry.count("kzt_guest_tls_refresh_local(env)") != 2 or "return" in retry:
-    fail("retry once and require confirmation before constructors")
+if decision > fatal:
+    fail("constructor-time refresh policy must run before fatal exit")
+if "KZT_GUEST_TLS_CALLBACK_RETRY_ONCE" not in callback[refresh:fatal]:
+    fail("deferred static TLS must support a bounded single retry on BUSY")
+if "KZT_GUEST_TLS_CALLBACK_CONTINUE" not in callback[refresh:fatal]:
+    fail("constructor-time refresh must allow verified continue outcomes")
+if callback.count("kzt_guest_tls_refresh_local(env)") != 2:
+    fail("constructor-time refresh must retry at most once")
 if "g_usleep" in callback or "while (" in callback or "for (" in callback:
     fail("constructor-time confirmation must not spin under the loader lock")
 
@@ -78,9 +76,27 @@ preinit = function_body(
     tls, "int kzt_guest_tls_preinitialize_static(")
 if "static_confirmation_pending, 1" not in preinit:
     fail("deferred static TLS must be recorded on the owning thread")
-refresh = function_body(
+if "g_rec_mutex_trylock(&state->execution_lock)" not in preinit:
+    fail("pre-RELRO preparation under mmap_lock must use trylock on execution_lock")
+
+propagate = function_body(
+    tls, "static int kzt_guest_tls_propagate_inventory(")
+if "static_confirmation_pending" in propagate:
+    fail("cross-thread propagation must not clear the owning thread's pending confirmation")
+
+reuse = function_body(
+    tls, "static int kzt_guest_tls_can_reuse_snapshot(")
+if "static_confirmation_pending" not in reuse:
+    fail("pending static TLS confirmation must disable snapshot reuse")
+
+after_fork = function_body(
+    tls, "void kzt_guest_tls_after_fork_child(")
+if "static_confirmation_pending, 0" not in after_fork:
+    fail("fork child reset must clear stale static TLS confirmation state")
+
+refresh_fn = function_body(
     tls, "static int kzt_guest_tls_refresh_internal(")
-if refresh.count("static_confirmation_pending, 0") < 2:
+if refresh_fn.count("static_confirmation_pending, 0") < 2:
     fail("a complete local refresh must clear the deferred confirmation")
 
 print("kzt Guest TLS preinit deferral checks: PASS")

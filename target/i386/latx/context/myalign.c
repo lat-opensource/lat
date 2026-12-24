@@ -3951,8 +3951,12 @@ static void finiReFlesh(elfheader_t* exech)
 static void kzt_dynamic_library_change_callback(CPUX86State *env)
 {
     kzt_public_loader_result_t result;
+    int pending_static = 0;
 
     kzt_guest_tls_loader_event_begin();
+    if (latx_kzt_guest_tls_enabled()) {
+        pending_static = kzt_guest_tls_static_confirmation_pending(env);
+    }
     mmap_lock();
     result = kzt_public_loader_observer_refresh(
         &kzt_public_loader_observer, &kzt_public_loader_reader,
@@ -3961,6 +3965,16 @@ static void kzt_dynamic_library_change_callback(CPUX86State *env)
         kzt_request_header_cleanup(env);
     }
     mmap_unlock();
+    if (result == KZT_PUBLIC_LOADER_BUSY && pending_static) {
+        mmap_lock();
+        result = kzt_public_loader_observer_refresh(
+            &kzt_public_loader_observer, &kzt_public_loader_reader,
+            kzt_try_bind_observed_object, NULL);
+        if (result == KZT_PUBLIC_LOADER_OK) {
+            kzt_request_header_cleanup(env);
+        }
+        mmap_unlock();
+    }
     if (result != KZT_PUBLIC_LOADER_OK &&
         result != KZT_PUBLIC_LOADER_BUSY &&
         result != KZT_PUBLIC_LOADER_LIMIT) {
@@ -3979,6 +3993,8 @@ static void kzt_dynamic_library_change_callback(CPUX86State *env)
         (result == KZT_PUBLIC_LOADER_OK ||
          result == KZT_PUBLIC_LOADER_LIMIT)) {
         int event_result = kzt_guest_tls_loader_event_observe();
+        int tls_result;
+        kzt_guest_tls_callback_decision_t decision;
 
         if (event_result < 0) {
             fprintf(stderr,
@@ -3986,18 +4002,24 @@ static void kzt_dynamic_library_change_callback(CPUX86State *env)
                     "refusing to continue\n");
             _exit(EXIT_FAILURE);
         }
-        int tls_result = kzt_guest_tls_refresh_local(env);
+        tls_result = kzt_guest_tls_refresh_local(env);
+        decision = kzt_guest_tls_callback_refresh_decision(
+            tls_result, pending_static,
+            kzt_guest_tls_static_confirmation_pending(env), 0);
 
         /*
-         * BUSY ends collection before any TLS image is changed. Take one
-         * fresh snapshot after the local refresh has released its locks.
-         * Never wait for loader progress in this callback.
+         * BUSY ends collection before any TLS image is changed. When a
+         * pre-RELRO lookup deferred static TLS confirmation, take one fresh
+         * snapshot after the local refresh has released its locks.  Never
+         * wait for loader progress in this callback.
          */
-        if (tls_result == KZT_GUEST_TLS_REFRESH_BUSY) {
+        if (decision == KZT_GUEST_TLS_CALLBACK_RETRY_ONCE) {
             tls_result = kzt_guest_tls_refresh_local(env);
+            decision = kzt_guest_tls_callback_refresh_decision(
+                tls_result, pending_static,
+                kzt_guest_tls_static_confirmation_pending(env), 1);
         }
-        if (tls_result == 0 &&
-            !kzt_guest_tls_static_confirmation_pending(env)) {
+        if (decision == KZT_GUEST_TLS_CALLBACK_CONTINUE) {
             return;
         }
         fprintf(stderr,

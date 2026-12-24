@@ -2373,9 +2373,6 @@ static kzt_public_loader_result_t kzt_public_loader_collect_tls_live(
         previous = current;
         current = (uintptr_t)map.next;
     }
-    if (!filter_seen) {
-        return KZT_PUBLIC_LOADER_NOT_FOUND;
-    }
     if (kzt_public_loader_read(reader, observer->r_debug_addr,
                                &final_debug, sizeof(final_debug)) != 0) {
         return KZT_PUBLIC_LOADER_READ_ERROR;
@@ -2386,6 +2383,9 @@ static kzt_public_loader_result_t kzt_public_loader_collect_tls_live(
     if (final_debug.version != debug.version ||
         final_debug.map != debug.map || final_debug.brk != debug.brk) {
         return KZT_PUBLIC_LOADER_INVALID_STATE;
+    }
+    if (!filter_seen) {
+        return KZT_PUBLIC_LOADER_NOT_FOUND;
     }
     return KZT_PUBLIC_LOADER_OK;
 }

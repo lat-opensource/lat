@@ -59,7 +59,7 @@ typedef struct kzt_guest_tls_state {
     intptr_t robust_futex_offset;
     int refreshing;
     /* A filtered pre-RELRO lookup could not confirm its target object. */
-    int static_confirmation_pending;
+    gint static_confirmation_pending;
     struct kzt_guest_tls_state *next;
 } kzt_guest_tls_state_t;
 
@@ -180,16 +180,25 @@ static void kzt_guest_tls_publish_stable_epoch(void)
 }
 
 static int kzt_guest_tls_can_reuse_snapshot(
-    const kzt_guest_tls_state_t *state)
+    kzt_guest_tls_state_t *state)
 {
-    uint32_t sequence_before = (uint32_t)g_atomic_int_get(
+    uint32_t sequence_before;
+    uintptr_t pending_generation;
+    uintptr_t process_generation;
+    int loader_consistent;
+    uint32_t sequence_after;
+
+    if (g_atomic_int_get(&state->static_confirmation_pending) != 0) {
+        return 0;
+    }
+    sequence_before = (uint32_t)g_atomic_int_get(
         &kzt_guest_tls_loader_sequence);
-    uintptr_t pending_generation = qatomic_read(
+    pending_generation = qatomic_read(
         &kzt_guest_tls_pending_propagation_generation);
-    uintptr_t process_generation = qatomic_read(
+    process_generation = qatomic_read(
         &kzt_guest_tls_inventory_generation);
-    int loader_consistent = kzt_guest_loader_state_is_consistent();
-    uint32_t sequence_after = (uint32_t)g_atomic_int_get(
+    loader_consistent = kzt_guest_loader_state_is_consistent();
+    sequence_after = (uint32_t)g_atomic_int_get(
         &kzt_guest_tls_loader_sequence);
 
     return state->dtv && kzt_guest_tls_epoch_can_reuse(
@@ -409,6 +418,7 @@ void kzt_guest_tls_after_fork_child(CPUX86State *env)
         current->next = NULL;
         g_atomic_int_set(&current->propagation_refs, 0);
         g_atomic_int_set(&current->destroying, 0);
+        g_atomic_int_set(&current->static_confirmation_pending, 0);
         kzt_guest_tls_states = current;
         memcpy(kzt_guest_tls_process_inventory,
                current->tls_inventory,
@@ -1614,8 +1624,6 @@ static int kzt_guest_tls_propagate_inventory(
             target->dtv[0].value = MAX(target->dtv[0].value,
                                         loader_generation);
             target->inventory_generation = generation;
-            g_atomic_int_set(
-                &target->static_confirmation_pending, 0);
             kzt_guest_tls_remember_inventory(
                 target, tls_objects, tls_object_count);
         }
@@ -1839,13 +1847,16 @@ static int kzt_guest_tls_refresh_internal(CPUX86State *env,
     state = env->kzt_guest_tls_allocation;
     g_rec_mutex_lock(&state->execution_lock);
     if (state->refreshing) {
+        result = g_atomic_int_get(&state->static_confirmation_pending)
+                     ? KZT_GUEST_TLS_REFRESH_BUSY : 0;
         g_rec_mutex_unlock(&state->execution_lock);
-        return 0;
+        return result;
     }
     mmap_lock();
     g_mutex_lock(&kzt_guest_tls_states_lock);
     if (state->refreshing) {
-        result = 0;
+        result = g_atomic_int_get(&state->static_confirmation_pending)
+                     ? KZT_GUEST_TLS_REFRESH_BUSY : 0;
         goto unlock;
     }
     collect_result = kzt_collect_guest_tls_objects(
@@ -2051,7 +2062,21 @@ int kzt_guest_tls_preinitialize_static(CPUX86State *env,
         return 0;
     }
     state = env->kzt_guest_tls_allocation;
-    g_rec_mutex_lock(&state->execution_lock);
+    /*
+     * Pre-RELRO mprotect already holds mmap_lock().  Use trylock on
+     * execution_lock so this path never forms an AB-BA lock cycle against
+     * cross-thread propagation (which takes execution_lock then mmap_lock),
+     * and defer confirmation to the owning thread's post-loader refresh.
+     */
+    if (!g_rec_mutex_trylock(&state->execution_lock)) {
+        g_atomic_int_set(&state->static_confirmation_pending, 1);
+        return KZT_GUEST_TLS_REFRESH_BUSY;
+    }
+    if (state->refreshing) {
+        g_atomic_int_set(&state->static_confirmation_pending, 1);
+        g_rec_mutex_unlock(&state->execution_lock);
+        return KZT_GUEST_TLS_REFRESH_BUSY;
+    }
     mmap_lock();
     g_mutex_lock(&kzt_guest_tls_states_lock);
     result = kzt_collect_guest_tls_object(
