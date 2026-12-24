@@ -29,6 +29,7 @@ typedef unsigned int u32;
 
 #define RLIMIT_NOFILE 7
 #define AT_FDCWD (-100)
+#define O_RDONLY 0
 #define O_RDWR 2
 #define PR_SET_MM 35
 #define PR_SET_MM_EXE_FILE 13
@@ -107,11 +108,31 @@ static int check_exe_link(void)
         if (before[i] != after[i]) {
             return 32;
         }
+        after[i] = 0;
     }
     syscall1(NR_close, 0);
     if (syscall5(NR_readlink, (long)path, (long)after, sizeof(after),
                  0, 0) != len) {
         return 33;
+    }
+    for (i = 0; i < len; i++) {
+        if (before[i] != after[i]) {
+            return 34;
+        }
+    }
+    /*
+     * Under RLIMIT_NOFILE=3 with two low slots free, acquiring the identity
+     * descriptor for open("/proc/self/exe") must fall back below fd 3 instead
+     * of failing with EINVAL.
+     */
+    syscall1(NR_close, 1);
+    {
+        long exe_fd = syscall5(NR_openat, AT_FDCWD, (long)path, O_RDONLY, 0, 0);
+
+        if (exe_fd < 0) {
+            return 35;
+        }
+        syscall1(NR_close, exe_fd);
     }
     return 0;
 }
@@ -172,7 +193,7 @@ int test_main(unsigned long *stack)
     if (argc != 3 || !argv[1] || !argv[2]) {
         return 1;
     }
-    fd = syscall5(NR_openat, AT_FDCWD, (long)argv[2], O_RDWR, 0, 0);
+    fd = syscall5(NR_openat, AT_FDCWD, (long)argv[2], O_RDONLY, 0, 0);
     if (fd < 3) {
         return 2;
     }

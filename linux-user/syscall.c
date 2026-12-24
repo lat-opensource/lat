@@ -10775,7 +10775,7 @@ static abi_long guest_exe_identity_relocate(CPUArchState *env, int fd)
     mmap_lock();
     if (ts->info->prctl_mm_exe_fd == fd) {
         /* Keep translator-owned descriptors out of guest standard I/O. */
-        new_fd = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        new_fd = dup_exe_identity_fd(fd);
         if (new_fd < 0) {
             ret = get_errno(-1);
         } else {
@@ -12073,14 +12073,20 @@ static bool guest_exe_identity_acquire(CPUArchState *env, int *owned_fd)
 {
     TaskState *ts = env_cpu(env)->opaque;
     bool present;
+    int saved_errno = 0;
 
     mmap_lock();
     present = ts->info->prctl_mm_exe_fd >= 0;
     if (present) {
-        *owned_fd = fcntl(ts->info->prctl_mm_exe_fd, F_DUPFD_CLOEXEC,
-                          STDERR_FILENO + 1);
+        *owned_fd = dup_exe_identity_fd(ts->info->prctl_mm_exe_fd);
+        if (*owned_fd < 0) {
+            saved_errno = errno;
+        }
     }
     mmap_unlock();
+    if (present && *owned_fd < 0) {
+        errno = saved_errno;
+    }
     return present;
 }
 #endif
@@ -12114,10 +12120,16 @@ static const char *guest_self_exe_link_path(CPUArchState *env,
     mmap_lock();
     fd = ts->info->prctl_mm_exe_fd;
     if (fd >= 0) {
+        int saved_errno = 0;
+
         snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
         len = readlink(fd_path, buffer, size - 1);
+        if (len < 0) {
+            saved_errno = errno;
+        }
         mmap_unlock();
         if (len < 0) {
+            errno = saved_errno;
             return NULL;
         }
         buffer[len] = 0;
@@ -12145,8 +12157,11 @@ static bool guest_self_exe_exec_paths(CPUArchState *env, char *link_buffer,
         snprintf(open_buffer, open_size, "/proc/self/fd/%d", *owned_fd);
         len = readlink(open_buffer, link_buffer, link_size - 1);
         if (len < 0) {
+            int saved_errno = errno;
+
             close(*owned_fd);
             *owned_fd = -1;
+            errno = saved_errno;
             return false;
         }
         link_buffer[len] = 0;
@@ -14182,7 +14197,12 @@ static int do_openat(void *cpu_env, int dirfd, const char *pathname, int flags, 
         }
         ret = safe_openat(AT_FDCWD, exe_pathname, flags, mode);
         if (exe_fd >= 0) {
+            int saved_errno = errno;
+
             close(exe_fd);
+            if (ret < 0) {
+                errno = saved_errno;
+            }
         }
         return ret;
     }
@@ -14991,7 +15011,7 @@ static abi_long guest_prctl_prepare_exe_file(unsigned int fd,
         return get_errno(-1);
     }
 
-    saved_fd = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    saved_fd = dup_exe_identity_fd(fd);
     if (saved_fd < 0) {
         return get_errno(-1);
     }

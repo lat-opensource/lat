@@ -4,6 +4,7 @@ set -eu
 emulator=$1
 source_file=$2
 abi=$3
+shim_source=${4:-$(dirname "$0")/prctl-io-flusher-shim.c}
 workdir=$(mktemp -d)
 trap 'rm -rf "$workdir"' EXIT HUP INT TERM
 
@@ -39,13 +40,40 @@ if ! unshare -Ur true 2>/dev/null; then
     exit 77
 fi
 
-"${CC:-cc}" -shared -fPIC -O2 -Wall -Wextra -Werror \
-    "$(dirname "$0")/prctl-io-flusher-shim.c" \
+cc=${CC:-cc}
+if ! command -v "$cc" >/dev/null 2>&1; then
+    echo "SKIP: host C compiler ($cc) is required to build the LD_PRELOAD shim"
+    exit 77
+fi
+
+if command -v readelf >/dev/null 2>&1 &&
+   ! readelf -l "$emulator" 2>/dev/null | grep -q 'INTERP'; then
+    echo "SKIP: $emulator is statically linked and cannot use LD_PRELOAD"
+    exit 77
+fi
+
+"$cc" -shared -fPIC -O2 -Wall -Wextra -Werror \
+    "$shim_source" \
     -o "$workdir/prctl-io-flusher-shim.so" -ldl
 
 for mode in file map; do
+    set +e
     unshare -Ur env LATX_AOT=0 LATX_KZT=0 \
         LD_PRELOAD="$workdir/prctl-io-flusher-shim.so" \
         timeout -s KILL 10 "$emulator" "$guest" "$mode" "$guest"
-    echo "PASS: $abi PR_SET_MM $mode preserves standard descriptors"
+    status=$?
+    set -e
+    case $status in
+    0)
+        echo "PASS: $abi PR_SET_MM $mode preserves standard descriptors"
+        ;;
+    124|137)
+        echo "FAIL: $abi PR_SET_MM $mode timed out" >&2
+        exit 1
+        ;;
+    *)
+        echo "FAIL: $abi PR_SET_MM $mode exited with status $status" >&2
+        exit 1
+        ;;
+    esac
 done

@@ -49,6 +49,7 @@ foreach arch : ['x86_64', 'i386']
         emulators['latx-' + arch],
         files('../../prctl-exe-fd.c'),
         arch,
+        files('../../prctl-io-flusher-shim.c'),
       ],
       'timeout': 30,
     }, {
