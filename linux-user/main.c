@@ -979,7 +979,8 @@ static void handle_arg_latx_fork_unlink(const char *arg)
 static void handle_arg_latx_aot(const char *arg)
 {
     option_aot = strtol(arg, NULL, 0);
-    if (option_softfpu || option_mem_test || option_masked_memory) {
+    if (option_softfpu || option_mem_test || option_masked_memory ||
+        option_jr_ra || option_anonym || option_real_maps) {
         option_aot = 0;
     }
 }

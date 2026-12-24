@@ -29,10 +29,16 @@ int option_fast_jmpcache_hash;
 int option_fputag;
 int option_set_rounding_opt;
 int option_cvt_opt;
+int close_latx_parallel;
+int option_monitor_shared_mem;
+int option_enable_lasx;
+int option_fast_atomic;
 
 static int *const cache_options[] = {
     &option_fast_jmpcache_hash, &option_fputag,
     &option_set_rounding_opt, &option_cvt_opt,
+    &close_latx_parallel, &option_monitor_shared_mem,
+    &option_enable_lasx, &option_fast_atomic,
 };
 time_t aot_st_ctime;
 aot_file_info *aot_buffer_all;
@@ -234,19 +240,29 @@ static void test_merge_lifetime(void)
     for (size_t i = 0; i < 2 * G_N_ELEMENTS(cache_options); i++) {
         int *option = cache_options[i / 2];
         int mode = i % 2;
+        AOTMergeResult mismatch_result;
 
         *option = !mode;
         write_cache(base_path, library, 0, true);
         *option = mode;
         write_cache(tmp_path, library, 4, true);
-        g_assert(aot2_merge(name, 0, 1, &cpu) == AOT_MERGE_NO_BASE);
+        track_allocations = true;
+        mismatch_result = aot2_merge(name, 0, 1, &cpu);
+        track_allocations = false;
+        g_assert_cmpint(mismatch_result, ==, AOT_MERGE_NO_BASE);
+        g_assert(!g_file_test(base_path, G_FILE_TEST_EXISTS));
+        g_assert(g_file_test(tmp_path, G_FILE_TEST_EXISTS));
         assert_released();
 
         write_cache(base_path, library, 0, true);
         *option = !mode;
         write_cache(tmp_path, library, 4, true);
         *option = mode;
-        g_assert(aot2_merge(name, 0, 1, &cpu) == AOT_MERGE_ERROR);
+        track_allocations = true;
+        mismatch_result = aot2_merge(name, 0, 1, &cpu);
+        track_allocations = false;
+        g_assert_cmpint(mismatch_result, ==, AOT_MERGE_ERROR);
+        g_assert(g_file_test(base_path, G_FILE_TEST_EXISTS));
         assert_released();
         *option = 0;
     }

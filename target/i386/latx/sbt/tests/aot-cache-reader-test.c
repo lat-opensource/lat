@@ -18,10 +18,16 @@ int option_fast_jmpcache_hash;
 int option_fputag;
 int option_set_rounding_opt;
 int option_cvt_opt;
+int close_latx_parallel;
+int option_monitor_shared_mem;
+int option_enable_lasx;
+int option_fast_atomic;
 
 static int *const cache_options[] = {
     &option_fast_jmpcache_hash, &option_fputag,
     &option_set_rounding_opt, &option_cvt_opt,
+    &close_latx_parallel, &option_monitor_shared_mem,
+    &option_enable_lasx, &option_fast_atomic,
 };
 static bool fail_fdopen;
 static int tracked_fd;
@@ -242,6 +248,14 @@ int main(void)
         *option = mode;
         write_cache(complete_name, sizeof(aot_header), true, cache_path);
         reset_stream_counts();
+        buffer = NULL;
+        lib = aot_load(lib_name, complete_name, &buffer);
+        g_assert(lib != NULL);
+        g_assert(buffer != NULL);
+        assert_stream_closed();
+        g_assert(lib_tree_remove(complete_name));
+
+        reset_stream_counts();
         g_assert(aot_get_tb_num(lib_name, complete_name, &cpu) == 11);
         assert_stream_closed();
 
@@ -250,6 +264,7 @@ int main(void)
         buffer = NULL;
         g_assert(aot_load(lib_name, complete_name, &buffer) == NULL);
         g_assert(buffer == NULL);
+        g_assert(!g_file_test(cache_path, G_FILE_TEST_EXISTS));
         assert_stream_closed();
 
         *option = mode;
@@ -257,6 +272,7 @@ int main(void)
         *option = !mode;
         reset_stream_counts();
         g_assert(aot_get_tb_num(lib_name, complete_name, &cpu) == 0);
+        g_assert(!g_file_test(cache_path, G_FILE_TEST_EXISTS));
         assert_stream_closed();
         *option = 0;
     }
@@ -267,6 +283,15 @@ int main(void)
     write_cache(complete_name, sizeof(aot_header), true, cache_path);
     replace_cache_footer(cache_path, AOT_VERSION);
     g_assert(aot_load(lib_name, complete_name, &buffer) == NULL);
+    g_assert(buffer == NULL);
+    g_assert(!g_file_test(cache_path, G_FILE_TEST_EXISTS));
+    assert_stream_closed();
+
+    reset_stream_counts();
+    write_cache(complete_name, sizeof(aot_header), true, cache_path);
+    replace_cache_footer(cache_path, AOT_VERSION);
+    g_assert(aot_get_tb_num(lib_name, complete_name, &cpu) == 0);
+    g_assert(!g_file_test(cache_path, G_FILE_TEST_EXISTS));
     assert_stream_closed();
 
     reset_stream_counts();
