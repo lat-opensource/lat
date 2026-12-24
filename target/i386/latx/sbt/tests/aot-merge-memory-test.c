@@ -25,6 +25,15 @@ void __wrap_free(void *ptr);
 __thread CPUState *thread_cpu;
 int qemu_loglevel;
 int option_debug_aot;
+int option_fast_jmpcache_hash;
+int option_fputag;
+int option_set_rounding_opt;
+int option_cvt_opt;
+
+static int *const cache_options[] = {
+    &option_fast_jmpcache_hash, &option_fputag,
+    &option_set_rounding_opt, &option_cvt_opt,
+};
 time_t aot_st_ctime;
 aot_file_info *aot_buffer_all;
 int aot_buffer_all_num;
@@ -177,8 +186,11 @@ static void write_cache(const char *path, const char *library,
     *code = 0x03400000; /* LoongArch nop, copied but never executed. */
     strcpy(name, library);
     if (footer) {
-        memcpy(contents + size - strlen(AOT_VERSION), AOT_VERSION,
-               strlen(AOT_VERSION));
+        char version[AOT_FOOTER_SIZE];
+
+        aot_cache_footer(version);
+        memcpy(contents + size - (sizeof(version) - 1), version,
+               sizeof(version) - 1);
     }
     g_assert(g_file_set_contents(path, (char *)contents, size, NULL));
 }
@@ -217,6 +229,27 @@ static void test_merge_lifetime(void)
     g_assert_cmpint(aot_file_get_tmp_path(base_path, tmp_path,
                                          sizeof(tmp_path)), ==, 0);
     merge_segment_tree_init();
+
+    /* Discard an incompatible base, but never publish a mismatched input. */
+    for (size_t i = 0; i < 2 * G_N_ELEMENTS(cache_options); i++) {
+        int *option = cache_options[i / 2];
+        int mode = i % 2;
+
+        *option = !mode;
+        write_cache(base_path, library, 0, true);
+        *option = mode;
+        write_cache(tmp_path, library, 4, true);
+        g_assert(aot2_merge(name, 0, 1, &cpu) == AOT_MERGE_NO_BASE);
+        assert_released();
+
+        write_cache(base_path, library, 0, true);
+        *option = !mode;
+        write_cache(tmp_path, library, 4, true);
+        *option = mode;
+        g_assert(aot2_merge(name, 0, 1, &cpu) == AOT_MERGE_ERROR);
+        assert_released();
+        *option = 0;
+    }
 
     /* Every iteration reads both real artifacts, then traverses the merger. */
     for (int i = 0; i < 16; i++) {

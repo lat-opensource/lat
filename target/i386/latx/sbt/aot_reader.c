@@ -13,8 +13,20 @@
 
 #ifdef CONFIG_LATX_AOT
 
+static void remove_curr_aot_file(int fd)
+{
+    char lock_path[PATH_MAX];
+
+    if (aot_file_get_lock_path(aot_file_path, lock_path,
+                               sizeof(lock_path)) < 0) {
+        return;
+    }
+    aot_file_unlink_if_same(aot_file_path, fd, lock_path);
+}
+
 int aot_get_tb_num(char *lib_name, char *aot_file_name, CPUState *cpu)
 {
+    char footer[AOT_FOOTER_SIZE];
     void *buffer = MAP_FAILED;
     FILE *pf = NULL;
     long file_size;
@@ -44,16 +56,18 @@ int aot_get_tb_num(char *lib_name, char *aot_file_name, CPUState *cpu)
     }
     file_sz = file_size;
     /* The version footer must not overlap the header. */
-    if (file_sz < sizeof(aot_header) + strlen(AOT_VERSION)) {
+    if (file_sz < sizeof(aot_header) + sizeof(footer) - 1) {
         qemu_log_mask(LAT_LOG_AOT, "aot file is too short %s\n", lib_name);
-        remove(aot_file_path);
+        remove_curr_aot_file(fd);
         goto out;
     }
 
     /* Check that the AOT file was completely written. */
-    if (!aot_file_has_footer(pf, AOT_VERSION)) {
-        qemu_log_mask(LAT_LOG_AOT, "aot file is not complete %s\n", lib_name);
-        remove(aot_file_path);
+    aot_cache_footer(footer);
+    if (!aot_file_has_footer(pf, footer)) {
+        qemu_log_mask(LAT_LOG_AOT,
+                      "incompatible or incomplete aot file %s\n", lib_name);
+        remove_curr_aot_file(fd);
         goto out;
     }
     fseek(pf, 0, SEEK_SET);
@@ -75,7 +89,7 @@ int aot_get_tb_num(char *lib_name, char *aot_file_name, CPUState *cpu)
         qemu_log_mask(LAT_LOG_AOT,
                 "need remove old aot file. %s lib_size %d %ld\n",
                 aot_file_path, p_header->lib_size, statbuf.st_size);
-        remove(aot_file_path);
+        remove_curr_aot_file(fd);
         qemu_log_mask(LAT_LOG_AOT, "remove end\n");
         goto out;
     }
@@ -94,20 +108,10 @@ out:
     return aim_tb_num;
 }
 
-static void remove_curr_aot_file(int fd)
-{
-    char lock_path[PATH_MAX];
-
-    if (aot_file_get_lock_path(aot_file_path, lock_path,
-                               sizeof(lock_path)) < 0) {
-        return;
-    }
-    aot_file_unlink_if_same(aot_file_path, fd, lock_path);
-}
-
 lib_info *aot_load(char *lib_name, char *aot_file_name,
                    void **curr_aot_buffer)
 {
+    char footer[AOT_FOOTER_SIZE];
     void *buffer = MAP_FAILED;
     struct stat statbuf;
     lib_info *curr_lib_info = NULL;
@@ -137,15 +141,17 @@ lib_info *aot_load(char *lib_name, char *aot_file_name,
     if (fseek(pf, 0, SEEK_END) || (file_size = ftell(pf)) < 0) {
         goto out;
     }
-    if ((size_t)file_size < sizeof(aot_header) + strlen(AOT_VERSION)) {
+    if ((size_t)file_size < sizeof(aot_header) + sizeof(footer) - 1) {
         qemu_log_mask(LAT_LOG_AOT, "aot file is too short %s\n", lib_name);
         remove_curr_aot_file(fd);
         goto out;
     }
     file_sz = file_size;
 
-    if (!aot_file_has_footer(pf, AOT_VERSION)) {
-        qemu_log_mask(LAT_LOG_AOT, "aot file is not complete %s\n", lib_name);
+    aot_cache_footer(footer);
+    if (!aot_file_has_footer(pf, footer)) {
+        qemu_log_mask(LAT_LOG_AOT,
+                      "incompatible or incomplete aot file %s\n", lib_name);
         remove_curr_aot_file(fd);
         goto out;
     }
