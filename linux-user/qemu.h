@@ -922,6 +922,23 @@ static inline int regpairs_aligned(void *cpu_env, int num) { return 0; }
  */
 void preexit_cleanup(CPUArchState *env, int code);
 
+#ifdef TARGET_I386
+/*
+ * Prefer allocating translator-owned executable-identity descriptors above
+ * guest standard I/O, falling back to any available descriptor when low
+ * RLIMIT_NOFILE or a full upper table leaves no slot >= 3.
+ */
+static inline int dup_exe_identity_fd(int fd)
+{
+    int new_fd = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+
+    if (new_fd < 0 && (errno == EMFILE || errno == EINVAL)) {
+        new_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    }
+    return new_fd;
+}
+#endif
+
 /* Include target-specific struct and function definitions;
  * they may need access to the target-independent structures
  * above, so include them last.
