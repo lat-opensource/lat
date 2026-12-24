@@ -1594,6 +1594,135 @@ void gen_masked_vector_memory(IR2_OPND value, IR2_OPND mask,
     ra_free_temp(bits);
 }
 
+bool ir1_avx_source_needs_correct_ymmh(IR1_INST *ir1, int opnd_index)
+{
+    IR1_OPND *opnd = ir1_get_opnd(ir1, opnd_index);
+    unsigned imm, mask;
+
+    lsassert(opnd_index > 0);
+    if (!ir1_opnd_is_ymm(opnd)) {
+        return false;
+    }
+
+    /* Shared by preflush and source loading; depends on instruction semantics,
+     * not pending state or runtime values. */
+    switch (ir1_opcode(ir1)) {
+    case dt_X86_INS_VXORPS:
+    case dt_X86_INS_VXORPD:
+    case dt_X86_INS_VPXOR:
+    case dt_X86_INS_VANDNPS:
+    case dt_X86_INS_VANDNPD:
+    case dt_X86_INS_VPANDN:
+    case dt_X86_INS_VPSUBB:
+    case dt_X86_INS_VPSUBW:
+    case dt_X86_INS_VPSUBD:
+    case dt_X86_INS_VPSUBQ:
+    case dt_X86_INS_VPSUBSB:
+    case dt_X86_INS_VPSUBSW:
+    case dt_X86_INS_VPSUBUSB:
+    case dt_X86_INS_VPSUBUSW:
+    case dt_X86_INS_VPCMPEQB:
+    case dt_X86_INS_VPCMPEQW:
+    case dt_X86_INS_VPCMPEQD:
+    case dt_X86_INS_VPCMPEQQ:
+    case dt_X86_INS_VPCMPGTB:
+    case dt_X86_INS_VPCMPGTW:
+    case dt_X86_INS_VPCMPGTD:
+    case dt_X86_INS_VPCMPGTQ:
+    case dt_X86_INS_VPSADBW:
+    case dt_X86_INS_VPSRLVD:
+    case dt_X86_INS_VPSRLVQ:
+        /* Equal sources make these integer results value-independent. For x >> x,
+         * counts >= width zero the result; smaller positive x satisfy x < 2**x.
+         * This proof excludes FP operations and never removes memory accesses. */
+        return !ir1_opnd_is_ymm(ir1_get_opnd(ir1, 1)) ||
+               !ir1_opnd_is_ymm(ir1_get_opnd(ir1, 2)) ||
+               ir1_opnd_base_reg_num(ir1_get_opnd(ir1, 1)) !=
+               ir1_opnd_base_reg_num(ir1_get_opnd(ir1, 2));
+
+    case dt_X86_INS_VBLENDVPS:
+    case dt_X86_INS_VBLENDVPD:
+    case dt_X86_INS_VPBLENDVB:
+        /* Equal data sources make only the mask irrelevant. The data still
+         * needs materializing, including when it aliases the mask. */
+        return opnd_index != 3 ||
+               !ir1_opnd_is_same_reg(ir1_get_opnd(ir1, 1),
+                                    ir1_get_opnd(ir1, 2));
+
+    case dt_X86_INS_VEXTRACTF128:
+    case dt_X86_INS_VEXTRACTI128:
+        return ir1_opnd_uimm(ir1_get_opnd(ir1, 2)) & 1;
+    case dt_X86_INS_VINSERTF128:
+    case dt_X86_INS_VINSERTI128:
+        return !(ir1_opnd_uimm(ir1_get_opnd(ir1, 3)) & 1);
+    case dt_X86_INS_VPERM2F128:
+    case dt_X86_INS_VPERM2I128:
+        imm = ir1_opnd_uimm(ir1_get_opnd(ir1, 3));
+        /* Selectors 1/3 read src1/src2 high; zeroed result lanes read neither. */
+        mask = opnd_index == 1 ? 1 : 3;
+        return (!(imm & 0x08) && (imm & 3) == mask) ||
+               (!(imm & 0x80) && ((imm >> 4) & 3) == mask);
+    case dt_X86_INS_VPERMQ:
+    case dt_X86_INS_VPERMPD:
+        return ir1_opnd_uimm(ir1_get_opnd(ir1, 2)) & 0xaa;
+    case dt_X86_INS_VBLENDPD:
+        mask = 0x0c;
+        break;
+    case dt_X86_INS_VBLENDPS:
+    case dt_X86_INS_VPBLENDD:
+        mask = 0xf0;
+        break;
+    case dt_X86_INS_VPBLENDW:
+        /* The same eight word selectors apply independently to each half. */
+        mask = 0xff;
+        break;
+
+    case dt_X86_INS_VPALIGNR:
+        imm = ir1_opnd_uimm(ir1_get_opnd(ir1, 3));
+        return opnd_index == 1 ? imm > 0 && imm < 32 : imm < 16;
+    case dt_X86_INS_VPSLLDQ:
+    case dt_X86_INS_VPSRLDQ:
+        return ir1_opnd_uimm(ir1_get_opnd(ir1, 2)) < 16;
+    case dt_X86_INS_VPSLLW:
+    case dt_X86_INS_VPSRLW:
+        mask = 16;
+        goto logical_shift;
+    case dt_X86_INS_VPSLLD:
+    case dt_X86_INS_VPSRLD:
+        mask = 32;
+        goto logical_shift;
+    case dt_X86_INS_VPSLLQ:
+    case dt_X86_INS_VPSRLQ:
+        mask = 64;
+    logical_shift:
+        /* Register counts are XMM operands; arithmetic shifts keep sign bits. */
+        return !ir1_opnd_is_imm(ir1_get_opnd(ir1, 2)) ||
+               ir1_opnd_uimm(ir1_get_opnd(ir1, 2)) < mask;
+
+    case dt_X86_INS_VDPPS:
+        /* With all multiplies disabled, even sNaNs are not evaluated. A zero
+         * output mask alone does not suppress the arithmetic/exceptions. */
+        return ir1_opnd_uimm(ir1_get_opnd(ir1, 3)) & 0xf0;
+    default:
+        return true;
+    }
+
+    imm = ir1_opnd_uimm(ir1_get_opnd(ir1, 3));
+    return opnd_index == 1 ? (imm & mask) != mask : (imm & mask) != 0;
+}
+
+IR2_OPND load_avx_source(IR1_INST *ir1, int opnd_index)
+{
+    IR1_OPND *opnd = ir1_get_opnd(ir1, opnd_index);
+
+    if (option_enable_lasx && ir1_opnd_is_ymm(opnd) &&
+        !ir1_avx_source_needs_correct_ymmh(ir1, opnd_index)) {
+        return ra_alloc_xmm(ir1_opnd_base_reg_num(opnd));
+    }
+    /* Keep the original memory width and fault behavior, even for unused data. */
+    return load_freg256_from_ir1(opnd);
+}
+
 void clear_xmm_high64(IR2_OPND opnd)
 {
     lsassert(ir2_opnd_is_freg(&opnd));
@@ -1612,6 +1741,16 @@ static int mapped_ymm_index(IR2_OPND opnd)
         return reg - XMM0_MAPS;
     }
     return -1;
+}
+
+void record_ymmh_zero(IR2_OPND opnd)
+{
+    TRANSLATION_DATA *t = lsenv->tr_data;
+    int index = mapped_ymm_index(opnd);
+
+    if (option_enable_lasx && t->ymmh_zero_linear && index >= 0) {
+        t->ymmh_zero_known |= UINT16_C(1) << index;
+    }
 }
 
 /* Instruction emitters do not update the translation-time pending mask. */
@@ -1638,7 +1777,11 @@ void flush_pending_ymmh_zero(IR2_OPND opnd)
     }
     mask = UINT16_C(1) << index;
     if (lsenv->tr_data->ymmh_zero_pending & mask) {
-        emit_high128_clear(opnd);
+        if (!lsenv->tr_data->ymmh_zero_linear ||
+            !(lsenv->tr_data->ymmh_zero_known & mask)) {
+            emit_high128_clear(opnd);
+            record_ymmh_zero(opnd);
+        }
         lsenv->tr_data->ymmh_zero_pending &= ~mask;
     }
 }
@@ -1686,6 +1829,10 @@ void emit_ymmh_zeros(void)
 {
     uint16_t pending = lsenv->tr_data->ymmh_zero_pending;
 
+    if (lsenv->tr_data->ymmh_zero_linear) {
+        pending &= ~lsenv->tr_data->ymmh_zero_known;
+    }
+
     /* Keep pending state for independently generated conditional exits. */
     if (!option_enable_lasx || !pending) {
         return;
@@ -1716,6 +1863,7 @@ void set_high128_xreg_to_zero(IR2_OPND opnd)
 
     index = mapped_ymm_index(opnd);
     if (index >= 0) {
+        /* Keep pending: later emitter writes may invalidate the physical zero. */
         lsenv->tr_data->ymmh_zero_pending |= UINT16_C(1) << index;
         return;
     }

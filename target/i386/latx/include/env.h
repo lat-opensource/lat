@@ -66,6 +66,12 @@ typedef struct TRANSLATION_DATA {
      * defer that zeroing until the high half is observed or the TB exits.
      */
     uint16_t ymmh_zero_pending;
+    /* Physical upper zeros, independent of pending; invalidated by IR2 writes. */
+    uint16_t ymmh_zero_known;
+    /* Temporary zero facts, indexed by physical FPR; reset on reuse. */
+    uint32_t ymmh_zero_temp_known;
+    /* Allow new facts and clear elimination before the first IR1 control boundary. */
+    bool ymmh_zero_linear;
     /* TODO : support static translation */
     uint8 curr_ir1_skipped_eflags; /* these eflag calculation can be skipped */
                                    /* (because of flag pattern, etc) */

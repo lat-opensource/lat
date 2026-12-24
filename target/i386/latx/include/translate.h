@@ -1612,15 +1612,26 @@ IR2_OPND convert_mem_to_itemp(IR1_OPND *opnd0);
 IR2_OPND convert_gpr_opnd(IR1_OPND *, EXTENSION_MODE);
 IR2_OPND load_freg128_from_ir1(IR1_OPND *);
 void load_imm_to_ir1_opnd_gpr(IR1_OPND *opnd0, uint64_t imm);
+/* Materialize pending zeros for reads. Pure-write destinations use
+ * ra_alloc_xmm; aliased sources still require preparation. */
 IR2_OPND load_freg256_from_ir1(IR1_OPND *opnd1);
 void gen_masked_vector_memory(IR2_OPND value, IR2_OPND mask,
                               IR2_OPND address, int bytes, int element_bytes,
                               bool store);
+
+/* Whether an explicit YMM source needs correct upper bits. False neither
+ * cancels pending nor permits skipping memory accesses. Operand-0 reads
+ * and VSIB inputs remain with their existing handlers. */
+bool ir1_avx_source_needs_correct_ymmh(IR1_INST *ir1, int opnd_index);
+/* Prepare a source using the shared upper-half requirement. */
+IR2_OPND load_avx_source(IR1_INST *ir1, int opnd_index);
 void clear_xmm_high64(IR2_OPND opnd);
 /* Request a logical upper zero: defer guest registers, clear temporaries now. */
 void set_high128_xreg_to_zero(IR2_OPND opnd);
 /* Cancel an obsolete pending clear after an overwrite; emit no instructions. */
 void cancel_pending_ymmh_zero(IR2_OPND opnd);
+/* Record a physical zero without cancelling pending. */
+void record_ymmh_zero(IR2_OPND opnd);
 /* Emit a pending register clear and consume its pending bit. */
 void flush_pending_ymmh_zero(IR2_OPND opnd);
 /* Emit pending clears without changing pending state (e.g. separate exits). */

@@ -336,6 +336,7 @@ IR2_OPND ra_alloc_ftemp(void)
         abort();
     }
     ir2_opnd_build(&ir2_opnd, IR2_OPND_FPR, ftemp_reg_num);
+    lsenv->tr_data->ymmh_zero_temp_known &= ~(UINT32_C(1) << ftemp_reg_num);
     return ir2_opnd;
 }
 
@@ -403,6 +404,7 @@ inline __attribute__((__always_inline__)) void ra_free_num_4095(IR2_OPND opnd)
 inline __attribute__((__always_inline__)) void ra_free_all(void)
 {
     lsenv->tr_data->all_temp_status = 0;
+    lsenv->tr_data->ymmh_zero_temp_known = 0;
 }
 
 /*

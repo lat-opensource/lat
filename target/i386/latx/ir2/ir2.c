@@ -410,10 +410,210 @@ void ir2_build(IR2_INST *ir2, IR2_OPCODE opcode, IR2_OPND opnd0, IR2_OPND opnd1,
     ir2->_opnd[3] = ir2_opnd_new_none();
 }
 
+static bool ir2_freg0_is_store_source(IR2_OPCODE opcode)
+{
+    /* Operand 0 is a source. The generic store classifier misses vector stores
+     * and includes writeback instructions such as SC. */
+    switch (opcode) {
+    case LISA_FST_S:
+    case LISA_FST_D:
+    case LISA_FSTX_S:
+    case LISA_FSTX_D:
+    case LISA_FSTGT_S:
+    case LISA_FSTGT_D:
+    case LISA_FSTLE_S:
+    case LISA_FSTLE_D:
+    case LISA_VST:
+    case LISA_XVST:
+    case LISA_VSTX:
+    case LISA_XVSTX:
+    case LISA_VSTELM_B:
+    case LISA_VSTELM_H:
+    case LISA_VSTELM_W:
+    case LISA_VSTELM_D:
+    case LISA_XVSTELM_B:
+    case LISA_XVSTELM_H:
+    case LISA_XVSTELM_W:
+    case LISA_XVSTELM_D:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool ir2_freg0_preserves_ymmh(IR2_INST *ir2)
+{
+    unsigned low_elements;
+
+    switch (ir2_opcode(ir2)) {
+    case LISA_XVPERMI_Q:
+        /* The high output quarter selects the old destination's high half. */
+        return ir2->op_count == 3 && ir2_opnd_is_imm(&ir2->_opnd[2]) &&
+               ((ir2_opnd_imm(&ir2->_opnd[2]) >> 4) & 3) == 3;
+    case LISA_XVINSGR2VR_W:
+    case LISA_XVINSVE0_W:
+        low_elements = 4;
+        break;
+    case LISA_XVINSGR2VR_D:
+    case LISA_XVINSVE0_D:
+        low_elements = 2;
+        break;
+    default:
+        return ir2_freg0_is_store_source(ir2_opcode(ir2));
+    }
+
+    /* Only LASX inserts wholly within bits 0..127 preserve the upper half. */
+    return ir2->op_count == 3 && ir2_opnd_is_imm(&ir2->_opnd[2]) &&
+           (unsigned)ir2_opnd_imm(&ir2->_opnd[2]) < low_elements;
+}
+
+static bool ir2_freg0_is_zero_result(IR2_INST *ir2)
+{
+    switch (ir2_opcode(ir2)) {
+    case LISA_XVXOR_V:
+    case LISA_XVANDN_V:
+    case LISA_XVSUB_B:
+    case LISA_XVSUB_H:
+    case LISA_XVSUB_W:
+    case LISA_XVSUB_D:
+    case LISA_XVSSUB_B:
+    case LISA_XVSSUB_H:
+    case LISA_XVSSUB_BU:
+    case LISA_XVSSUB_HU:
+    case LISA_XVSLT_B:
+    case LISA_XVSLT_H:
+    case LISA_XVSLT_W:
+    case LISA_XVSLT_D:
+        /* Equal-source integer/bitwise identities ignore stale upper bits.
+         * This does not apply to FP operations or LSX. */
+        return ir2->op_count == 3 &&
+               ir2_opnd_is_freg(&ir2->_opnd[1]) &&
+               ir2_opnd_is_freg(&ir2->_opnd[2]) &&
+               ir2_opnd_base_reg_num(&ir2->_opnd[1]) ==
+                   ir2_opnd_base_reg_num(&ir2->_opnd[2]);
+    case LISA_XVANDI_B:
+        return ir2->op_count == 3 &&
+               ir2_opnd_is_freg(&ir2->_opnd[1]) &&
+               ir2_opnd_is_imm(&ir2->_opnd[2]) &&
+               ir2_opnd_imm(&ir2->_opnd[2]) == 0;
+    case LISA_XVLDI:
+        return ir2->op_count == 2 &&
+               ir2_opnd_is_imm(&ir2->_opnd[1]) &&
+               ir2_opnd_imm(&ir2->_opnd[1]) == 0;
+    default:
+        return false;
+    }
+}
+
+static bool ir2_freg_has_zero_ymmh(IR2_OPND *opnd)
+{
+    int reg = ir2_opnd_base_reg_num(opnd);
+
+    if (reg >= XMM0_MAPS && reg <= XMM15_MAPS) {
+        return lsenv->tr_data->ymmh_zero_known &
+               (UINT16_C(1) << (reg - XMM0_MAPS));
+    }
+    return reg >= 0 && reg < 32 && reg_ftemp_reverse_map[reg] >= 0 &&
+           (lsenv->tr_data->ymmh_zero_temp_known & (UINT32_C(1) << reg));
+}
+
+static bool ir2_freg0_copies_zero_ymmh(IR2_INST *ir2)
+{
+    if (ir2->op_count != 3 || !ir2_opnd_is_freg(&ir2->_opnd[1])) {
+        return false;
+    }
+    switch (ir2_opcode(ir2)) {
+    case LISA_XVORI_B:
+        if (!ir2_opnd_is_imm(&ir2->_opnd[2]) ||
+            ir2_opnd_imm(&ir2->_opnd[2]) != 0) {
+            return false;
+        }
+        break;
+    case LISA_XVOR_V:
+        if (!ir2_opnd_is_freg(&ir2->_opnd[2]) ||
+            ir2_opnd_base_reg_num(&ir2->_opnd[1]) !=
+                ir2_opnd_base_reg_num(&ir2->_opnd[2])) {
+            return false;
+        }
+        break;
+    case LISA_XVPERMI_Q:
+        /* Keep dest.low, restore src.high. */
+        if (!ir2_opnd_is_imm(&ir2->_opnd[2]) ||
+            ir2_opnd_imm(&ir2->_opnd[2]) != 0x12) {
+            return false;
+        }
+        break;
+    default:
+        return false;
+    }
+
+    /* Copy physical facts before updating dest, including self copies;
+     * pending obligations are not copied. */
+    return ir2_freg_has_zero_ymmh(&ir2->_opnd[1]);
+}
+
+static void track_ymmh_zero(IR2_INST *ir2)
+{
+    TRANSLATION_DATA *t = lsenv->tr_data;
+    IR2_OPCODE opcode = ir2_opcode(ir2);
+
+    if (!option_enable_lasx ||
+        (!t->ymmh_zero_known && !t->ymmh_zero_temp_known &&
+         !t->ymmh_zero_linear)) {
+        return;
+    }
+    if (opcode == LISA_X86_INST) {
+        t->ymmh_zero_temp_known = 0;
+        return;
+    }
+    if (opcode == LISA_LABEL || ir2_opcode_is_branch(opcode)) {
+        /* After a branch, retain only facts untouched by every emitted path. */
+        t->ymmh_zero_linear = false;
+    }
+    if ((opcode <= LISA_PSEUDO_END && opcode != LISA_LABEL) ||
+        ir2_opcode_is_jirl(opcode) || opcode == LISA_BL ||
+        opcode == LISA_SYSCALL || opcode == LISA_BREAK) {
+        /* Raw code, relocation pseudo-ops and calls may hide vector clobbers. */
+        t->ymmh_zero_known = 0;
+        t->ymmh_zero_temp_known = 0;
+        t->ymmh_zero_linear = false;
+        return;
+    }
+    if (ir2->op_count > 0 && ir2_opnd_is_freg(&ir2->_opnd[0])) {
+        int reg = ir2_opnd_base_reg_num(&ir2->_opnd[0]);
+
+        /* Operand 0 holds FP/vector results; unproven writes invalidate facts. */
+        if (reg >= XMM0_MAPS && reg <= XMM15_MAPS) {
+            uint16_t bit = UINT16_C(1) << (reg - XMM0_MAPS);
+
+            if (t->ymmh_zero_linear &&
+                (ir2_freg0_is_zero_result(ir2) ||
+                 ir2_freg0_copies_zero_ymmh(ir2))) {
+                t->ymmh_zero_known |= bit;
+            } else if ((t->ymmh_zero_known & bit) &&
+                       !ir2_freg0_preserves_ymmh(ir2)) {
+                t->ymmh_zero_known &= ~bit;
+            }
+        } else if (reg >= 0 && reg < 32 && reg_ftemp_reverse_map[reg] >= 0) {
+            uint32_t bit = UINT32_C(1) << reg;
+
+            if (t->ymmh_zero_linear &&
+                (ir2_freg0_is_zero_result(ir2) ||
+                 ir2_freg0_copies_zero_ymmh(ir2))) {
+                t->ymmh_zero_temp_known |= bit;
+            } else if (!ir2_freg0_preserves_ymmh(ir2)) {
+                t->ymmh_zero_temp_known &= ~bit;
+            }
+        }
+    }
+}
+
 void ir2_append(IR2_INST *ir2)
 {
     TRANSLATION_DATA *t = lsenv->tr_data;
     IR2_INST *former_last = t->last_ir2;
+
+    track_ymmh_zero(ir2);
 
     if (former_last != NULL) {
         lsassert(t->first_ir2 != NULL);
