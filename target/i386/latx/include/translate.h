@@ -1618,6 +1618,9 @@ void gen_masked_vector_memory(IR2_OPND value, IR2_OPND mask,
                               bool store);
 void clear_xmm_high64(IR2_OPND opnd);
 /* Request a logical upper zero: defer guest registers, clear temporaries now. */
+bool can_emit_round_fast(uint8_t imm, unsigned lanes);
+void emit_round_fast(IR2_OPND result, IR2_OPND src, uint8_t imm,
+                      bool is_double, unsigned lanes, IR2_OPND slow);
 void set_high128_xreg_to_zero(IR2_OPND opnd);
 /* Cancel an obsolete pending clear after an overwrite; emit no instructions. */
 void cancel_pending_ymmh_zero(IR2_OPND opnd);
