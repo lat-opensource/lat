@@ -42,7 +42,7 @@ fi
 guest="$workdir/xlat-$arch"
 "$clang" --target="$target" -fuse-ld=lld -nostdlib -static \
     -Wl,--build-id=none -O2 -ffreestanding -fno-builtin -fno-pic \
-    -fno-stack-protector $extra_flags "$source_file" -o "$guest"
+    -fno-stack-protector -mno-sse $extra_flags "$source_file" -o "$guest"
 
 set +e
 LATX_AOT=0 LATX_MT=0 LATX_KZT=0 timeout -s KILL 30 \
@@ -52,7 +52,7 @@ set -e
 
 case $status in
 0) echo "PASS: $arch xlat segment/address-size override" ;;
-124) echo "FAIL: $arch xlat test timed out" >&2; exit 1 ;;
+124|137) echo "FAIL: $arch xlat test timed out" >&2; exit 1 ;;
 *) echo "FAIL: $arch xlat test exited with status $status" >&2
-   exit "$status" ;;
+   exit 1 ;;
 esac
