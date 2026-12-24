@@ -707,6 +707,7 @@ static int write_aot_file(int *lockfd, aot_header *p_header, uint32_t *p_insn,
         uint32_t *insn_buffer, unsigned long total_code_cache_size,
         uint8_t *p_ir1, uint8_t *ir1_buffer, int ir1_size)
 {
+    char footer[AOT_FOOTER_SIZE];
     char tmp_file_path[PATH_MAX];
     FILE *pfile;
     size_t write_size;
@@ -751,7 +752,8 @@ static int write_aot_file(int *lockfd, aot_header *p_header, uint32_t *p_insn,
         qemu_log_mask(LAT_LOG_AOT, "Error! write aot ir1 code failed!\n");
         goto write_error;
     }
-    if (fwrite(AOT_VERSION, strlen(AOT_VERSION), 1, pfile) != 1) {
+    aot_cache_footer(footer);
+    if (fwrite(footer, sizeof(footer) - 1, 1, pfile) != 1) {
         qemu_log_mask(LAT_LOG_AOT, "Error! write aot AOT_VERSION failed!\n");
         goto write_error;
     }

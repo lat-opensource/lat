@@ -14,6 +14,21 @@ char aot_file_lock_buffer[PATH_MAX];
 char *aot_file_path = aot_file_path_buffer;
 char *aot_file_lock = aot_file_lock_buffer;
 int qemu_loglevel;
+int option_fast_jmpcache_hash;
+int option_fputag;
+int option_set_rounding_opt;
+int option_cvt_opt;
+int close_latx_parallel;
+int option_monitor_shared_mem;
+int option_enable_lasx;
+int option_fast_atomic;
+
+static int *const cache_options[] = {
+    &option_fast_jmpcache_hash, &option_fputag,
+    &option_set_rounding_opt, &option_cvt_opt,
+    &close_latx_parallel, &option_monitor_shared_mem,
+    &option_enable_lasx, &option_fast_atomic,
+};
 static bool fail_fdopen;
 static int tracked_fd;
 static int sentinel_fd;
@@ -98,7 +113,8 @@ static void write_cache(const char *name, size_t header_size, bool has_footer,
         .parallel_tb_num = 11,
         .unparallel_tb_num = 7,
     };
-    size_t footer_size = strlen(AOT_VERSION);
+    char footer[AOT_FOOTER_SIZE];
+    size_t footer_size = sizeof(footer) - 1;
     size_t size = header_size + (has_footer ? footer_size : 0);
 
     g_assert(header_size <= sizeof(header));
@@ -111,7 +127,8 @@ static void write_cache(const char *name, size_t header_size, bool has_footer,
         memcpy(contents, &header, header_size);
     }
     if (has_footer) {
-        memcpy(contents + size - footer_size, AOT_VERSION, footer_size);
+        aot_cache_footer(footer);
+        memcpy(contents + size - footer_size, footer, footer_size);
     }
     g_assert(g_file_set_contents(path, (char *)contents, size, NULL));
 }
@@ -221,6 +238,60 @@ int main(void)
     reset_stream_counts();
     cpu.tcg_cflags = CF_PARALLEL;
     g_assert(aot_get_tb_num(lib_name, complete_name, &cpu) == 11);
+    assert_stream_closed();
+
+    /* Code and TB counts require the same translation options. */
+    for (size_t i = 0; i < 2 * G_N_ELEMENTS(cache_options); i++) {
+        int *option = cache_options[i / 2];
+        int mode = i % 2;
+
+        *option = mode;
+        write_cache(complete_name, sizeof(aot_header), true, cache_path);
+        reset_stream_counts();
+        buffer = NULL;
+        lib = aot_load(lib_name, complete_name, &buffer);
+        g_assert(lib != NULL);
+        g_assert(buffer != NULL);
+        assert_stream_closed();
+        g_assert(lib_tree_remove(complete_name));
+
+        reset_stream_counts();
+        g_assert(aot_get_tb_num(lib_name, complete_name, &cpu) == 11);
+        assert_stream_closed();
+
+        *option = !mode;
+        reset_stream_counts();
+        buffer = NULL;
+        g_assert(aot_load(lib_name, complete_name, &buffer) == NULL);
+        g_assert(buffer == NULL);
+        g_assert(!g_file_test(cache_path, G_FILE_TEST_EXISTS));
+        assert_stream_closed();
+
+        *option = mode;
+        write_cache(complete_name, sizeof(aot_header), true, cache_path);
+        *option = !mode;
+        reset_stream_counts();
+        g_assert(aot_get_tb_num(lib_name, complete_name, &cpu) == 0);
+        g_assert(!g_file_test(cache_path, G_FILE_TEST_EXISTS));
+        assert_stream_closed();
+        *option = 0;
+    }
+
+    /* An untagged cache could have been generated with either layout. */
+    reset_stream_counts();
+    buffer = NULL;
+    write_cache(complete_name, sizeof(aot_header), true, cache_path);
+    replace_cache_footer(cache_path, AOT_VERSION);
+    g_assert(aot_load(lib_name, complete_name, &buffer) == NULL);
+    g_assert(buffer == NULL);
+    g_assert(!g_file_test(cache_path, G_FILE_TEST_EXISTS));
+    assert_stream_closed();
+
+    reset_stream_counts();
+    write_cache(complete_name, sizeof(aot_header), true, cache_path);
+    replace_cache_footer(cache_path, AOT_VERSION);
+    g_assert(aot_get_tb_num(lib_name, complete_name, &cpu) == 0);
+    g_assert(!g_file_test(cache_path, G_FILE_TEST_EXISTS));
     assert_stream_closed();
 
     reset_stream_counts();

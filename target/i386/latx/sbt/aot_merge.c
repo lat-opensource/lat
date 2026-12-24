@@ -420,6 +420,7 @@ static void fill_page_table(struct aot_segment *curr_seg, aot_header *p_header,
 
 static bool merge_aot_generate(void)
 {
+    char footer[AOT_FOOTER_SIZE];
     char tmp_file_path[PATH_MAX];
     FILE *pfile;
     uint32_t *insn_buffer = NULL;
@@ -594,7 +595,8 @@ static bool merge_aot_generate(void)
         qemu_log_mask(LAT_LOG_AOT, "Error! write aot translated code failed!\n");
         goto write_error;
     }
-    if (fwrite(AOT_VERSION, strlen(AOT_VERSION), 1, pfile) != 1) {
+    aot_cache_footer(footer);
+    if (fwrite(footer, sizeof(footer) - 1, 1, pfile) != 1) {
         qemu_log_mask(LAT_LOG_AOT, "Error! write aot AOT_VERSION failed!\n");
         goto write_error;
     }
@@ -704,7 +706,9 @@ static AOTLoadResult aot_load_no_lock(char *lib_name)
     AOTLoadResult result;
     int count = 2;
     int j = 0;
-    char aot_version[sizeof(AOT_VERSION)];
+    char aot_version[AOT_FOOTER_SIZE];
+    char footer[AOT_FOOTER_SIZE];
+    const size_t footer_len = sizeof(footer) - 1;
     char tmp_file_path[PATH_MAX];
     char path[PATH_MAX];
 
@@ -729,6 +733,7 @@ static AOTLoadResult aot_load_no_lock(char *lib_name)
     aot_buffer_all = g_new0(aot_file_info, count);
     aot_buffer_all_num = count;
     aot_st_ctime = statbuf.st_ctime;
+    aot_cache_footer(footer);
     for (int i = 0; i < count; i++) {
         FILE *pf;
         long file_end;
@@ -755,7 +760,7 @@ static AOTLoadResult aot_load_no_lock(char *lib_name)
             fclose(pf);
             goto load_error;
         }
-        if ((size_t)file_end < strlen(AOT_VERSION)) {
+        if ((size_t)file_end < footer_len) {
             fclose(pf);
             if (i == 0) {
                 goto invalid_base;
@@ -764,16 +769,16 @@ static AOTLoadResult aot_load_no_lock(char *lib_name)
         }
         file_sz = file_end;
         /*check aot complete.*/
-        if (fseek(pf, -strlen(AOT_VERSION), SEEK_END) != 0) {
+        if (fseek(pf, -(long)footer_len, SEEK_END) != 0) {
             fclose(pf);
             goto load_error;
         }
         memset(aot_version, 0, sizeof(aot_version));
-        if (fread(aot_version, strlen(AOT_VERSION), 1, pf) != 1) {
+        if (fread(aot_version, footer_len, 1, pf) != 1) {
             fclose(pf);
             goto load_error;
         }
-        if (memcmp(aot_version, AOT_VERSION, strlen(AOT_VERSION))) {
+        if (memcmp(aot_version, footer, footer_len)) {
             fclose(pf);
             if (i == 0) {
                 goto invalid_base;
