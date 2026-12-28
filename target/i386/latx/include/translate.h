@@ -1503,12 +1503,24 @@ TRANS_FUNC_DEF(salc);
 TRANS_FUNC_DEF(pclmulqdq);
 
 void tr_init(void *tb);
+typedef struct TrNumericWord {
+    uint32_t offset;
+    uint32_t word;
+} TrNumericWord;
+
+void tr_provenance_move_stub(TranslationBlock *tb, uint32_t old_offset,
+                             uint32_t new_offset);
 void tr_fini(bool check_the_extension); /* default TRUE */
+int latx_translation_cvt_opt(void);
 
 void tr_disasm(struct TranslationBlock *tb, int max_insns);
 void etb_add_succ(void* etb,int depth);
 int tr_translate_tb(struct TranslationBlock *tb);
 int tr_ir2_generate(struct TranslationBlock *tb);
+#ifdef CONFIG_LATX_OPT_PUSH_POP_TRANS
+bool latx_sp_merge_can_delay(IR1_INST *pir1);
+void latx_sp_merge_flush(void);
+#endif
 int label_dispose(TranslationBlock *tb, TRANSLATION_DATA *lat_ctx);
 int tr_ir2_assemble(const void *code_start_addr, const IR2_INST *pir2);
 #if defined(CONFIG_LATX_FLAG_REDUCTION) && \

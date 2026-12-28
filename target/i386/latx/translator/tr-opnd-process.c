@@ -11,6 +11,10 @@
 #include "lsenv.h"
 #include "translate.h"
 #include "larchintrin.h"
+#if defined(CONFIG_LATX_AOT) && defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64)
+#include "aot.h"
+#include "qemu/bswap.h"
+#endif
 
 int have_scq(void)
 {
@@ -150,23 +154,18 @@ void load_ireg_from_guest_addr(IR2_OPND opnd2, uint64 value)
 
     int32 hi32 = value >> 32;
     int32 lo32 = value & 0xffffffff;
+    bool wide_slot = hi32 || (lo32 & 0x80000000);
     la_lu12i_w(opnd2, lo32 >> 12);
     la_ori(opnd2, opnd2, lo32 & 0xfff);
-    if (hi32 || (lo32 & 0x80000000)) {
+    if (wide_slot) {
         la_lu32i_d(opnd2, hi32 & 0xfffff);
     }
     return;
 }
 #endif
 
-/**
-@load an ir1 immediate operand to a specific ir2 register operand
-@param the ir2 operand
-@param the ir1 immediate operand
-@return the ir2 register operand
-*/
 static void load_ireg_from_ir1_imm(IR2_OPND opnd2, IR1_OPND *opnd1,
-                                   EXTENSION_MODE em)
+                                  EXTENSION_MODE em)
 {
     lsassert(ir2_opnd_is_ireg(&opnd2));
     lsassert(ir1_opnd_is_imm(opnd1));
@@ -1715,12 +1714,13 @@ void set_high128_xreg_to_zero(IR2_OPND opnd)
     }
 
     index = mapped_ymm_index(opnd);
-    if (index >= 0) {
+    /* The exported AOT PC map only carries the stack delta. */
+    if (index >= 0 && !in_pre_translate) {
         lsenv->tr_data->ymmh_zero_pending |= UINT16_C(1) << index;
         return;
     }
 
-    /* Floating-point temporaries can be consumed as 256-bit values now. */
+    /* Temporaries and pretranslated code need the physical zero immediately. */
     emit_high128_clear(opnd);
 }
 

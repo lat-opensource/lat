@@ -125,6 +125,10 @@ static void handle_Operands(struct la_dt_insn *ret,
     }
     ret->x86.op_count = opcount;
     ret->x86.addr_size = instruction->address_width / 8;
+    ret->x86.disp_offset = instruction->raw.disp.offset;
+    ret->x86.disp_size = instruction->raw.disp.size / 8;
+    ret->x86.imm_offset = instruction->raw.imm[0].offset;
+    ret->x86.imm_size = instruction->raw.imm[0].size / 8;
 }
 
 static struct la_dt_insn *lazydis_get_from_insn(int64_t address,

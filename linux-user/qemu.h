@@ -118,6 +118,7 @@ extern struct image_info info1, *info;
 
 #if defined(CONFIG_LATX) && defined(TARGET_I386)
 #define PAGE_TUNNEL_LOADER PAGE_TARGET_1
+#define PAGE_LATC_PROGRAM PAGE_TARGET_2
 #endif
 
 #ifdef TARGET_I386

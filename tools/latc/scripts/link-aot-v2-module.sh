@@ -1,0 +1,91 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -lt 4 ] || [ "$#" -gt 6 ]; then
+    echo "usage: $0 LATC NATIVE_IMAGE RUNTIME_DIRECTORY OUTPUT [X86_GUEST [TBSET]]" >&2
+    exit 2
+fi
+
+latc=$1
+native_image=$2
+runtime_dir=$3
+output=$4
+guest=${5:-}
+tbset=${6:-}
+timing=${LATC_COMPILE_TIMING:-0}
+timing_source=${LATC_TRUSTED_SOURCE_BLAKE3_256:-unknown}
+if [ "$timing" -eq 1 ]; then
+    timing_start=$(date +%s%N)
+    timing_last=$timing_start
+fi
+
+report_timing()
+{
+    [ "$timing" -eq 1 ] || return 0
+    timing_now=$(date +%s%N)
+    echo "latc: compile timing source=$timing_source $1_ms=$(((timing_now - timing_last) / 1000000))" >&2
+    timing_last=$timing_now
+}
+
+report_duration()
+{
+    [ "$timing" -eq 1 ] || return 0
+    echo "latc: compile timing source=$timing_source $1_ms=$((($3 - $2) / 1000000))" >&2
+}
+script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+include_dir=$(dirname "$script_dir")/aot-v2/include
+case "$runtime_dir" in /*) ;; *) runtime_dir="$(pwd)/$runtime_dir";; esac
+case "$output" in /*) ;; *) output="$(pwd)/$output";; esac
+work=$(mktemp -d "${TMPDIR:-/tmp}/latc-aot-v2-link.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+if [ -n "$tbset" ]; then
+    "$latc" emit-aot-v2 "$native_image" "$work" "$guest" "$tbset" >/dev/null
+elif [ -n "$guest" ]; then
+    "$latc" emit-aot-v2 "$native_image" "$work" "$guest" >/dev/null
+else
+    "$latc" emit-aot-v2 "$native_image" "$work" >/dev/null
+fi
+report_timing emit_aot_v2
+link_phase_start=0
+if [ "$timing" -eq 1 ]; then
+    link_phase_start=$(date +%s%N)
+fi
+(
+    cd "$work"
+    umask 022
+    step_start=$link_phase_start
+    "${CC:-cc}" -I"$include_dir" -O2 -fPIC -c -o module-meta.o module.c
+    step_end=$(date +%s%N)
+    report_duration module_meta_compile "$step_start" "$step_end"
+    step_start=$step_end
+    "${CC:-cc}" -I"$include_dir" -fPIC -c -o module-text.o module.S
+    step_end=$(date +%s%N)
+    report_duration module_text_compile "$step_start" "$step_end"
+    step_start=$step_end
+    build_id=sha1
+    # Linker relaxation changes local-dispatch windows and PC-map offsets.
+    "${CC:-cc}" -shared -nostdlib -Wl,--no-relax \
+      -Wl,-z,defs -Wl,-z,now -Wl,-z,relro -Wl,-z,separate-code \
+      -Wl,--unique=.text.lat.tu -Wl,--unique=.rodata.lat.tb \
+      -Wl,--unique=.rodata.lat.guest \
+      -Wl,--unique=.rodata.lat.map \
+      -Wl,--unique=.rodata.lat.local \
+      -Wl,--unique=.data.rel.ro.lat.module \
+      -Wl,--version-script="$script_dir/../aot-v2/compiler/module.map" \
+      -Wl,--build-id="$build_id" -L"$runtime_dir" -Wl,--no-as-needed \
+      -l:liblat-aot-runtime.so.2 -o "$output" module-meta.o module-text.o
+    step_end=$(date +%s%N)
+    report_duration module_linker "$step_start" "$step_end"
+)
+chmod_start=0
+if [ "$timing" -eq 1 ]; then
+    chmod_start=$(date +%s%N)
+fi
+chmod go-w "$output"
+chmod_end=$(date +%s%N)
+report_duration module_protect "$chmod_start" "$chmod_end"
+if [ "$timing" -eq 1 ]; then
+    timing_now=$(date +%s%N)
+    echo "latc: compile timing source=$timing_source link_total_ms=$(((timing_now - timing_start) / 1000000))" >&2
+fi

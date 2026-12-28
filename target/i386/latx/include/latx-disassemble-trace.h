@@ -124,6 +124,10 @@ struct dt_x86 {
     uint8_t rex;
     uint8_t op_count;
     uint8_t modrm;
+    uint8_t disp_offset;
+    uint8_t disp_size;
+    uint8_t imm_offset;
+    uint8_t imm_size;
     dt_cs_x86_op operands[8];
     dt_x86_avx_cc avx_cc;
 };
@@ -155,6 +159,7 @@ void disassemble_trace_loop(const uint8_t *code, size_t code_size,
 void lacapstone_init(int abi_bits);
 void nextcapstone_init(int abi_bits);
 void gitcapstone_init(int abi_bits);
+void gitcapstone_thread_init(void);
 void lazydis_init(int abi_bits);
 int lacapstone_get(const uint8_t *code, size_t code_size,
         uint64_t address,

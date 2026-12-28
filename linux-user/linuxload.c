@@ -5,6 +5,10 @@
 
 #include "qemu.h"
 
+#ifdef CONFIG_LATX
+#include "latc-aot-provider.h"
+#endif
+
 #define NGROUPS 32
 
 /* ??? This should really be somewhere else.  */
@@ -46,7 +50,11 @@ static int prepare_binprm(struct linux_binprm *bprm)
     if(!S_ISREG(mode)) {	/* Must be regular file */
         return(-EACCES);
     }
-    if(!(mode & 0111)) {	/* Must have at least one execute bit set */
+    if (!(mode & 0111)
+#ifdef CONFIG_LATX
+        && !latc_aot_provider_source_is_fd(bprm->src.fd)
+#endif
+        ) {	/* Must have at least one execute bit set */
         return(-EACCES);
     }
 

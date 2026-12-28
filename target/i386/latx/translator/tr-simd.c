@@ -1057,6 +1057,62 @@ bool translate_mulps(IR1_INST *pir1)
 
 bool translate_mulsd(IR1_INST *pir1)
 {
+    if (SHBR_FUSED_MEM64_PAIR(pir1)) {
+        return true;
+    }
+    if (SHBR_FUSE_MEM64_PAIR(pir1)) {
+        IR1_INST *second = pir1 + 1;
+        IR1_OPND *src_mem = ir1_get_opnd(pir1, 1);
+        int offset;
+        IR2_OPND mem = convert_mem(src_mem, &offset);
+
+        IR2_OPND dest =
+            load_freg128_from_ir1(ir1_get_opnd(pir1, 0));
+        IR2_OPND src = ra_alloc_ftemp();
+        gen_test_page_flag(mem, offset, PAGE_READ, 8);
+        la_fld_d(src, mem, offset);
+        bool restore_zero = SHBR_RESTORE_64(pir1);
+        if (SHBR_ON_64(pir1) || restore_zero) {
+            la_fmul_d(dest, dest, src);
+            if (restore_zero) {
+                clear_xmm_high64(dest);
+            }
+        } else {
+            IR2_OPND temp = ra_alloc_ftemp();
+            la_fmul_d(temp, dest, src);
+            if (option_enable_lasx) {
+                la_xvinsve0_d(dest, temp, 0);
+            } else {
+                la_vextrins_d(dest, temp, 0);
+            }
+        }
+
+        IR2_OPND ir2_opnd_addr;
+        ir2_opnd_build(&ir2_opnd_addr, IR2_OPND_IMM, ir1_addr(second));
+        la_x86_inst(ir2_opnd_addr);
+        mem = mem_imm_add_disp(mem, &offset, 8);
+        gen_test_page_flag(mem, offset, PAGE_READ, 8);
+
+        dest = load_freg128_from_ir1(ir1_get_opnd(second, 0));
+        src = ra_alloc_ftemp();
+        la_fld_d(src, mem, offset);
+        restore_zero = SHBR_RESTORE_64(second);
+        if (SHBR_ON_64(second) || restore_zero) {
+            la_fmul_d(dest, dest, src);
+            if (restore_zero) {
+                clear_xmm_high64(dest);
+            }
+        } else {
+            IR2_OPND temp = ra_alloc_ftemp();
+            la_fmul_d(temp, dest, src);
+            if (option_enable_lasx) {
+                la_xvinsve0_d(dest, temp, 0);
+            } else {
+                la_vextrins_d(dest, temp, 0);
+            }
+        }
+        return true;
+    }
     lsassert(ir1_opnd_is_xmm(ir1_get_opnd(pir1, 0)));
     IR2_OPND dest = load_freg128_from_ir1(ir1_get_opnd(pir1, 0));
     IR2_OPND src = load_freg128_from_ir1(ir1_get_opnd(pir1, 1));
@@ -1628,10 +1684,19 @@ bool translate_unpckhps(IR1_INST *pir1)
 
 bool translate_shufps(IR1_INST *pir1)
 {
-    lsassert(ir1_opnd_is_xmm(ir1_get_opnd(pir1, 0)));
-    IR2_OPND dest = load_freg128_from_ir1(ir1_get_opnd(pir1, 0));
-    IR2_OPND src = load_freg128_from_ir1(ir1_get_opnd(pir1, 1));
-    uint64_t imm8 = ir1_opnd_uimm(ir1_get_opnd(pir1, 2));
+    IR1_OPND *dst_opnd = ir1_get_opnd(pir1, 0);
+    IR1_OPND *src_opnd = ir1_get_opnd(pir1, 1);
+    lsassert(ir1_opnd_is_xmm(dst_opnd));
+    IR2_OPND dest = load_freg128_from_ir1(dst_opnd);
+    uint8_t imm8 = ir1_opnd_uimm(ir1_get_opnd(pir1, 2));
+    if (ir1_opnd_is_xmm(src_opnd) &&
+        ir1_opnd_base_reg_num(dst_opnd) == ir1_opnd_base_reg_num(src_opnd)) {
+        /* Both pairs of output lanes select from the same vector. */
+        la_vshuf4i_w(dest, dest, imm8);
+        return true;
+    }
+
+    IR2_OPND src = load_freg128_from_ir1(src_opnd);
     IR2_OPND temp1 = ra_alloc_ftemp();
     IR2_OPND temp2 = ra_alloc_ftemp();
     la_vshuf4i_w(temp1, dest, imm8);

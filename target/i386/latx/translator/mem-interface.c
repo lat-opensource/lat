@@ -14,7 +14,6 @@
 #include "aot.h"
 #include "latx-options.h"
 #include "imm-cache.h"
-
 __attribute__((unused))
 static void print_debug_info(void)
 {
@@ -148,6 +147,11 @@ static IR2_OPND adjust_dest(IR2_OPND dest_op, IR2_OPND *arg_dest_op,
 
     la_bstrpick_d(ret_dest_op, dest_op, 31, 0);
     return ret_dest_op;
+}
+
+static void load_mem_displacement(IR2_OPND dest, longx offset)
+{
+    li_guest_addr(dest, offset);
 }
 
 /**
@@ -525,7 +529,7 @@ imm_cache_exit:
         break;
     /* offset */
     case 1:
-        li_guest_addr(dest_op, offset);
+        load_mem_displacement(dest_op, offset);
         break;
     /* index * scale */
     case 2:
@@ -535,12 +539,12 @@ imm_cache_exit:
     /* index * scale + offset */
     case 3:
         if (ir2_opnd_is_itemp(&dest_op)) {
-            li_guest_addr(dest_op, offset);
+            load_mem_displacement(dest_op, offset);
             index_add_base(dest_op, dest_op,
                     index_op, ir1_opnd_scale(opnd1));
         } else {
             temp_op = ra_alloc_itemp();
-            li_guest_addr(temp_op, offset);
+            load_mem_displacement(temp_op, offset);
             index_add_base(dest_op, temp_op,
                     index_op, ir1_opnd_scale(opnd1));
             ra_free_temp(temp_op);

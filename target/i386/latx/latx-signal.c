@@ -155,7 +155,7 @@ void unlink_indirect_jmp(CPUArchState *env, TranslationBlock *tb, ucontext_t *uc
          */
         insn = qatomic_read((uint32_t *)(jmp_rx + INS_SIZE));
         jmp_rw += INS_SIZE;
-    } 
+    }
 #endif
 
 #ifdef CONFIG_LATX_FAST_JMPCACHE
