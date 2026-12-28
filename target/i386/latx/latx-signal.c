@@ -10,11 +10,8 @@
  * @brief For JRRA-unlink
  */
 #include "common.h"
-#include "reg-alloc.h"
 #include "translate.h"
 #include "latx-signal.h"
-#include "qemu/cacheflush.h"
-#include "exec/tb-lookup.h"
 #include "loongarch-extcontext.h"
 
 #ifdef CONFIG_LATX_TU
@@ -96,24 +93,39 @@ void unlink_direct_jmp(TranslationBlock *tb) /* TODO */
     }
 }
 
-void link_indirect_jmp(CPUArchState *env)
+static void interrupt_indirect_glue(ucontext_t *uc, uintptr_t glue,
+                                    uintptr_t end)
 {
-    uintptr_t jmp_rw = env->insn_save[0];
-    qatomic_set((uint32_t *)jmp_rw, env->insn_save[1]);
-    env->insn_save[0] = 0;
-    flush_idcache_range(jmp_rw, jmp_rw, 4);
+    uintptr_t pc = UC_PC(uc);
+    if (pc < glue || pc >= end || end - glue <= LATX_INDIRECT_EXIT_GUARD_SIZE) {
+        return;
+    }
+
+    /* The guard's forward BNE encodes the end of both cache hit paths. */
+    const uint32_t *guard = (const uint32_t *)glue;
+    uint32_t load = guard[0];
+    uint32_t branch = guard[1];
+    if ((load & 0xffc00000u) != 0x2a400000u ||
+        (branch & 0xfc00001fu) != 0x5c000000u ||
+        (load & 31) != ((branch >> 5) & 31)) {
+        return;
+    }
+    int32_t words = sextract32(branch, 10, 16);
+    if (words <= 0) {
+        return;
+    }
+    uintptr_t miss_offset = (1 + words) * sizeof(uint32_t);
+    if (miss_offset <= end - glue - sizeof(uint32_t) && pc - glue < miss_offset) {
+        /* The interrupted lookup only clobbered scratch registers, not UD1. */
+        UC_PC(uc) = glue + miss_offset;
+    }
 }
 
-void unlink_indirect_jmp(CPUArchState *env, TranslationBlock *tb, ucontext_t *uc)
+static void interrupt_indirect_jmp(TranslationBlock *tb, ucontext_t *uc)
 {
-    IR2_INST *pir2 = generate_andi(zero_ir2_opnd, zero_ir2_opnd, 0);
-    uint32_t nop = ir2_assemble(pir2);
-    uintptr_t offset = tb->jmp_indirect;
     uintptr_t tc_ptr = (uintptr_t)tb->tc.ptr;
-    uintptr_t jmp_rx = tc_ptr + offset;
-    uintptr_t jmp_rw = jmp_rx - tcg_splitwx_diff;
+    uintptr_t glue = tc_ptr + tb->jmp_indirect;
 
-#define INS_SIZE 4
 #ifdef CONFIG_LATX_JRRA
 #define SCR_MASK 0xffffff80
 #define SCR_CODE 0x00000c00
@@ -133,98 +145,25 @@ void unlink_indirect_jmp(CPUArchState *env, TranslationBlock *tb, ucontext_t *uc
      *                / bne       itmp0,$x,3
      * set epc to b -   scr2gr    itmp0,$scr1
      *                \ jirl      $zero,itmp0,0
-     *    jmp_rx  -->   b ...
+     *    glue    -->   ld.hu ...
      */
 
-    if ((UC_PC(uc) > jmp_rx - INS_SIZE * 4) && UC_PC(uc) < jmp_rx) {
-        uint32_t insn_scr0 = qatomic_read((uint32_t *)(jmp_rx - INS_SIZE * 4));
-        uint32_t insn_scr1 = qatomic_read((uint32_t *)(jmp_rx - INS_SIZE * 2));
+    const uint32_t *entry = (const uint32_t *)glue;
+    if (tb->jmp_indirect >= 4 * sizeof(*entry) &&
+        UC_PC(uc) > glue - 4 * sizeof(*entry) && UC_PC(uc) < glue) {
+        uint32_t insn_scr0 = entry[-4];
+        uint32_t insn_scr1 = entry[-2];
         if ((insn_scr0 & SCR_MASK) == SCR_CODE &&
             (insn_scr1 & SCR_MASK) == SCR_CODE) {
-                UC_PC(uc) = jmp_rx;
+            UC_PC(uc) = glue;
         }
     }
 #endif
 
-    uint32_t insn = qatomic_read((uint32_t *)jmp_rx);
-#ifdef CONFIG_LATX_LARGE_CC
-    if ((insn & 0xfe000000) == 0x1e000000) {
-        /*
-         * pcaddu18i
-         * jirl
-         */
-        insn = qatomic_read((uint32_t *)(jmp_rx + INS_SIZE));
-        jmp_rw += INS_SIZE;
-    } 
-#endif
-
-#ifdef CONFIG_LATX_FAST_JMPCACHE
-#ifdef CONFIG_LATX_GLUE_MASK
-    /* Glue-masked fast jmpcache lands in jirl after 12 instructions. */
-    insn = qatomic_read((uint32_t *)(jmp_rx + INS_SIZE * 11));
-    jmp_rw += INS_SIZE * 11;
-#else
-    /* Unmasked fast jmpcache reaches jirl after the eight-instruction hit path. */
-    insn = qatomic_read((uint32_t *)(jmp_rx + INS_SIZE * 7));
-    jmp_rw += INS_SIZE * 7;
-#endif
-#else
-    CPUState *cpu = env_cpu(env);
-    uint32_t parallel = cpu->tcg_cflags & CF_PARALLEL;
-    if (!close_latx_parallel && !parallel) {
-        /*
-         * srli.d    itmp6,$x,16
-         * xor       itmp6,$x,itmp6
-         * bstrpick.d  itmp6,itmp6,15,0
-         * alsl.d    itmp6,itmp6,$fp,3
-         * ld.d      itmp1,itmp6,0
-         * bne       itmp1,$x,3
-         * ld.d      itmp1,itmp6,8
-         * jirl      $zero,itmp1,0
-         */
-        insn = qatomic_read((uint32_t *)(jmp_rx + INS_SIZE * 7));
-        jmp_rw += INS_SIZE * 7;
-    }
-#endif
-
-    env->insn_save[0] = jmp_rw;
-    env->insn_save[1] = insn;
-    qatomic_set((uint32_t *)jmp_rw, nop);
-
-    flush_idcache_range(jmp_rx, jmp_rw, 4);
+    interrupt_indirect_glue(uc, glue, tc_ptr + tb->tc.size);
 }
 
-bool signal_in_glue(CPUArchState *env, ucontext_t *uc)
-{
-    TranslationBlock *tb;
-    target_ulong pc;
-    uint32_t hash;
-    uintptr_t epc;
-    CPUState *cpu;
-
-    epc = (uintptr_t)UC_PC(uc);
-    if (epc < indirect_jmp_glue || epc >= ss_match_fail_native) {
-        return false;
-    }
-
-    pc = uc->uc_mcontext.__gregs[reg_statics_map[S_UD1]];
-    hash = tb_jmp_cache_hash_func(pc);
-    cpu = env_cpu(env);
-    tb = qatomic_rcu_read(&cpu->tb_jmp_cache[hash]);
-
-    if (likely(tb && tb->pc == pc)) {
-        if (use_indirect_jmp(tb) && tb->jmp_indirect != TB_JMP_RESET_OFFSET_INVALID) {
-            unlink_indirect_jmp(env, tb, uc);
-        } else {
-            unlink_direct_jmp(tb);
-        }
-    }
-
-    return true;
-}
-
-static void unlink_tb_jmp(CPUArchState *env, TranslationBlock *current_tb,
-                          ucontext_t *uc)
+static void unlink_tb_jmp(TranslationBlock *current_tb, ucontext_t *uc)
 {
 #ifdef CONFIG_LATX_TU
     if (current_tb->bool_flags & IS_TU_SPLIT) {
@@ -245,22 +184,26 @@ static void unlink_tb_jmp(CPUArchState *env, TranslationBlock *current_tb,
     }
 #endif
     if (use_indirect_jmp(current_tb) &&
-            current_tb->jmp_indirect != TB_JMP_RESET_OFFSET_INVALID) {
-        unlink_indirect_jmp(env, current_tb, uc);
+        current_tb->jmp_indirect != TB_JMP_RESET_OFFSET_INVALID &&
+        current_tb->jmp_indirect < current_tb->tc.size &&
+        !(current_tb->jmp_indirect & (sizeof(uint32_t) - 1))) {
+        interrupt_indirect_jmp(current_tb, uc);
     } else {
         unlink_direct_jmp(current_tb);
     }
 }
 
-void tb_exit_to_qemu(CPUArchState *env, ucontext_t *uc)
+void tb_exit_to_qemu(ucontext_t *uc)
 {
     TranslationBlock *current_tb = NULL;
     uintptr_t pc = (uintptr_t)UC_PC(uc);
 
     current_tb = tcg_tb_lookup(pc);
     if (current_tb) {
-        unlink_tb_jmp(env, current_tb, uc);
-    } else if (!signal_in_glue(env, uc)) {
+        unlink_tb_jmp(current_tb, uc);
+    } else if (pc >= indirect_jmp_glue && pc < ss_match_fail_native) {
+        interrupt_indirect_glue(uc, indirect_jmp_glue, ss_match_fail_native);
+    } else {
         /*
          * A leaf C helper is called directly from translated code, so the
          * saved return address points into its translated caller. A lookup
@@ -269,7 +212,7 @@ void tb_exit_to_qemu(CPUArchState *env, ucontext_t *uc)
          */
         current_tb = tcg_tb_lookup(UC_GR(uc)[1] - sizeof(uint32_t));
         if (current_tb) {
-            unlink_tb_jmp(env, current_tb, uc);
+            unlink_tb_jmp(current_tb, uc);
         } else {
 #ifdef SIGNAL_UNLINK_DBG
             fprintf(stderr, "lhl-debug %s current_tb NULL pid %d\n", __func__, getpid());

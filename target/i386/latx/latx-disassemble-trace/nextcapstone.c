@@ -50,6 +50,10 @@ struct la_dt_insn *nextcapstone_get_from_insn(cs_insn *inputinfo,
     }
     ret->x86.addr_size = inputinfo->detail->x86.addr_size;
     ret->x86.rex = inputinfo->detail->x86.rex;
+    ret->x86.disp_offset = 0;
+    ret->x86.disp_size = 0;
+    ret->x86.imm_offset = 0;
+    ret->x86.imm_size = 0;
     ret->x86.op_count = inputinfo->detail->x86.op_count;
     for (int i = 0; i < 8; i++) {
         int otype = inputinfo->detail->x86.operands[i].type; 

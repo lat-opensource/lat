@@ -14,6 +14,9 @@
 #include "latx-disassemble-trace.h"
 #include "insts-pattern.h"
 #include "lsenv.h"
+#ifdef CONFIG_LATX_AOT
+#include "ts.h"
+#endif
 
 #if defined(CONFIG_LATX_KZT)
 #include "bridge.h"
@@ -112,7 +115,7 @@ extern int GPR_USEDEF_TO_SAVE;
 extern int FPR_USEDEF_TO_SAVE;
 extern int XMM_USEDEF_TO_SAVE;
 #endif
-csh handle[2];
+__thread csh handle[2];
 
 #ifdef CONFIG_LATX_CAPSTONE_GIT
 int (*la_disa_v1)(const uint8_t *code, size_t code_size,
@@ -334,6 +337,16 @@ static void __attribute__((__constructor__)) x86tomisp_ir1_init(void)
 #endif
 };
 
+bool ir1_static_export_rejected(const IR1_INST *ir1)
+{
+#ifdef CONFIG_LATX_AOT
+    return aot_static_export_mode == AOT_STATIC_EXPORT_ALLOW_MISSING &&
+        ir1_static_vector_rejection(ir1->info, CODEIS64);
+#else
+    return false;
+#endif
+}
+
 ADDRX ir1_disasm(IR1_INST *ir1, uint8_t *addr, ADDRX t_pc, int ir1_num,
                  void *pir1_base)
 {
@@ -385,6 +398,23 @@ ADDRX ir1_disasm(IR1_INST *ir1, uint8_t *addr, ADDRX t_pc, int ir1_num,
         fprintf(stderr, "ERROR : disasm, ADDR : 0x%" PRIx64 "\n", (uint64_t)t_pc);
         exit(-1);
     }
+
+#ifdef CONFIG_LATX_AOT
+    if (aot_static_export_mode != AOT_STATIC_EXPORT_DISABLED) {
+        const char *reason = ir1_static_vector_rejection(info, CODEIS64);
+        if (reason) {
+            fprintf(stderr, "latc: unsupported static instruction pc=0x%"
+                    PRIx64 " reason=%s bytes=", (uint64_t)t_pc, reason);
+            for (unsigned int i = 0; i < info->size; i++) {
+                fprintf(stderr, "%02x", info->bytes[i]);
+            }
+            fprintf(stderr, "\n");
+            if (aot_static_export_mode == AOT_STATIC_EXPORT_STRICT) {
+                exit(EXIT_FAILURE);
+            }
+        }
+    }
+#endif
 
     disassemble_trace_cmp(addr, 15, (uint64_t)t_pc, 1, info, CODEIS64);
 
@@ -531,6 +561,16 @@ int ir1_index_reg_is_ymm(IR1_OPND *opnd)
     dt_x86_reg index = opnd->mem.index;
 
     return dt_X86_REG_YMM0 <= index && index <= dt_X86_REG_YMM15;
+}
+
+int ir1_opnd_index_is_gpr(const IR1_OPND *opnd)
+{
+    IR1_OPND index = {
+        .type = dt_X86_OP_REG,
+        .reg = opnd->mem.index,
+    };
+
+    return ir1_opnd_is_gpr(&index);
 }
 
 
@@ -1437,7 +1477,7 @@ int ir1_opnd_is_gpr_used(IR1_OPND *opnd, uint8_t gpr_index)
 #endif
             return ir1_opnd_base_reg_num(opnd) == gpr_index;
         }
-        if (ir1_opnd_has_index(opnd)) {
+        if (ir1_opnd_has_index(opnd) && ir1_opnd_index_is_gpr(opnd)) {
             return ir1_opnd_index_reg_num(opnd) == gpr_index;
         }
     }
@@ -1739,8 +1779,31 @@ int ir1_is_syscall(IR1_INST *ir1)
     }
 }
 
+bool ir1_is_terminal_trap(IR1_INST *ir1)
+{
+    switch (ir1_opcode(ir1)) {
+    case dt_X86_INS_INT3:
+#if defined(CONFIG_LATX_KZT)
+        if (CODEIS64 && latx_kzt_runtime_enabled() &&
+            kzt_is_registered_onebridge(ir1_addr(ir1))) {
+            return false;
+        }
+#endif
+        return true;
+    case dt_X86_INS_UD0:
+    case dt_X86_INS_UD1:
+    case dt_X86_INS_UD2:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool ir1_is_tb_ending(IR1_INST *ir1)
 {
+    if (ir1_is_terminal_trap(ir1)) {
+        return true;
+    }
 #if defined(CONFIG_LATX_KZT)
     if (CODEIS64 && latx_kzt_runtime_enabled() &&
         ir1_opcode(ir1) == dt_X86_INS_INT3 &&

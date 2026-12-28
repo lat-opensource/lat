@@ -186,6 +186,12 @@ static QemuMutex rcu_call_lock;
 static int rcu_call_count;
 static QemuEvent rcu_call_ready_event;
 static bool atfork_child_deferred;
+
+static bool sandbox_user_ns_mode(void)
+{
+    return g_strcmp0(g_getenv("SBX_USER_NS"), "1") == 0 ||
+        g_strcmp0(g_getenv("LATX_AOT_V2_DEFER_WORKERS"), "1") == 0;
+}
 static bool call_rcu_thread_started;
 
 static void rcu_start_call_thread(void);
@@ -423,6 +429,11 @@ void rcu_restore_atfork_child_defer(bool deferred)
     atfork_child_deferred = deferred;
 }
 
+bool rcu_atfork_child_is_deferred(void)
+{
+    return atfork_child_deferred;
+}
+
 void rcu_start_deferred_thread(void)
 {
     if (atfork_child_deferred) {
@@ -470,6 +481,9 @@ static void rcu_init_child(void)
     }
 
     memset(&registry, 0, sizeof(registry));
+    if (sandbox_user_ns_mode()) {
+        atfork_child_deferred = true;
+    }
     /* The queue lock froze complete links and their pending count at fork.
      * Preserve queued callbacks; callbacks already dispatched are not replayed.
      */
@@ -509,7 +523,7 @@ static void __attribute__((__constructor__)) rcu_init(void)
      * on-demand start until its namespace child enters the nested user
      * namespace.
      */
-    atfork_child_deferred = g_strcmp0(g_getenv("SBX_USER_NS"), "1") == 0;
+    atfork_child_deferred = sandbox_user_ns_mode();
     rcu_init_complete(false);
 #else
     rcu_init_complete(true);

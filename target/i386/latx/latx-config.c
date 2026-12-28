@@ -17,6 +17,10 @@
 #include "trace.h"
 #include "translate.h"
 #include "latx-config.h"
+#include "lat-aot-v2.h"
+#ifdef TARGET_X86_64
+#include "latc-aot-v2-runner.h"
+#endif
 #include "syscall-tunnel.h"
 #include "imm-cache.h"
 #if defined(CONFIG_LATX_KZT)
@@ -470,7 +474,7 @@ static void global_register_init(void)
     scr3_ir2_opnd = INIT_RA(IR2_OPND_SCR, 3);
 }
 
-static GHashTable *ht_pc_thunk;
+static __thread GHashTable *ht_pc_thunk;
 
 void ht_pc_thunk_insert(uint32_t thunk_addr, int reg_index)
 {
@@ -544,8 +548,23 @@ __thread ENV *lsenv;
 #ifdef CONFIG_LATX_FAST_JMPCACHE
 typedef struct LatxFastJmpCache {
     struct rcu_head rcu;
+    LatxAotV2FastTB aot_v2_entries[TB_JMP_CACHE_SIZE];
+    uint64_t aot_v2_guest_slots[LAT_AOT_V2_CONTEXT_GUEST_SLOT_LIMIT];
     FastTB entries[TB_JMP_CACHE_SIZE];
+    const void *aot_v2_guest_slots_owner;
+    uint64_t aot_v2_guest_slots_generation;
 } LatxFastJmpCache;
+
+_Static_assert(offsetof(LatxFastJmpCache, entries) ==
+               offsetof(LatxFastJmpCache, aot_v2_guest_slots) +
+               sizeof_field(LatxFastJmpCache, aot_v2_guest_slots),
+               "AOT guest slots must immediately precede the ordinary cache");
+
+static LatxFastJmpCache *latx_fast_jmp_cache_from_entries(void *ptr)
+{
+    FastTB (*entries)[TB_JMP_CACHE_SIZE] = ptr;
+    return container_of(entries, LatxFastJmpCache, entries);
+}
 
 static void latx_fast_jmp_cache_free(LatxFastJmpCache *cache)
 {
@@ -554,15 +573,11 @@ static void latx_fast_jmp_cache_free(LatxFastJmpCache *cache)
 
 void latx_fast_jmp_cache_free_rcu(void *ptr)
 {
-    FastTB (*entries)[TB_JMP_CACHE_SIZE];
-    LatxFastJmpCache *cache;
-
     if (ptr == NULL) {
         return;
     }
 
-    entries = ptr;
-    cache = container_of(entries, LatxFastJmpCache, entries);
+    LatxFastJmpCache *cache = latx_fast_jmp_cache_from_entries(ptr);
     call_rcu(cache, latx_fast_jmp_cache_free, rcu);
 }
 
@@ -571,6 +586,11 @@ void latx_fast_jmp_cache_add(CPUState *cs, int h, struct TranslationBlock *tb)
     X86CPU *cpu = X86_CPU(cs);
     CPUX86State *env = &cpu->env;
     FastTB *fast_jmp_cache = (FastTB *)env->tb_jmp_cache_ptr;
+#ifdef TARGET_X86_64
+    LatxAotV2FastTB *aot_cache = env->aot_v2_jmp_cache_ptr;
+    qatomic_set(&aot_cache[h].ordinary_coverage_counter,
+                latc_aot_v2_observe_fast_miss(env, tb->pc, tb_cflags(tb)));
+#endif
     qatomic_set(&fast_jmp_cache[h].ptr, tb->tc.ptr);
     qatomic_set(&fast_jmp_cache[h].pc, tb->pc);
 }
@@ -581,6 +601,8 @@ void latx_fast_jmp_cache_clear(CPUState *cs, int h)
     CPUX86State *env = &cpu->env;
     FastTB *fast_jmp_cache = (FastTB *)env->tb_jmp_cache_ptr;
     qatomic_set(&fast_jmp_cache[h].pc, FASTTB_INVALID_PC);
+    LatxAotV2FastTB *aot_v2_cache = env->aot_v2_jmp_cache_ptr;
+    qatomic_set(&aot_v2_cache[h].pc, FASTTB_INVALID_PC);
 }
 
 void latx_fast_jmp_cache_clear_all(CPUState *cs)
@@ -588,10 +610,79 @@ void latx_fast_jmp_cache_clear_all(CPUState *cs)
     X86CPU *cpu = X86_CPU(cs);
     CPUX86State *env = &cpu->env;
     FastTB *fast_jmp_cache = (FastTB *)env->tb_jmp_cache_ptr;
+    LatxAotV2FastTB *aot_v2_cache = env->aot_v2_jmp_cache_ptr;
 
     for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
         fast_jmp_cache[i].pc = FASTTB_INVALID_PC;
         fast_jmp_cache[i].ptr = NULL;
+        aot_v2_cache[i].pc = FASTTB_INVALID_PC;
+        aot_v2_cache[i].ptr = NULL;
+    }
+}
+
+void latx_aot_v2_fast_jmp_cache_add(CPUState *cs, int h,
+                                    unsigned long guest_pc, const void *ptr,
+                                    const void *context,
+                                    const uint64_t *generation_address,
+                                    uint64_t generation,
+                                    const uint64_t *guest_slots_end,
+                                    uint64_t guest_slot_count)
+{
+    CPUX86State *env = cs->env_ptr;
+    LatxAotV2FastTB *entry = &((LatxAotV2FastTB *)
+        env->aot_v2_jmp_cache_ptr)[h];
+
+    qatomic_set(&entry->pc, FASTTB_INVALID_PC);
+    qatomic_set(&entry->ptr, ptr);
+    qatomic_set(&entry->context, context);
+    qatomic_set(&entry->generation_address, generation_address);
+    qatomic_set(&entry->generation, generation);
+    qatomic_set(&entry->guest_slots_end, guest_slots_end);
+    qatomic_set(&entry->guest_slot_count, guest_slot_count);
+    qatomic_set(&entry->pc, guest_pc);
+}
+
+void latx_aot_v2_fast_jmp_cache_set_context(CPUState *cs,
+                                            const void *context)
+{
+    CPUX86State *env = cs->env_ptr;
+    qatomic_set(&env->aot_v2_current_context, context);
+}
+
+void latx_aot_v2_fast_jmp_cache_install_slots(CPUState *cs, const void *owner,
+                                             uint64_t generation,
+                                             const uint64_t *slots_end,
+                                             uint64_t count)
+{
+    if (!count) {
+        return;
+    }
+    CPUX86State *env = cs->env_ptr;
+    LatxFastJmpCache *cache = latx_fast_jmp_cache_from_entries(
+        env->tb_jmp_cache_ptr);
+    /* The caller holds the instance reader. The slots and this record belong
+     * to this CPU; releasing the reader only clears the execution context.
+     */
+    if (cache->aot_v2_guest_slots_owner == owner &&
+        cache->aot_v2_guest_slots_generation == generation) {
+        return;
+    }
+    uint64_t *slots = env->tb_jmp_cache_ptr;
+    if (count == 1) {
+        slots[-1] = slots_end[-1];
+    } else {
+        memcpy(slots - count, slots_end - count, count * sizeof(*slots));
+    }
+    cache->aot_v2_guest_slots_owner = owner;
+    cache->aot_v2_guest_slots_generation = generation;
+}
+
+void latx_aot_v2_fast_jmp_cache_forget_slots(CPUState *cs)
+{
+    CPUX86State *env = cs->env_ptr;
+    if (env->tb_jmp_cache_ptr) {
+        latx_fast_jmp_cache_from_entries(env->tb_jmp_cache_ptr)
+            ->aot_v2_guest_slots_owner = NULL;
     }
 }
 
@@ -608,8 +699,12 @@ bool latx_fast_jmp_cache_init(void *env)
     fast_jmp_cache = cache->entries;
     for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
         fast_jmp_cache[i].pc = FASTTB_INVALID_PC;
+        cache->aot_v2_entries[i].pc = FASTTB_INVALID_PC;
     }
     x86env->tb_jmp_cache_ptr = fast_jmp_cache;
+    x86env->aot_v2_jmp_cache_ptr = cache->aot_v2_entries;
+    x86env->aot_v2_current_context = NULL;
+    x86env->aot_v2_coverage_probe = NULL;
 
     return true;
 }
@@ -728,6 +823,7 @@ void latx_lsenv_destroy(void)
     TRANSLATION_DATA *t = &tr_data_real;
 
     free(t->ir2_inst_array);
+    g_clear_pointer(&t->numeric_provenance, g_hash_table_destroy);
     if (t->imm_cache) {
         free(t->imm_cache->bucket);
         free(t->imm_cache);
@@ -740,22 +836,26 @@ void latx_lsenv_destroy(void)
     lsenv = NULL;
 }
 
-void latx_lsenv_init(CPUArchState *env)
+void latx_lsenv_init_translation_thread(CPUArchState *env)
 {
+    ht_pc_thunk_init();
     lsenv = &lsenv_real;
     lsenv->cpu_state = env;
     lsenv->tr_data = &tr_data_real;
 #ifdef CONFIG_LATX_TU
     tu_control_init();
 #endif
+}
+
+void latx_lsenv_init(CPUArchState *env)
+{
+    latx_lsenv_init_translation_thread(env);
 
     if (option_dump) {
         qemu_log("[LATX] env init : %p\n", lsenv->cpu_state);
     }
     env->mode_fpu = 1;
     env->fpu_clobber = false;
-    env->insn_save[0] = 0;
-    env->insn_save[1] = 0;
 #ifdef CONFIG_LATX
 #ifdef TARGET_X86_64
     env->sys.codemode = LATX_DT_X64;

@@ -19,6 +19,8 @@
 #include "hbr.h"
 #include "jrra-translator.h"
 
+#include <sys/uio.h>
+
 #if defined(CONFIG_LATX_KZT)
 #include "wrapper.h"
 #include "debug.h"
@@ -724,6 +726,21 @@ bool translate_callthunk(IR1_INST *pir1)
 
 static uint64_t hacking_addr;
 
+static bool read_hacking_addr(uint64_t *value)
+{
+    struct iovec local = { .iov_base = value, .iov_len = sizeof(*value) };
+    struct iovec remote = {
+        .iov_base = (void *)(uintptr_t)0x7ffe1000,
+        .iov_len = sizeof(*value),
+    };
+    ssize_t bytes = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    if (getenv("LATX_TRACE_WINE_DISPATCHER")) {
+        fprintf(stderr, "latx: hacking addr pid=%d bytes=%zd value=0x%llx\n",
+                getpid(), bytes, (unsigned long long)*value);
+    }
+    return bytes == sizeof(*value);
+}
+
 bool translate_callin(IR1_INST *pir1)
 {
     /* 1. set successor x86 address */
@@ -740,13 +757,18 @@ bool translate_callin(IR1_INST *pir1)
         )
     {
         if (!hacking_addr) {
-            hacking_addr = *(uint64_t *)0x7ffe1000;
+            read_hacking_addr(&hacking_addr);
         }
         if (hacking_addr) {
             IR2_OPND asd = ra_alloc_label();
             la_bnez(succ_x86_addr_opnd, asd);
             li_d(succ_x86_addr_opnd, hacking_addr);
             la_label(asd);
+        } else {
+            IR2_OPND resolved = ra_alloc_label();
+            la_bnez(succ_x86_addr_opnd, resolved);
+            li_d(succ_x86_addr_opnd, LATX_WINE_DISPATCHER_PTR_ADDR);
+            la_label(resolved);
         }
     }
 
