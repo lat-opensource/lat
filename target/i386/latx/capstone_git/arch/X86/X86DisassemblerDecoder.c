@@ -1932,6 +1932,20 @@ static int readOperands(struct InternalInstruction* insn)
 						v2FromEVEX4of4(insn->vectorExtensionPrefix[3]))
 					insn->sibIndex = (SIBIndex)(insn->sibIndex + 16);
 
+				/* AVX2 gathers require distinct register numbers, even
+				 * when destination and index use different vector widths. */
+				if (insn->vectorExtensionType == TYPE_VEX_3B) {
+					unsigned index = insn->sibIndex - insn->sibIndexBase;
+					unsigned dest = regFromModRM(insn->modRM) |
+						(rFromREX(insn->rexPrefix) << 3);
+					unsigned mask = vvvvFromVEX3of3(insn->vectorExtensionPrefix[2]);
+
+					if (insn->mode != MODE_64BIT)
+						mask &= 7;
+					if (dest == index || mask == index || dest == mask)
+						return -1;
+				}
+
 				// Adjust the index register to the correct size.
 				switch (op->type) {
 					default:

@@ -272,6 +272,47 @@ static void test_vex_packed_wig(void)
     }
 }
 
+static void test_avx2_gather_registers(void)
+{
+    /* Start with VPGATHERDD xmm1, [eax + xmm2], xmm3. */
+    static const struct {
+        uint8_t vex2, vex3, opcode, sib;
+        bool valid[2]; /* i386, x86_64 */
+    } cases[] = {
+        { 0xe2, 0x61, 0x90, 0x10, { true, true } },  /* index 2 */
+        { 0xe2, 0x61, 0x90, 0x20, { true, true } },  /* index 4 is valid */
+        { 0xe2, 0x61, 0x90, 0x08, { false, false } }, /* destination == index */
+        { 0xe2, 0x61, 0x90, 0x18, { false, false } }, /* mask == index */
+        { 0xe2, 0x71, 0x90, 0x10, { false, false } }, /* destination == mask */
+        { 0xe2, 0x65, 0x91, 0x08, { false, false } }, /* xmm1 and ymm1 alias */
+        /* Mask 9 aliases destination 1 only in i386 mode. */
+        { 0xe2, 0x31, 0x90, 0x10, { false, true } },
+        { 0x62, 0x61, 0x90, 0x08, { false, true } },  /* dest 9, index 1 */
+        { 0x22, 0x61, 0x90, 0x08, { false, false } }, /* dest == index == 9 */
+    };
+
+    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
+        uint8_t code[] = { 0xc4, cases[i].vex2, cases[i].vex3,
+                           cases[i].opcode, 0x0c, cases[i].sib };
+        /* In i386 mode the high-register encodings start with LES. */
+        int first_mode = cases[i].vex2 == 0xe2 ? 0 : 1;
+
+        for (int mode = first_mode; mode <= 1; mode++) {
+            struct la_dt_insn decoded = { 0 }, *full = NULL;
+            int count = gitcapstone_get(code, sizeof(code), 0, 1, &full,
+                                        0, &decoded, mode);
+
+            g_assert_cmpint(count, ==, cases[i].valid[mode]);
+            if (cases[i].valid[mode]) {
+                g_assert_nonnull(full);
+                g_assert_cmpuint(full->id, ==, dt_X86_INS_VPGATHERDD);
+                g_assert_cmpuint(full->x86.operands[1].mem.index, ==,
+                                 dt_X86_REG_XMM0 + (cases[i].sib >> 3));
+            }
+        }
+    }
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -323,6 +364,7 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    test_avx2_gather_registers();
     test_vex_packed_wig();
     test_mmx_move_id();
     test_vmovq_disp8();
