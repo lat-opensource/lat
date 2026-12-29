@@ -494,6 +494,19 @@ static void check_near_branch_width(void)
     cs_free(branch, 1);
 }
 
+static void check_mov_segment(void)
+{
+    for (int mode = 0; mode <= 1; mode++) {
+        struct la_dt_insn decoded = { 0 }, *full = NULL;
+        uint8_t code[] = { 0x8e, 0xc8 }; /* MOV CS, AX */
+        g_assert_cmpint(gitcapstone_get(code, sizeof(code), 0, 1, &full,
+                                       0, &decoded, mode), ==, 0);
+        code[0] = 0x8c; /* Reading CS is valid. */
+        g_assert_cmpint(gitcapstone_get(code, sizeof(code), 0, 1, &full,
+                                       0, &decoded, mode), ==, 1);
+    }
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -545,6 +558,7 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    check_mov_segment();
     check_near_branch_width();
     check_return_immediate_size();
     check_segment_prefix_order();
