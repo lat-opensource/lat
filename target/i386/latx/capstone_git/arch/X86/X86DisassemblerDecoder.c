@@ -1100,13 +1100,13 @@ static int getID(struct InternalInstruction *insn)
 		attrMask &= ~ATTR_ADSIZE;
 	}
 
-	/*
-	 * JCXZ/JECXZ need special handling for 16-bit mode because the meaning
-	 * of the AdSize prefix is inverted w.r.t. 32-bit mode.
-	 */
-	if (insn->mode == MODE_16BIT && insn->opcodeType == ONEBYTE &&
-			insn->opcode == 0xE3)
-		attrMask ^= ATTR_ADSIZE;
+	/* E3 selects its count register by address size. REX.W and the
+	 * operand-size prefix do not change that choice. */
+	if (insn->opcodeType == ONEBYTE && insn->opcode == 0xe3) {
+		attrMask &= ATTR_64BIT;
+		if ((insn->mode == MODE_16BIT) != insn->hasAdSize)
+			attrMask |= ATTR_ADSIZE;
+	}
 
 	/*
 	 * In 64-bit mode all f64 superscripted opcodes ignore opcode size prefix

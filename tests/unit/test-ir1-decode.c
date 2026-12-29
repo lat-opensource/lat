@@ -388,6 +388,31 @@ static void test_scalar_double_mem(void)
     }
 }
 
+static void check_count_branch(void)
+{
+    static const struct {
+        uint8_t code[15];
+        uint8_t size;
+        uint8_t mode64;
+        unsigned id;
+    } cases[] = {
+        { { 0x67, 0x48, 0xe3, 0x07 }, 4, 1, dt_X86_INS_JECXZ },
+        { { 0x66, 0x67, 0x47, 0xe3, 0x07 }, 5, 1, dt_X86_INS_JECXZ },
+        { { 0x48, 0xe3, 0x07 }, 3, 1, dt_X86_INS_JRCXZ },
+        { { 0x67, 0xe3, 0x07 }, 3, 0, dt_X86_INS_JCXZ },
+        { { 0xe3, 0x07 }, 2, 0, dt_X86_INS_JECXZ },
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
+        struct la_dt_insn decoded = { 0 }, *full = NULL;
+        int count = gitcapstone_get(cases[i].code, cases[i].size, 0x1000, 1,
+                                    &full, 0, &decoded, cases[i].mode64);
+        g_assert_cmpint(count, ==, 1);
+        g_assert_nonnull(full);
+        g_assert_cmpuint(full->id, ==, cases[i].id);
+        g_assert_cmpuint(full->x86.operands[0].imm, ==, 0x1000 + cases[i].size + 7);
+    }
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -439,6 +464,7 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    check_count_branch();
     test_scalar_double_mem();
     test_blend_mask_reg();
     test_vector_gpr_width();
