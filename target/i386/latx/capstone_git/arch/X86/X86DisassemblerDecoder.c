@@ -360,6 +360,7 @@ static void setPrefixPresent(struct InternalInstruction *insn, uint8_t prefix)
 
 	switch (prefix) {
 		case 0xf0:	// LOCK
+			insn->sawLockPrefix = true;
 			insn->hasLockPrefix = true;
 			insn->repeatPrefix = 0;
 			break;
@@ -2122,14 +2123,20 @@ static int readOperands(struct InternalInstruction* insn)
 static bool checkPrefix(struct InternalInstruction *insn)
 {
 	// LOCK prefix
-	if (insn->hasLockPrefix) {
+	if (insn->sawLockPrefix) {
 		switch(insn->instructionID) {
 			default:
-				// invalid LOCK
+				/* A repeat prefix cannot make an illegal LOCK valid. */
 				return true;
 
-			// nop dword [rax]
-			case X86_NOOPL:
+			case X86_CMPXCHG16B:
+				/* LOCK applies in either order. CMPXCHG16B does not
+				 * support XACQUIRE or XRELEASE. */
+				insn->prefix0 = 0xf0;
+				insn->hasLockPrefix = true;
+				insn->repeatPrefix = 0;
+				insn->xAcquireRelease = 0;
+				return false;
 
 			// DEC
 			case X86_DEC16m:
@@ -2150,10 +2157,6 @@ static bool checkPrefix(struct InternalInstruction *insn)
 			case X86_ADC8mi:
 			case X86_ADC8mi8:
 			case X86_ADC8mr:
-			case X86_ADC8rm:
-			case X86_ADC16rm:
-			case X86_ADC32rm:
-			case X86_ADC64rm:
 
 			// ADD
 			case X86_ADD16mi:
@@ -2168,10 +2171,6 @@ static bool checkPrefix(struct InternalInstruction *insn)
 			case X86_ADD8mi:
 			case X86_ADD8mi8:
 			case X86_ADD8mr:
-			case X86_ADD8rm:
-			case X86_ADD16rm:
-			case X86_ADD32rm:
-			case X86_ADD64rm:
 
 			// AND
 			case X86_AND16mi:
@@ -2186,10 +2185,6 @@ static bool checkPrefix(struct InternalInstruction *insn)
 			case X86_AND8mi:
 			case X86_AND8mi8:
 			case X86_AND8mr:
-			case X86_AND8rm:
-			case X86_AND16rm:
-			case X86_AND32rm:
-			case X86_AND64rm:
 
 			// BTC
 			case X86_BTC16mi8:
@@ -2216,7 +2211,6 @@ static bool checkPrefix(struct InternalInstruction *insn)
 			case X86_BTS64mr:
 
 			// CMPXCHG
-			case X86_CMPXCHG16B:
 			case X86_CMPXCHG16rm:
 			case X86_CMPXCHG32rm:
 			case X86_CMPXCHG64rm:
@@ -2254,10 +2248,6 @@ static bool checkPrefix(struct InternalInstruction *insn)
 			case X86_OR8mi8:
 			case X86_OR8mi:
 			case X86_OR8mr:
-			case X86_OR8rm:
-			case X86_OR16rm:
-			case X86_OR32rm:
-			case X86_OR64rm:
 
 			// SBB
 			case X86_SBB16mi:
@@ -2286,10 +2276,6 @@ static bool checkPrefix(struct InternalInstruction *insn)
 			case X86_SUB8mi8:
 			case X86_SUB8mi:
 			case X86_SUB8mr:
-			case X86_SUB8rm:
-			case X86_SUB16rm:
-			case X86_SUB32rm:
-			case X86_SUB64rm:
 
 			// XADD
 			case X86_XADD16rm:
@@ -2316,12 +2302,15 @@ static bool checkPrefix(struct InternalInstruction *insn)
 			case X86_XOR8mi8:
 			case X86_XOR8mi:
 			case X86_XOR8mr:
-			case X86_XOR8rm:
-			case X86_XOR16rm:
-			case X86_XOR32rm:
-			case X86_XOR64rm:
 
-				// this instruction can be used with LOCK prefix
+				/* These forms update memory and accept an HLE hint.
+				 * Preserve the lock when the hint follows F0. */
+				if (!insn->hasLockPrefix) {
+					insn->xAcquireRelease = insn->repeatPrefix;
+					insn->repeatPrefix = 0;
+					insn->hasLockPrefix = true;
+					insn->prefix0 = 0xf0;
+				}
 				return false;
 		}
 	}

@@ -507,6 +507,76 @@ static void check_mov_segment(void)
     }
 }
 
+static void check_hle_lock(void)
+{
+    const uint8_t codes[][5] = {
+        { 0xf2, 0xf0, 0x01, 0x08 }, { 0xf0, 0xf2, 0x01, 0x08 },
+        { 0xf3, 0xf0, 0x01, 0x08 }, { 0xf0, 0xf3, 0x01, 0x08 },
+        { 0xf0, 0xf3, 0xf2, 0x01, 0x08 },
+    };
+    for (int mode = 0; mode <= 1; mode++) {
+        for (size_t i = 0; i < G_N_ELEMENTS(codes); i++) {
+            struct la_dt_insn decoded = {0}, *full = NULL;
+            size_t size = codes[i][4] ? 5 : 4;
+            g_assert_cmpint(gitcapstone_get(codes[i], size, 0, 1, &full,
+                                            0, &decoded, mode), ==, 1);
+            g_assert_cmpuint(full->id, ==, dt_X86_INS_ADD);
+            g_assert_cmpuint(full->size, ==, size);
+            g_assert_cmpuint(full->x86.prefix[0], ==, 0xf0);
+        }
+    }
+}
+
+static void check_lock_destination(void)
+{
+    const uint8_t arithmetic[] = {0x01, 0x09, 0x11, 0x19, 0x21, 0x29, 0x31};
+    for (int mode = 0; mode <= 1; mode++) {
+        for (size_t i = 0; i < G_N_ELEMENTS(arithmetic); i++) {
+            uint8_t code[] = {0xf0, arithmetic[i], 0x08};
+            struct la_dt_insn decoded = {0}, *full = NULL;
+            g_assert_cmpint(gitcapstone_get(code, sizeof(code), 0, 1, &full,
+                                            0, &decoded, mode), ==, 1);
+            code[1] |= 2; /* Opposite direction, with a register destination. */
+            g_assert_cmpint(gitcapstone_get(code, sizeof(code), 0, 1, &full,
+                                            0, &decoded, mode), ==, 0);
+        }
+    }
+    /* A trailing repeat prefix cannot hide LOCK on a register destination. */
+    for (int mode = 0; mode <= 1; mode++) {
+        uint8_t code[] = {0xf0, 0xf2, 0x01, 0xc8};
+        struct la_dt_insn decoded = {0}, *full = NULL;
+        for (int repeat = 0xf2; repeat <= 0xf3; repeat++) {
+            code[1] = repeat;
+            g_assert_cmpint(gitcapstone_get(code, sizeof(code), 0, 1, &full,
+                                            0, &decoded, mode), ==, 0);
+        }
+    }
+}
+
+static void check_cmpxchg16b_lock(void)
+{
+    const uint8_t prefixes[][2] = {
+        {0xf0, 0xf2}, {0xf2, 0xf0}, {0xf0, 0xf3}, {0xf3, 0xf0},
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(prefixes); ++i) {
+        uint8_t code[] = {prefixes[i][0], prefixes[i][1], 0x48, 0x0f, 0xc7, 0x08};
+        struct la_dt_insn decoded = {0}, *full = NULL;
+        g_assert_cmpint(gitcapstone_get(code, sizeof(code), 0, 1, &full,
+                                        0, &decoded, 1), ==, 1);
+        g_assert_cmpuint(full->id, ==, dt_X86_INS_CMPXCHG16B);
+        g_assert_cmpuint(full->size, ==, sizeof(code));
+        g_assert_cmpuint(full->x86.prefix[0], ==, X86_PREFIX_LOCK);
+        if (!cs_support(CS_SUPPORT_DIET)) {
+            cs_insn *insn;
+            size_t count = cs_disasm(handle[1], code, sizeof(code),
+                                     0, 1, &insn);
+            g_assert_cmpuint(count, ==, 1);
+            g_assert_cmpstr(insn->mnemonic, ==, "lock cmpxchg16b");
+            cs_free(insn, count);
+        }
+    }
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -558,6 +628,9 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    check_hle_lock();
+    check_lock_destination();
+    check_cmpxchg16b_lock();
     check_mov_segment();
     check_near_branch_width();
     check_return_immediate_size();

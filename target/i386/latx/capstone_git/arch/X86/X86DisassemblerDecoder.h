@@ -595,6 +595,7 @@ typedef struct InternalInstruction {
   bool hasOpSize;
   // Lock prefix
   bool hasLockPrefix;
+  bool sawLockPrefix;  // F0 may precede an HLE hint.
   // The repeat prefix if any
   uint8_t repeatPrefix;
 
