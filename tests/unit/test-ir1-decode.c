@@ -348,6 +348,27 @@ static void test_vector_gpr_width(void)
     }
 }
 
+static void test_blend_mask_reg(void)
+{
+    for (int mode = 0; mode <= 1; mode++) {
+        for (int wide = 0; wide <= 1; wide++) {
+            uint8_t code[] = { 0xc4, 0xe3, wide ? 0x4d : 0x49, 0x4a, 0x10, 0 };
+            for (unsigned index = 0; index < 16; index++) {
+                code[5] = (index << 4) | 0xf;
+                struct la_dt_insn decoded = { 0 }, *full = NULL;
+                g_assert_cmpint(gitcapstone_get(code, sizeof(code), 0, 1,
+                                               &full, 0, &decoded, mode), ==, 1);
+                g_assert_nonnull(full);
+                g_assert_cmpuint(full->x86.op_count, ==, 4);
+                g_assert_cmpuint(full->x86.operands[3].type, ==, dt_X86_OP_REG);
+                unsigned first = wide ? dt_X86_REG_YMM0 : dt_X86_REG_XMM0;
+                g_assert_cmpuint(full->x86.operands[3].reg, ==,
+                                 first + (mode ? index : index % 8));
+            }
+        }
+    }
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -399,6 +420,7 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    test_blend_mask_reg();
     test_vector_gpr_width();
     test_avx2_gather_registers();
     test_vex_packed_wig();
