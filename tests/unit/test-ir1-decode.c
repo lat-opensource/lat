@@ -447,6 +447,19 @@ static void check_ud1_length(void)
     }
 }
 
+static void check_segment_prefix_order(void)
+{
+    const uint8_t code[] = { 0x64, 0x2e, 0x8b, 0x06 };
+    for (int mode = 0; mode <= 1; mode++) {
+        struct la_dt_insn decoded = {0}, *full = NULL;
+        g_assert_cmpint(gitcapstone_get(code, sizeof(code), 0, 1,
+                                        &full, 0, &decoded, mode), ==, 1);
+        g_assert_cmpuint(full->x86.prefix[1], ==, 0x2e);
+        g_assert_cmpuint(full->x86.operands[1].mem.segment, ==,
+                         mode ? dt_X86_REG_FS : dt_X86_REG_CS);
+    }
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -498,6 +511,7 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    check_segment_prefix_order();
     check_ud1_length();
     check_pause_with_rex();
     check_count_branch();

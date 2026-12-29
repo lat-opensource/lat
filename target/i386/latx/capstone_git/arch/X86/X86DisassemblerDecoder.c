@@ -511,30 +511,31 @@ static int readPrefixes(struct InternalInstruction* insn)
 			case 0x26:  /* ES segment override */
 			case 0x64:  /* FS segment override */
 			case 0x65:  /* GS segment override */
+				/* Keep the encoded prefix for branch hints and disassembly.
+				 * In long mode only FS and GS affect the effective address. */
+				insn->prefix1 = byte;
+				if (insn->mode == MODE_64BIT && byte != 0x64 && byte != 0x65 &&
+						(insn->segmentOverride == SEG_OVERRIDE_FS ||
+						 insn->segmentOverride == SEG_OVERRIDE_GS))
+					break;
 				switch (byte) {
 					case 0x2e:
 						insn->segmentOverride = SEG_OVERRIDE_CS;
-						insn->prefix1 = byte;
 						break;
 					case 0x36:
 						insn->segmentOverride = SEG_OVERRIDE_SS;
-						insn->prefix1 = byte;
 						break;
 					case 0x3e:
 						insn->segmentOverride = SEG_OVERRIDE_DS;
-						insn->prefix1 = byte;
 						break;
 					case 0x26:
 						insn->segmentOverride = SEG_OVERRIDE_ES;
-						insn->prefix1 = byte;
 						break;
 					case 0x64:
 						insn->segmentOverride = SEG_OVERRIDE_FS;
-						insn->prefix1 = byte;
 						break;
 					case 0x65:
 						insn->segmentOverride = SEG_OVERRIDE_GS;
-						insn->prefix1 = byte;
 						break;
 					default:
 						// debug("Unhandled override");
