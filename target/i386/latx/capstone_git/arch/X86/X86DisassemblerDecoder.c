@@ -1125,11 +1125,13 @@ static int getID(struct InternalInstruction *insn)
 			case 0xE9:
 				// Take care of psubsb and other mmx instructions.
 				if (insn->opcodeType == ONEBYTE) {
-					attrMask ^= ATTR_OPSIZE;
+					attrMask &= ~ATTR_OPSIZE;
 					insn->immediateSize = 4;
 					insn->displacementSize = 4;
 				}
 				break;
+			case 0x80:
+			case 0x81:
 			case 0x82:
 			case 0x83:
 			case 0x84:
@@ -1146,7 +1148,7 @@ static int getID(struct InternalInstruction *insn)
 			case 0x8F:
 				// Take care of lea and three byte ops.
 				if (insn->opcodeType == TWOBYTE) {
-					attrMask ^= ATTR_OPSIZE;
+					attrMask &= ~ATTR_OPSIZE;
 					insn->immediateSize = 4;
 					insn->displacementSize = 4;
 				}

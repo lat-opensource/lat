@@ -474,6 +474,26 @@ static void check_return_immediate_size(void)
     }
 }
 
+static void check_near_branch_width(void)
+{
+    uint8_t code[] = { 0x66, 0x0f, 0x80, 0, 0, 0, 0 };
+    for (int mode = 0; mode <= 1; mode++) {
+        for (int condition = 0; condition < 16; condition++) {
+            struct la_dt_insn decoded = {0}, *full = NULL;
+            code[2] = 0x80 + condition;
+            g_assert_cmpint(gitcapstone_get(code, sizeof(code), 0, 1, &full,
+                                            0, &decoded, mode), ==, 1);
+            g_assert_cmpuint(full->size, ==, mode ? 7 : 5);
+        }
+    }
+    const uint8_t near[] = {0x66, 0xf2, 0x0f, 0x84, 0x01, 0, 0, 0};
+    cs_insn *branch;
+    g_assert_cmpuint(cs_disasm(handle[1], near, sizeof(near), 0, 1, &branch), ==, 1);
+    g_assert_cmpuint(branch->size, ==, sizeof(near));
+    g_assert_cmpint(branch->detail->x86.operands[0].imm, ==, 9);
+    cs_free(branch, 1);
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -525,6 +545,7 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    check_near_branch_width();
     check_return_immediate_size();
     check_segment_prefix_order();
     check_ud1_length();
