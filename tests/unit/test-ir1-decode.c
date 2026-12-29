@@ -201,6 +201,27 @@ static void test_vmovq_disp8(void)
     }
 }
 
+static void test_mmx_move_id(void)
+{
+    for (int store = 0; store <= 1; store++) {
+        for (int reg = 0; reg <= 1; reg++) {
+            uint8_t code[] = { 0x48, 0x0f, store ? 0x7e : 0x6e,
+                               reg ? 0xc8 : 0x08 };
+            for (int no_rex = 0; no_rex <= 1; no_rex++) {
+                struct la_dt_insn decoded = { 0 }, *full = NULL;
+                int count = gitcapstone_get(code + no_rex, sizeof(code) - no_rex,
+                                            0, 1, &full, 0, &decoded, 1);
+                g_assert_cmpint(count, ==, 1);
+                g_assert_nonnull(full);
+                g_assert_cmpuint(full->id, ==,
+                                 no_rex ? dt_X86_INS_MOVD : dt_X86_INS_MOVQ);
+                g_assert_cmpuint(full->x86.operands[store ? 0 : 1].size, ==,
+                                 no_rex ? 4 : 8);
+            }
+        }
+    }
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -252,6 +273,7 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    test_mmx_move_id();
     test_vmovq_disp8();
     g_assert_cmpuint(checked, >, 250000);
     printf("fast decoder checked=%u field mismatches=%u\n", checked, failures);
