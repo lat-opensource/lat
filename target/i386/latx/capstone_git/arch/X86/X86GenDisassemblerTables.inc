@@ -38934,7 +38934,7 @@ static const struct InstructionSpecifier x86DisassemblerInstrSpecifiers[15285] =
     /* VMOVPQI2QIrr */
   },
   { /* 7878 */
-    672,
+    379,
     /* VMOVPQIto64Zmr */
   },
   { /* 7879 */

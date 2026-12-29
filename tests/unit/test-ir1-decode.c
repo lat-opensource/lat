@@ -181,6 +181,26 @@ static void test_threads(void)
     }
 }
 
+static void test_vmovq_disp8(void)
+{
+    /* EVEX VMOVQ [rax + disp8 * 8], xmm2 */
+    const int8_t offsets[] = { -1, 2 };
+
+    for (size_t i = 0; i < G_N_ELEMENTS(offsets); i++) {
+        uint8_t code[] = { 0x62, 0xf1, 0xfd, 0x08, 0x7e, 0x50, offsets[i] };
+        struct la_dt_insn decoded = { 0 }, *full = NULL;
+
+        g_assert_cmpint(gitcapstone_get(code, sizeof(code), 0, 1, &full, 0,
+                                       &decoded, 1), ==, 1);
+        g_assert_nonnull(full);
+        g_assert_cmpuint(full->id, ==, dt_X86_INS_VMOVQ);
+        const dt_cs_x86_op *mem = &full->x86.operands[0];
+        g_assert_cmpuint(mem->type, ==, dt_X86_OP_MEM);
+        g_assert_cmpuint(mem->size, ==, 8);
+        g_assert_cmpint(mem->mem.disp, ==, offsets[i] * 8);
+    }
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -232,6 +252,7 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    test_vmovq_disp8();
     g_assert_cmpuint(checked, >, 250000);
     printf("fast decoder checked=%u field mismatches=%u\n", checked, failures);
     return failures ? 1 : 0;
