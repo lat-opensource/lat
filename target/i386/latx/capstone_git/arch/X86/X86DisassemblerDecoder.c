@@ -1108,6 +1108,12 @@ static int getID(struct InternalInstruction *insn)
 			attrMask |= ATTR_ADSIZE;
 	}
 
+	/* PAUSE has no register or memory operand for REX.W to widen. */
+	if (insn->opcodeType == ONEBYTE && insn->opcode == 0x90 &&
+			insn->repeatPrefix == 0xf3) {
+		attrMask = (attrMask & ATTR_64BIT) | ATTR_XS;
+	}
+
 	/*
 	 * In 64-bit mode all f64 superscripted opcodes ignore opcode size prefix
 	 * CALL/JMP/JCC instructions need to ignore 0x66 and consume 4 bytes
@@ -1267,8 +1273,9 @@ static int getID(struct InternalInstruction *insn)
 	}
 
 	if (insn->opcodeType == ONEBYTE && insn->opcode == 0x90 &&
-			insn->rexPrefix & 0x01) {
+			(insn->rexPrefix & 0x01) && insn->repeatPrefix != 0xf3) {
 		/*
+		 * F3 90 selects PAUSE regardless of REX.B. Otherwise
 		 * NOOP shouldn't decode as NOOP if REX.b is set. Instead
 		 * it should decode as XCHG %r8, %eax.
 		 */

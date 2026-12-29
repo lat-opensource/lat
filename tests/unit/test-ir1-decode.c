@@ -413,6 +413,22 @@ static void check_count_branch(void)
     }
 }
 
+static void check_pause_with_rex(void)
+{
+    uint8_t bytes[] = { 0xf3, 0x47, 0x90 };
+    struct la_dt_insn decoded = {0}, *full = NULL;
+    g_assert_cmpint(gitcapstone_get(bytes, sizeof(bytes), 0, 1, &full,
+                                    0, &decoded, 1), ==, 1);
+    g_assert_cmpuint(full->id, ==, dt_X86_INS_PAUSE);
+    g_assert_cmpint(gitcapstone_get(bytes + 1, 2, 0, 1, &full,
+                                    0, &decoded, 1), ==, 1);
+    g_assert_cmpuint(full->id, ==, dt_X86_INS_XCHG);
+    bytes[1] = 0x49;
+    g_assert_cmpint(gitcapstone_get(bytes, sizeof(bytes), 0, 1, &full,
+                                    0, &decoded, 1), ==, 1);
+    g_assert_cmpuint(full->id, ==, dt_X86_INS_PAUSE);
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -464,6 +480,7 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    check_pause_with_rex();
     check_count_branch();
     test_scalar_double_mem();
     test_blend_mask_reg();
