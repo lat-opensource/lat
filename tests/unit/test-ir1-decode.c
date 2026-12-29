@@ -369,6 +369,25 @@ static void test_blend_mask_reg(void)
     }
 }
 
+static void test_scalar_double_mem(void)
+{
+    /* Intel syntax: COMISD/UCOMISD xmm0, [eax/rax] and MOVQ [eax/rax], xmm0. */
+    const uint8_t opcodes[] = { 0x2f, 0x2e, 0xd6 };
+    for (int mode = 0; mode <= 1; mode++) {
+        for (size_t i = 0; i < G_N_ELEMENTS(opcodes); i++) {
+            uint8_t code[] = { 0x66, 0x0f, opcodes[i], 0x00 };
+            struct la_dt_insn decoded = { 0 }, *full = NULL;
+            g_assert_cmpint(gitcapstone_get(code, sizeof(code), 0, 1, &full, 0,
+                                           &decoded, mode), ==, 1);
+            g_assert_nonnull(full);
+            const dt_cs_x86_op *mem =
+                &full->x86.operands[opcodes[i] == 0xd6 ? 0 : 1];
+            g_assert_cmpuint(mem->type, ==, dt_X86_OP_MEM);
+            g_assert_cmpuint(mem->size, ==, 8);
+        }
+    }
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -420,6 +439,7 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    test_scalar_double_mem();
     test_blend_mask_reg();
     test_vector_gpr_width();
     test_avx2_gather_registers();
