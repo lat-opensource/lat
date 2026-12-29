@@ -1147,8 +1147,13 @@ static int getID(struct InternalInstruction *insn)
 		}
 	}
 
-	/* The following clauses compensate for limitations of the tables. */
-	if (insn->mode != MODE_64BIT &&
+	/* VPHSUBD and VPACKUSDW ignore VEX.W. Use the W=0 table entry
+	 * in both modes without changing the encoded prefix. */
+	if (insn->vectorExtensionType == TYPE_VEX_3B &&
+			insn->opcodeType == THREEBYTE_38 && (attrMask & ATTR_OPSIZE) &&
+			(insn->opcode == 0x06 || insn->opcode == 0x2b)) {
+		attrMask &= ~ATTR_REXW;
+	} else if (insn->mode != MODE_64BIT &&
 			insn->vectorExtensionType != TYPE_NO_VEX_XOP) {
 		if (getIDWithAttrMask(&instructionID, insn, attrMask)) {
 			return -1;

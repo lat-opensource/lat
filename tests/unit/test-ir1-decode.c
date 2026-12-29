@@ -222,6 +222,56 @@ static void test_mmx_move_id(void)
     }
 }
 
+static void test_vex_packed_wig(void)
+{
+    /* VEX.W is ignored for VPHSUBD and VPACKUSDW. */
+    static const struct {
+        uint8_t opcode;
+        unsigned id;
+    } cases[] = {
+        { 0x06, dt_X86_INS_VPHSUBD },
+        { 0x2b, dt_X86_INS_VPACKUSDW },
+    };
+
+    /* Both W values for XMM and YMM, with xmm2/ymm2 as source. */
+    const uint8_t prefixes[] = { 0x69, 0xe9, 0x6d, 0xed };
+
+    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
+        for (size_t j = 0; j < G_N_ELEMENTS(prefixes); j++) {
+            uint8_t vex = prefixes[j];
+            bool wide = vex & 4;
+            unsigned first = wide ? dt_X86_REG_YMM0 : dt_X86_REG_XMM0;
+
+            for (int mode = 0; mode <= 1; mode++) {
+                for (int mem = 0; mem <= 1; mem++) {
+                    uint8_t code[] = { 0xc4, 0xe2, vex, cases[i].opcode,
+                                       mem ? 0x01 : 0xc1 };
+                    struct la_dt_insn decoded = { 0 }, *full = NULL;
+                    int count = gitcapstone_get(code, sizeof(code), 0, 1, &full,
+                                                0, &decoded, mode);
+
+                    g_assert_cmpint(count, ==, 1);
+                    g_assert_nonnull(full);
+                    g_assert_cmpuint(full->id, ==, cases[i].id);
+                    g_assert_cmpuint(full->x86.op_count, ==, 3);
+                    const dt_cs_x86_op *op = full->x86.operands;
+                    g_assert_cmpuint(op[0].reg, ==, first);
+                    g_assert_cmpuint(op[1].reg, ==, first + 2);
+                    g_assert_cmpuint(op[2].size, ==, wide ? 32 : 16);
+                    if (mem) {
+                        g_assert_cmpuint(op[2].type, ==, dt_X86_OP_MEM);
+                        g_assert_cmpuint(op[2].mem.base, ==,
+                                         mode ? dt_X86_REG_RCX : dt_X86_REG_ECX);
+                    } else {
+                        g_assert_cmpuint(op[2].type, ==, dt_X86_OP_REG);
+                        g_assert_cmpuint(op[2].reg, ==, first + 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -273,6 +323,7 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    test_vex_packed_wig();
     test_mmx_move_id();
     test_vmovq_disp8();
     g_assert_cmpuint(checked, >, 250000);
