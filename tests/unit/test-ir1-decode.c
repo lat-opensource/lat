@@ -429,6 +429,24 @@ static void check_pause_with_rex(void)
     g_assert_cmpuint(full->id, ==, dt_X86_INS_PAUSE);
 }
 
+static void check_ud1_length(void)
+{
+    const uint8_t reg[] = { 0x0f, 0xb9, 0xce };
+    const uint8_t mem[] = { 0x0f, 0xb9, 0x84, 0x24, 4, 0, 0, 0 };
+    for (int mode = 0; mode <= 1; mode++) {
+        struct la_dt_insn decoded = {0}, *full = NULL;
+        g_assert_cmpint(gitcapstone_get(reg, sizeof(reg), 0, 1,
+                                        &full, 0, &decoded, mode), ==, 1);
+        g_assert_cmpuint(full->size, ==, sizeof(reg));
+        g_assert_cmpint(gitcapstone_get(mem, sizeof(mem), 0, 1,
+                                        &full, 0, &decoded, mode), ==, 1);
+        g_assert_cmpuint(full->id, ==, dt_X86_INS_UD1);
+        g_assert_cmpuint(full->size, ==, sizeof(mem));
+        g_assert_cmpint(gitcapstone_get(mem, sizeof(mem) - 1, 0, 1,
+                                        &full, 0, &decoded, mode), ==, 0);
+    }
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -480,6 +498,7 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    check_ud1_length();
     check_pause_with_rex();
     check_count_branch();
     test_scalar_double_mem();

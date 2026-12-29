@@ -1905,6 +1905,12 @@ static int readOperands(struct InternalInstruction* insn)
 	int sawRegImm = 0;
 	int i;
 
+	/* UD1 (0F B9 /r) has a ModR/M byte even though the printer has
+	 * no operands for this undefined instruction. Its SIB and displacement
+	 * still count toward the instruction length. */
+	if (insn->instructionID == X86_UD1 && readModRM(insn))
+		return -1;
+
 	/* If non-zero vvvv specified, need to make sure one of the operands
 	   uses it. */
 	hasVVVV = !readVVVV(insn);
