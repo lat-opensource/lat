@@ -1237,6 +1237,21 @@ static int getID(struct InternalInstruction *insn)
 		return -1;
 	}
 
+	/* REX.W overrides an operand-size override. A mandatory 66 prefix
+	 * selecting a different instruction (for example MOVDQA) must stay. */
+	if (insn->mode == MODE_64BIT && insn->vectorExtensionType == TYPE_NO_VEX_XOP &&
+			(attrMask & (ATTR_REXW | ATTR_OPSIZE)) == (ATTR_REXW | ATTR_OPSIZE)) {
+		uint16_t wideID;
+		if (!getIDWithAttrMask(&wideID, insn, attrMask & ~ATTR_OPSIZE) &&
+				is64Bit(wideID) &&
+				(is16BitEquivalent(wideID, instructionID) ||
+				 /* PUSH64i32 and PUSHi16 are absent from the width-pair
+				  * table. Opcode 68 always selects PUSH immediate. */
+				 (insn->opcodeType == ONEBYTE && insn->opcode == 0x68))) {
+			instructionID = wideID;
+		}
+	}
+
 	if ((insn->mode == MODE_16BIT || insn->hasOpSize) &&
 			!(attrMask & ATTR_OPSIZE)) {
 		/*
@@ -1262,6 +1277,20 @@ static int getID(struct InternalInstruction *insn)
 			insn->spec = spec;
 
 			return 0;
+		}
+
+		/* A repeat prefix can select a mandatory opcode or be ignored.
+		 * If the combined table entry lost the operand-size override,
+		 * accept the no-repeat candidate only for a known width pair. */
+		if (insn->registerSize == 2 && insn->consumedModRM &&
+				insn->vectorExtensionType == TYPE_NO_VEX_XOP &&
+				(attrMask & (ATTR_XS | ATTR_XD)) &&
+				!is16BitEquivalent(instructionID, instructionIDWithOpsize)) {
+			uint16_t wordID;
+			uint16_t wordMask = (attrMask & ~(ATTR_XS | ATTR_XD)) | ATTR_OPSIZE;
+			if (!getIDWithAttrMask(&wordID, insn, wordMask) &&
+					is16BitEquivalent(instructionID, wordID))
+				instructionIDWithOpsize = wordID;
 		}
 
 		if (is16BitEquivalent(instructionID, instructionIDWithOpsize) &&

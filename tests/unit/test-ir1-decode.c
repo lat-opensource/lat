@@ -577,6 +577,47 @@ static void check_cmpxchg16b_lock(void)
     }
 }
 
+static void check_rex_operand_size(void)
+{
+    static const struct {
+        uint8_t code[15];
+        uint8_t size;
+        unsigned id;
+        uint8_t memory_operand;
+        uint8_t width;
+    } cases[] = {
+        { { 0x66, 0x48, 0x0f, 0xbc, 0x00 }, 5, dt_X86_INS_BSF, 1, 8 },
+        { { 0x66, 0x48, 0x0f, 0xbd, 0x00 }, 5, dt_X86_INS_BSR, 1, 8 },
+        { { 0x66, 0x48, 0x0f, 0x38, 0xf0, 0x00 }, 6, dt_X86_INS_MOVBE, 1, 8 },
+        { { 0x66, 0x48, 0x0f, 0x38, 0xf1, 0x00 }, 6, dt_X86_INS_MOVBE, 0, 8 },
+        { { 0x66, 0x0f, 0xbc, 0x00 }, 4, dt_X86_INS_BSF, 1, 2 },
+        { { 0x66, 0x48, 0x0f, 0x6f, 0x00 }, 5, dt_X86_INS_MOVDQA, 1, 16 },
+        { { 0x66, 0xf2, 0x0f, 0x45, 0x06 }, 5, dt_X86_INS_CMOVNE, 1, 2 },
+        { { 0xf3, 0x66, 0x0f, 0xa4, 0x06, 0x01 }, 6, dt_X86_INS_SHLD, 0, 2 },
+        { { 0x66, 0xf3, 0x0f, 0xba, 0x36, 0x14 }, 6, dt_X86_INS_BTR, 0, 2 },
+        { { 0xf2, 0x0f, 0x10, 0x06 }, 4, dt_X86_INS_MOVSD, 1, 8 },
+    };
+
+    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
+        struct la_dt_insn decoded = { 0 }, *full = NULL;
+        int count = gitcapstone_get(cases[i].code, cases[i].size, 0, 1,
+                                    &full, 0, &decoded, 1);
+        g_assert_cmpint(count, ==, 1);
+        g_assert_nonnull(full);
+        g_assert_cmpuint(full->id, ==, cases[i].id);
+        g_assert_cmpuint(full->size, ==, cases[i].size);
+        const dt_cs_x86_op *operand = &full->x86.operands[cases[i].memory_operand];
+        g_assert_cmpuint(operand->type, ==, dt_X86_OP_MEM);
+        g_assert_cmpuint(operand->size, ==, cases[i].width);
+    }
+    struct la_dt_insn decoded = { 0 }, *full = NULL;
+    const uint8_t push[] = { 0x66, 0x48, 0x68, 0x5a, 0xa5, 0x90, 0x90 };
+    g_assert_cmpint(gitcapstone_get(push, sizeof(push), 0, 1, &full, 0,
+                                   &decoded, 1), ==, 1);
+    g_assert_cmpuint(full->x86.operands[0].size, ==, 8);
+    g_assert_cmphex(full->x86.operands[0].imm, ==, UINT64_C(0xffffffff9090a55a));
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -628,6 +669,7 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    check_rex_operand_size();
     check_hle_lock();
     check_lock_destination();
     check_cmpxchg16b_lock();
