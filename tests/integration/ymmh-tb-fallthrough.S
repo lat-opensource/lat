@@ -14,6 +14,10 @@ _start:
     mov $1, %edi
     call choose
     call check
+    xor %edi, %edi
+    call enter_loop
+    mov $1, %edi
+    call enter_loop
     dec %r15d
     jnz .Lagain
     xor %edi, %edi
@@ -45,6 +49,30 @@ choose:
     vpor %xmm11, %xmm12, %xmm1
 middle:
     vmovdqu %ymm1, actual(%rip)
+    ret
+
+enter_loop:
+    /* The direct edge enters with live host upper halves. The fallthrough
+     * edge already saved them and may bypass the loop's entry guard. */
+    vmovdqu ones(%rip), %ymm1
+    vpand %ymm1, %ymm1, %ymm1
+    mov $3, %ecx
+    test %edi, %edi
+    jnz .Lloop
+    pxor %xmm2, %xmm2
+.Lloop:
+    pxor %xmm1, %xmm1
+    dec %ecx
+    jnz .Lloop
+    vmovdqu %ymm1, actual(%rip)
+    cmpq $0, actual(%rip)
+    jne .Lbad
+    cmpq $0, actual+8(%rip)
+    jne .Lbad
+    cmpq $-1, actual+16(%rip)
+    jne .Lbad
+    cmpq $-1, actual+24(%rip)
+    jne .Lbad
     ret
 
 .section .rodata

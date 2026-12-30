@@ -706,7 +706,8 @@ int tu_relocat_target_branch(TranslationBlock * tb)
 
     uintptr_t fix_addr = (uintptr_t)tb->tc.ptr + tb->tu_jmp[TU_TB_INDEX_TARGET];
     uint fix_insn = *(uint *)fix_addr;
-    long offset = (uintptr_t)target_tb->tc.ptr - fix_addr;
+    uintptr_t entry = latx_link_entry(tb, target_tb);
+    long offset = entry - fix_addr;
     lsassert(target_tb->tc.ptr);
     offset >>= 2;
     switch (fix_insn & BCC_OPCODE) {
@@ -739,7 +740,7 @@ int tu_relocat_target_branch(TranslationBlock * tb)
             fix_insn |= (offset & BITS16_MASK) << 10;
             lsassert(fix_b_addr <= (uintptr_t)tb->tc.ptr + tb->tc.size - 4);
             tb_target_set_jmp_target((uintptr_t)tb->tc.ptr,
-                fix_b_addr, fix_b_addr, (uintptr_t)target_tb->tc.ptr);
+                fix_b_addr, fix_b_addr, entry);
         }
         fix_insn &= OFF16_MASK;
         fix_insn |= (offset & BITS16_MASK) << OFF16_SHIFT;
@@ -750,7 +751,7 @@ int tu_relocat_target_branch(TranslationBlock * tb)
         tb_target_set_jmp_target((uintptr_t)tb->tc.ptr,
                                  fix_addr,
                                  fix_addr,
-                                 (uintptr_t)target_tb->tc.ptr);
+                                 entry);
         break;
     /* BCNEZ_OPCODE is same as BCEQZ_OPCODE*/
     case BCEQZ_OPCODE:
@@ -778,7 +779,7 @@ int tu_relocat_target_branch(TranslationBlock * tb)
             fix_insn |= (offset & BITS16_MASK) << 10;
             lsassert(fix_b_addr < (uintptr_t)tb->tc.ptr + tb->tc.size - 4);
             tb_target_set_jmp_target((uintptr_t)tb->tc.ptr,
-                fix_b_addr, fix_b_addr, (uintptr_t)target_tb->tc.ptr);
+                fix_b_addr, fix_b_addr, entry);
         }
         fix_insn &= OFF20_MASK;
         fix_insn |= (offset & BITS16_MASK) << OFF16_SHIFT;
@@ -802,7 +803,7 @@ void tu_relocat_next_branch(TranslationBlock * tb)
 
     if ((fix_insn & BCC_OPCODE) == B_OPCODE) {/*b*/
         tb_target_set_jmp_target((uintptr_t)tb->tc.ptr,
-            fix_addr, fix_addr, (uintptr_t)tb_next->tc.ptr);
+            fix_addr, fix_addr, latx_link_entry(tb, tb_next));
     } else {
         lsassert(0);
     }

@@ -4032,11 +4032,35 @@ static void eflags_eliminate_debugger(TranslationBlock *tb, int n,
 }
 #endif
 
+uintptr_t latx_link_entry(TranslationBlock *from, TranslationBlock *to)
+{
+    uintptr_t entry = (uintptr_t)to->tc.ptr;
+    const uint32_t *code = (const uint32_t *)entry;
+    /* Both blocks must keep the same owner throughout. Check the actual
+     * prefix too: instrumentation can insert code before the guard. */
+    int mode = from->ymmh_guard & ~YMMH_COLD_ENTRY;
+    if (latx_split_ymmh() && mode != YMMH_UNKNOWN &&
+        mode == (to->ymmh_guard & ~YMMH_COLD_ENTRY) &&
+        to->tc.size > 4 * sizeof(*code) &&
+        la_decode(code[0]) == LISA_LD_BU) {
+        if (to->ymmh_guard & YMMH_COLD_ENTRY) {
+            if (la_decode(code[1]) == LISA_BEQZ) {
+                entry += 2 * sizeof(*code);
+            }
+        } else if (la_decode(code[1]) == (mode == YMMH_ENV ? LISA_BNE : LISA_BEQ) &&
+                   la_decode(code[2]) == LISA_LD_D && la_decode(code[3]) == LISA_JIRL) {
+            entry += 4 * sizeof(*code);
+        }
+    }
+    return entry;
+}
+
 void latx_tb_set_jmp_target(TranslationBlock *tb, int n,
                                    TranslationBlock *next_tb)
 {
     assert(!use_tu_jmp(tb));
-    tb_set_jmp_target(tb, n, (uintptr_t)next_tb->tc.ptr);
+    uintptr_t entry = latx_link_entry(tb, next_tb);
+    tb_set_jmp_target(tb, n, entry);
 #ifdef CONFIG_LATX_LAZYLINK
     if (tb->lazylink[n] != 2) {
         return;
@@ -4058,8 +4082,9 @@ void latx_tb_set_jmp_target(TranslationBlock *tb, int n,
 #ifdef CONFIG_LATX_XCOMISX_OPT
     /* stub select */
     if (!next_tb->eflag_use &&
-        tb->jmp_stub_reset_offset[n] != TB_JMP_RESET_OFFSET_INVALID)
-        tb_stub_bypass(tb, n, (uintptr_t)next_tb->tc.ptr);
+        tb->jmp_stub_reset_offset[n] != TB_JMP_RESET_OFFSET_INVALID) {
+        tb_stub_bypass(tb, n, entry);
+    }
 #ifdef CONFIG_LATX_DEBUG
     eflags_eliminate_debugger(tb, n, next_tb);
 #endif
