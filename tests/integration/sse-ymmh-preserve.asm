@@ -719,16 +719,20 @@ next_tb:
     mov ebx, 32
     vmovdqu ymm0, [initial]
     vmovdqu ymm1, [initial]
+    movaps xmm2, [other]
     mov ecx, 2048
 .scalar_loop:
     movsd xmm0, [squares_d]
     addsd xmm0, xmm0
+    roundsd xmm0, xmm0, 0
     movsd [actual], xmm0
     movss xmm1, [squares_s]
     addss xmm1, xmm1
-    movss [actual+8], xmm1
+    roundss xmm1, xmm1, 4
+    movd eax, xmm1
+    movaps xmm1, xmm2
+    mov [actual+8], eax
     movaps xmm0, [other]
-    movaps xmm1, [other]
     dec ecx
     jnz .scalar_loop
     cmp dword [actual], 0
