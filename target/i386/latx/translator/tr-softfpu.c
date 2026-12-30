@@ -173,14 +173,27 @@ static void save_xmm(void)
     int save_no = 8;
 #endif
     for (int i = 0; i < save_no; i++) {
-        la_vst(ra_alloc_xmm(i), tmp_env,
-                lsenv_offset_of_xmm(lsenv, i) - 0x7f0);
+        IR2_OPND reg = ra_alloc_xmm(i);
+        int offset = lsenv_offset_of_xmm(lsenv, i) - 0x7f0;
+        flush_pending_ymmh_zero(reg);
+        if (option_enable_lasx) {
+            la_xvst(reg, tmp_env, offset);
+        } else {
+            la_vst(reg, tmp_env, offset);
+        }
     }
     ra_free_temp(tmp_env);
 }
 
 static void restore_xmm(void)
 {
+    if (option_enable_lasx) {
+        tr_load_xmm_from_env(0xff);
+#ifdef TARGET_X86_64
+        tr_load_xmm64_from_env(0xff);
+#endif
+        return;
+    }
     IR2_OPND tmp_env = ra_alloc_itemp();
     la_addi_d(tmp_env, env_ir2_opnd, 0x7f0);
 #ifdef TARGET_X86_64
@@ -1436,6 +1449,21 @@ static bool translate_fidivr_softfpu(IR1_INST *pir1)
     return true;
 }
 
+static bool begin_conditional_softfpu_helper(IR1_INST *pir1)
+{
+    TRANSLATION_DATA *t = lsenv->tr_data;
+    if (t->softfpu_region_active) {
+        return false;
+    }
+
+    /* save_xmm emits pending clears only on the helper path. The hardware
+     * path skips them, so they must remain pending after the paths join. */
+    uint16_t pending = t->ymmh_zero_pending;
+    gen_softfpu_helper_prologue(pir1);
+    t->ymmh_zero_pending = pending;
+    return true;
+}
+
 static bool translate_fild_softfpu(IR1_INST *pir1)
 {
     int index = get_src_index(pir1);
@@ -1468,11 +1496,7 @@ static bool translate_fild_softfpu(IR1_INST *pir1)
             li_d(itemp2, 12);
             la_bge(itemp1, itemp2, label_hard);
 
-            bool local_region =
-                !lsenv->tr_data->softfpu_region_active;
-            if (local_region) {
-                gen_softfpu_helper_prologue(pir1);
-            }
+            bool local_region = begin_conditional_softfpu_helper(pir1);
             gen_softfpu_helper2m_64((ADDR)helper_fildll_ST0, mem_opnd);
             if (local_region) {
                 gen_softfpu_helper_epilogue(pir1);
@@ -1622,10 +1646,7 @@ static bool translate_fist_softfpu(IR1_INST *pir1)
 
 
         la_label(label_softfpu);
-        bool local_region = !lsenv->tr_data->softfpu_region_active;
-        if (local_region) {
-            gen_softfpu_helper_prologue(pir1);
-        }
+        bool local_region = begin_conditional_softfpu_helper(pir1);
         if (opnd_size == 16) {
             gen_softfpu_helper1((ADDR)helper_fist_ST0);
         } else if (opnd_size == 32) {
@@ -1722,10 +1743,7 @@ static bool translate_fistp_softfpu(IR1_INST *pir1)
         la_b(label_exit);
 
         la_label(label_softfpu);
-        bool local_region = !lsenv->tr_data->softfpu_region_active;
-        if (local_region) {
-            gen_softfpu_helper_prologue(pir1);
-        }
+        bool local_region = begin_conditional_softfpu_helper(pir1);
         if (opnd_size == 16) {
             gen_softfpu_helper1((ADDR)helper_fist_ST0);
         } else if (opnd_size == 32) {
