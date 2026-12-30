@@ -3273,7 +3273,7 @@ bool translate_pinsrd(IR1_INST *pir1)
 
     IR2_OPND dest = load_freg128_from_ir1(opnd0);
     IR2_OPND src = load_ireg_from_ir1(opnd1, UNKNOWN_EXTENSION, false);
-    uint8_t imm = ir1_opnd_uimm(opnd2);
+    uint8_t imm = ir1_opnd_uimm(opnd2) & 3;
 
     la_vinsgr2vr_w(dest, src, imm);
 
@@ -3288,7 +3288,7 @@ bool translate_pinsrq(IR1_INST *pir1)
 
     IR2_OPND dest = load_freg128_from_ir1(opnd0);
     IR2_OPND src = load_ireg_from_ir1(opnd1, UNKNOWN_EXTENSION, false);
-    uint8_t imm = ir1_opnd_uimm(opnd2);
+    uint8_t imm = ir1_opnd_uimm(opnd2) & 1;
 
     la_vinsgr2vr_d(dest, src, imm);
 
