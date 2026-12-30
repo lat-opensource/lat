@@ -1115,6 +1115,30 @@ static int getID(struct InternalInstruction *insn)
 		attrMask &= ~ATTR_ADSIZE;
 	}
 
+	/* A segment or address override can separate the opcode selector
+	 * from 0F. Resolve the last F2/F3 only for these legacy opcodes. */
+	if (insn->opcodeType == TWOBYTE &&
+			insn->vectorExtensionType == TYPE_NO_VEX_XOP && insn->repeatPrefix) {
+		switch (insn->opcode) {
+		case 0xbc: /* BSF / TZCNT */
+		case 0xbd: /* BSR / LZCNT */
+			if (insn->repeatPrefix == 0xf2) {
+				/* F2 cancels an earlier F3 but does not select a width. */
+				attrMask &= ~(ATTR_XS | ATTR_XD);
+				if (insn->hasOpSize && insn->mode != MODE_16BIT)
+					attrMask |= ATTR_OPSIZE;
+				break;
+			}
+			/* fall through */
+		case 0x10: /* MOVSS / MOVSD */
+		case 0x11:
+		case 0x58: /* ADDSS / ADDSD */
+			attrMask &= ~(ATTR_XS | ATTR_XD | ATTR_OPSIZE | ATTR_ADSIZE);
+			attrMask |= insn->repeatPrefix == 0xf3 ? ATTR_XS : ATTR_XD;
+			break;
+		}
+	}
+
 	/* E3 selects its count register by address size. REX.W and the
 	 * operand-size prefix do not change that choice. */
 	if (insn->opcodeType == ONEBYTE && insn->opcode == 0xe3) {

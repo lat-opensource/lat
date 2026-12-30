@@ -596,6 +596,14 @@ static void check_rex_operand_size(void)
         { { 0xf3, 0x66, 0x0f, 0xa4, 0x06, 0x01 }, 6, dt_X86_INS_SHLD, 0, 2 },
         { { 0x66, 0xf3, 0x0f, 0xba, 0x36, 0x14 }, 6, dt_X86_INS_BTR, 0, 2 },
         { { 0xf2, 0x0f, 0x10, 0x06 }, 4, dt_X86_INS_MOVSD, 1, 8 },
+        { { 0xf2, 0x48, 0x0f, 0xbc, 0x00 }, 5, dt_X86_INS_BSF, 1, 8 },
+        { { 0x66, 0xf2, 0x48, 0x0f, 0xbd, 0x00 }, 6, dt_X86_INS_BSR, 1, 8 },
+        { { 0xf2, 0x66, 0xf3, 0x3e, 0x0f, 0x10, 0x08 }, 7, dt_X86_INS_MOVSS, 1, 4 },
+        { { 0xf3, 0x66, 0xf2, 0x3e, 0x0f, 0x10, 0x08 }, 7, dt_X86_INS_MOVSD, 1, 8 },
+        { { 0xf3, 0x3e, 0x66, 0x0f, 0x45, 0x06 }, 6, dt_X86_INS_CMOVNE, 1, 2 },
+        { { 0xf3, 0x3e, 0x66, 0x48, 0x0f, 0xbc, 0 }, 7, dt_X86_INS_TZCNT, 1, 8 },
+        { { 0xf3, 0x66, 0xf2, 0x3e, 0x0f, 0xbc, 0 }, 7, dt_X86_INS_BSF, 1, 2 },
+        { { 0xf3, 0x3e, 0x66, 0x0f, 0xbd, 0 }, 6, dt_X86_INS_LZCNT, 1, 2 },
     };
 
     for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
@@ -665,6 +673,60 @@ static void check_ae_prefixes(void)
     cs_free(line, 1);
 }
 
+static void check_separated_opcode_prefix(void)
+{
+    static const struct {
+        uint8_t code[7], len;
+        unsigned id;
+    } cases[] = {
+        {{0xf2, 0x67, 0x0f, 0x10, 0xc2}, 5, X86_INS_MOVSD},
+        {{0xf2, 0x3e, 0x66, 0x0f, 0x10, 0xc2}, 6, X86_INS_MOVSD},
+        {{0xf3, 0x3e, 0x66, 0x0f, 0x58, 0xc2}, 6, X86_INS_ADDSS},
+        {{0x66, 0x67, 0x0f, 0x58, 0xc2}, 5, X86_INS_ADDPD},
+        {{0xf3, 0x3e, 0x66, 0x0f, 0x1c, 0x01}, 6, X86_INS_NOP},
+        {{0x0f, 0x38, 0xc8, 0xc1}, 4, X86_INS_SHA1NEXTE},
+        /* Invalid prefix combinations must not select other opcodes. */
+        {{0x66, 0xf2, 0x64, 0x0f, 0x38, 0xc8, 0xc1}, 7, X86_INS_INVALID},
+        {{0x66, 0xf2, 0x64, 0x0f, 0x38, 0xcb, 0xc1}, 7, X86_INS_INVALID},
+        {{0x66, 0xf2, 0x64, 0x0f, 0x38, 0xf9, 0x01}, 7, X86_INS_INVALID},
+    };
+    for (unsigned mode = 0; mode < 2; mode++) {
+        for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
+            cs_insn *ins;
+            size_t count = cs_disasm(handle[mode], cases[i].code, cases[i].len,
+                                     0, 1, &ins);
+            if (cases[i].id == X86_INS_INVALID) {
+                g_assert_cmpuint(count, ==, 0);
+                continue;
+            }
+            g_assert_cmpuint(count, ==, 1);
+            g_assert_cmpuint(ins->id, ==, cases[i].id);
+            cs_free(ins, 1);
+        }
+    }
+}
+
+static void check_segmented_scalar_moves(void)
+{
+    uint8_t code[] = {0x66, 0xf2, 0x64, 0x0f, 0x10, 0x08};
+    for (int mode = 0; mode <= 1; mode++) {
+        for (int ss = 0; ss <= 1; ss++) {
+            for (int store = 0; store <= 1; store++) {
+                struct la_dt_insn decoded = {0}, *full = NULL;
+                code[1] = ss ? 0xf3 : 0xf2;
+                code[4] = store ? 0x11 : 0x10;
+                g_assert_cmpint(gitcapstone_get(code, sizeof(code), 0, 1,
+                                                &full, 0, &decoded, mode), ==, 1);
+                g_assert_cmpuint(full->id, ==, ss ? dt_X86_INS_MOVSS : dt_X86_INS_MOVSD);
+                const dt_cs_x86_op *mem = &full->x86.operands[store ? 0 : 1];
+                g_assert_cmpuint(mem->type, ==, dt_X86_OP_MEM);
+                g_assert_cmpuint(mem->size, ==, ss ? 4 : 8);
+                g_assert_cmpuint(mem->mem.segment, ==, dt_X86_REG_FS);
+            }
+        }
+    }
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -716,6 +778,8 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    check_separated_opcode_prefix();
+    check_segmented_scalar_moves();
     check_fence_encodings();
     check_ae_prefixes();
     check_rex_operand_size();
