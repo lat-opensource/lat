@@ -5786,7 +5786,7 @@ static const struct InstructionSpecifier x86DisassemblerInstrSpecifiers[1671] = 
     /* RETIQ */
   },
   { /* 1163 */
-    2,
+    88,
     /* RETIW */
   },
   { /* 1164 */

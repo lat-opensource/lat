@@ -360,6 +360,7 @@ static void setPrefixPresent(struct InternalInstruction *insn, uint8_t prefix)
 
 	switch (prefix) {
 		case 0xf0:	// LOCK
+			insn->sawLockPrefix = true;
 			insn->hasLockPrefix = true;
 			insn->repeatPrefix = 0;
 			break;
@@ -511,30 +512,31 @@ static int readPrefixes(struct InternalInstruction* insn)
 			case 0x26:  /* ES segment override */
 			case 0x64:  /* FS segment override */
 			case 0x65:  /* GS segment override */
+				/* Keep the encoded prefix for branch hints and disassembly.
+				 * In long mode only FS and GS affect the effective address. */
+				insn->prefix1 = byte;
+				if (insn->mode == MODE_64BIT && byte != 0x64 && byte != 0x65 &&
+						(insn->segmentOverride == SEG_OVERRIDE_FS ||
+						 insn->segmentOverride == SEG_OVERRIDE_GS))
+					break;
 				switch (byte) {
 					case 0x2e:
 						insn->segmentOverride = SEG_OVERRIDE_CS;
-						insn->prefix1 = byte;
 						break;
 					case 0x36:
 						insn->segmentOverride = SEG_OVERRIDE_SS;
-						insn->prefix1 = byte;
 						break;
 					case 0x3e:
 						insn->segmentOverride = SEG_OVERRIDE_DS;
-						insn->prefix1 = byte;
 						break;
 					case 0x26:
 						insn->segmentOverride = SEG_OVERRIDE_ES;
-						insn->prefix1 = byte;
 						break;
 					case 0x64:
 						insn->segmentOverride = SEG_OVERRIDE_FS;
-						insn->prefix1 = byte;
 						break;
 					case 0x65:
 						insn->segmentOverride = SEG_OVERRIDE_GS;
-						insn->prefix1 = byte;
 						break;
 					default:
 						// debug("Unhandled override");
@@ -919,6 +921,19 @@ static int getIDWithAttrMask(uint16_t *instructionID,
 				instructionClass,
 				insn->opcode,
 				insn->modRM);
+#ifndef CAPSTONE_X86_REDUCE
+		/* The register form of each legacy fence ignores ModR/M.r/m.
+		 * Check the canonical entry in the same prefix context so that
+		 * other 0F AE instructions retain their own operand rules. */
+		if (!*instructionID && insn->opcodeType == TWOBYTE &&
+				insn->opcode == 0xae && insn->modRM >= 0xe8 &&
+				insn->vectorExtensionType == TYPE_NO_VEX_XOP) {
+			uint16_t fence = decode(TWOBYTE, instructionClass, 0xae,
+					insn->modRM & 0xf8);
+			if (fence == X86_LFENCE || fence == X86_MFENCE || fence == X86_SFENCE)
+				*instructionID = fence;
+		}
+#endif
 	} else {
 		*instructionID = decode(insn->opcodeType,
 				instructionClass,
@@ -1100,13 +1115,43 @@ static int getID(struct InternalInstruction *insn)
 		attrMask &= ~ATTR_ADSIZE;
 	}
 
-	/*
-	 * JCXZ/JECXZ need special handling for 16-bit mode because the meaning
-	 * of the AdSize prefix is inverted w.r.t. 32-bit mode.
-	 */
-	if (insn->mode == MODE_16BIT && insn->opcodeType == ONEBYTE &&
-			insn->opcode == 0xE3)
-		attrMask ^= ATTR_ADSIZE;
+	/* A segment or address override can separate the opcode selector
+	 * from 0F. Resolve the last F2/F3 only for these legacy opcodes. */
+	if (insn->opcodeType == TWOBYTE &&
+			insn->vectorExtensionType == TYPE_NO_VEX_XOP && insn->repeatPrefix) {
+		switch (insn->opcode) {
+		case 0xbc: /* BSF / TZCNT */
+		case 0xbd: /* BSR / LZCNT */
+			if (insn->repeatPrefix == 0xf2) {
+				/* F2 cancels an earlier F3 but does not select a width. */
+				attrMask &= ~(ATTR_XS | ATTR_XD);
+				if (insn->hasOpSize && insn->mode != MODE_16BIT)
+					attrMask |= ATTR_OPSIZE;
+				break;
+			}
+			/* fall through */
+		case 0x10: /* MOVSS / MOVSD */
+		case 0x11:
+		case 0x58: /* ADDSS / ADDSD */
+			attrMask &= ~(ATTR_XS | ATTR_XD | ATTR_OPSIZE | ATTR_ADSIZE);
+			attrMask |= insn->repeatPrefix == 0xf3 ? ATTR_XS : ATTR_XD;
+			break;
+		}
+	}
+
+	/* E3 selects its count register by address size. REX.W and the
+	 * operand-size prefix do not change that choice. */
+	if (insn->opcodeType == ONEBYTE && insn->opcode == 0xe3) {
+		attrMask &= ATTR_64BIT;
+		if ((insn->mode == MODE_16BIT) != insn->hasAdSize)
+			attrMask |= ATTR_ADSIZE;
+	}
+
+	/* PAUSE has no register or memory operand for REX.W to widen. */
+	if (insn->opcodeType == ONEBYTE && insn->opcode == 0x90 &&
+			insn->repeatPrefix == 0xf3) {
+		attrMask = (attrMask & ATTR_64BIT) | ATTR_XS;
+	}
 
 	/*
 	 * In 64-bit mode all f64 superscripted opcodes ignore opcode size prefix
@@ -1118,11 +1163,13 @@ static int getID(struct InternalInstruction *insn)
 			case 0xE9:
 				// Take care of psubsb and other mmx instructions.
 				if (insn->opcodeType == ONEBYTE) {
-					attrMask ^= ATTR_OPSIZE;
+					attrMask &= ~ATTR_OPSIZE;
 					insn->immediateSize = 4;
 					insn->displacementSize = 4;
 				}
 				break;
+			case 0x80:
+			case 0x81:
 			case 0x82:
 			case 0x83:
 			case 0x84:
@@ -1139,7 +1186,7 @@ static int getID(struct InternalInstruction *insn)
 			case 0x8F:
 				// Take care of lea and three byte ops.
 				if (insn->opcodeType == TWOBYTE) {
-					attrMask ^= ATTR_OPSIZE;
+					attrMask &= ~ATTR_OPSIZE;
 					insn->immediateSize = 4;
 					insn->displacementSize = 4;
 				}
@@ -1147,8 +1194,13 @@ static int getID(struct InternalInstruction *insn)
 		}
 	}
 
-	/* The following clauses compensate for limitations of the tables. */
-	if (insn->mode != MODE_64BIT &&
+	/* VPHSUBD and VPACKUSDW ignore VEX.W. Use the W=0 table entry
+	 * in both modes without changing the encoded prefix. */
+	if (insn->vectorExtensionType == TYPE_VEX_3B &&
+			insn->opcodeType == THREEBYTE_38 && (attrMask & ATTR_OPSIZE) &&
+			(insn->opcode == 0x06 || insn->opcode == 0x2b)) {
+		attrMask &= ~ATTR_REXW;
+	} else if (insn->mode != MODE_64BIT &&
 			insn->vectorExtensionType != TYPE_NO_VEX_XOP) {
 		if (getIDWithAttrMask(&instructionID, insn, attrMask)) {
 			return -1;
@@ -1200,6 +1252,18 @@ static int getID(struct InternalInstruction *insn)
 		if (insn->hasOpSize)
 			attrMask |= ATTR_OPSIZE;
 
+		/* A register fence has no address operand. ADSIZE combined
+		 * with REX.W must not select a timed-pause table entry. */
+		if (insn->opcodeType == TWOBYTE && insn->opcode == 0xae &&
+				insn->vectorExtensionType == TYPE_NO_VEX_XOP &&
+				!insn->repeatPrefix && !insn->hasOpSize) {
+			if (readModRM(insn))
+				return -1;
+			attrMask &= ~ATTR_ADSIZE;
+			if (insn->modRM >= 0xe8)
+				attrMask &= ~ATTR_REXW;
+		}
+
 		/* In 16-bit, invert the attributes. */
 		if (insn->mode == MODE_16BIT) {
 			attrMask ^= ATTR_ADSIZE;
@@ -1220,6 +1284,21 @@ static int getID(struct InternalInstruction *insn)
 	}
 	if (getIDWithAttrMask(&instructionID, insn, attrMask)) {
 		return -1;
+	}
+
+	/* REX.W overrides an operand-size override. A mandatory 66 prefix
+	 * selecting a different instruction (for example MOVDQA) must stay. */
+	if (insn->mode == MODE_64BIT && insn->vectorExtensionType == TYPE_NO_VEX_XOP &&
+			(attrMask & (ATTR_REXW | ATTR_OPSIZE)) == (ATTR_REXW | ATTR_OPSIZE)) {
+		uint16_t wideID;
+		if (!getIDWithAttrMask(&wideID, insn, attrMask & ~ATTR_OPSIZE) &&
+				is64Bit(wideID) &&
+				(is16BitEquivalent(wideID, instructionID) ||
+				 /* PUSH64i32 and PUSHi16 are absent from the width-pair
+				  * table. Opcode 68 always selects PUSH immediate. */
+				 (insn->opcodeType == ONEBYTE && insn->opcode == 0x68))) {
+			instructionID = wideID;
+		}
 	}
 
 	if ((insn->mode == MODE_16BIT || insn->hasOpSize) &&
@@ -1249,6 +1328,20 @@ static int getID(struct InternalInstruction *insn)
 			return 0;
 		}
 
+		/* A repeat prefix can select a mandatory opcode or be ignored.
+		 * If the combined table entry lost the operand-size override,
+		 * accept the no-repeat candidate only for a known width pair. */
+		if (insn->registerSize == 2 && insn->consumedModRM &&
+				insn->vectorExtensionType == TYPE_NO_VEX_XOP &&
+				(attrMask & (ATTR_XS | ATTR_XD)) &&
+				!is16BitEquivalent(instructionID, instructionIDWithOpsize)) {
+			uint16_t wordID;
+			uint16_t wordMask = (attrMask & ~(ATTR_XS | ATTR_XD)) | ATTR_OPSIZE;
+			if (!getIDWithAttrMask(&wordID, insn, wordMask) &&
+					is16BitEquivalent(instructionID, wordID))
+				instructionIDWithOpsize = wordID;
+		}
+
 		if (is16BitEquivalent(instructionID, instructionIDWithOpsize) &&
 				(insn->mode == MODE_16BIT) ^ insn->hasOpSize) {
 			insn->instructionID = instructionIDWithOpsize;
@@ -1262,8 +1355,9 @@ static int getID(struct InternalInstruction *insn)
 	}
 
 	if (insn->opcodeType == ONEBYTE && insn->opcode == 0x90 &&
-			insn->rexPrefix & 0x01) {
+			(insn->rexPrefix & 0x01) && insn->repeatPrefix != 0xf3) {
 		/*
+		 * F3 90 selects PAUSE regardless of REX.B. Otherwise
 		 * NOOP shouldn't decode as NOOP if REX.b is set. Instead
 		 * it should decode as XCHG %r8, %eax.
 		 */
@@ -1640,7 +1734,9 @@ static int readModRM(struct InternalInstruction* insn)
     case TYPE_MM64:                                       \
       return prefix##_MM0 + (index & 0x7);                \
     case TYPE_SEGMENTREG:                                 \
-      if ((index & 7) > 5)                                \
+      if ((index & 7) > 5 ||                              \
+          ((index & 7) == 1 && insn->opcodeType == ONEBYTE &&\
+           insn->opcode == 0x8e))                         \
         *valid = 0;                                       \
       return prefix##_ES + (index & 7);                   \
     case TYPE_DEBUGREG:                                   \
@@ -1893,6 +1989,12 @@ static int readOperands(struct InternalInstruction* insn)
 	int sawRegImm = 0;
 	int i;
 
+	/* UD1 (0F B9 /r) has a ModR/M byte even though the printer has
+	 * no operands for this undefined instruction. Its SIB and displacement
+	 * still count toward the instruction length. */
+	if (insn->instructionID == X86_UD1 && readModRM(insn))
+		return -1;
+
 	/* If non-zero vvvv specified, need to make sure one of the operands
 	   uses it. */
 	hasVVVV = !readVVVV(insn);
@@ -1926,6 +2028,20 @@ static int readOperands(struct InternalInstruction* insn)
 				if (insn->vectorExtensionType == TYPE_EVEX && insn->mode == MODE_64BIT &&
 						v2FromEVEX4of4(insn->vectorExtensionPrefix[3]))
 					insn->sibIndex = (SIBIndex)(insn->sibIndex + 16);
+
+				/* AVX2 gathers require distinct register numbers, even
+				 * when destination and index use different vector widths. */
+				if (insn->vectorExtensionType == TYPE_VEX_3B) {
+					unsigned index = insn->sibIndex - insn->sibIndexBase;
+					unsigned dest = regFromModRM(insn->modRM) |
+						(rFromREX(insn->rexPrefix) << 3);
+					unsigned mask = vvvvFromVEX3of3(insn->vectorExtensionPrefix[2]);
+
+					if (insn->mode != MODE_64BIT)
+						mask &= 7;
+					if (dest == index || mask == index || dest == mask)
+						return -1;
+				}
 
 				// Adjust the index register to the correct size.
 				switch (op->type) {
@@ -2084,15 +2200,51 @@ static int readOperands(struct InternalInstruction* insn)
 // This also check & fix the isPrefixNN when a prefix is irrelevant.
 static bool checkPrefix(struct InternalInstruction *insn)
 {
+	/* The legacy state-image, MXCSR and fence forms require NP.
+	 * REX.W does not make an otherwise forbidden prefix valid. */
+	if (insn->hasOpSize || insn->repeatPrefix) {
+		switch (insn->instructionID) {
+#ifndef CAPSTONE_X86_REDUCE
+		case X86_CLFLUSH:
+#endif
+		case X86_XSAVE:
+		case X86_XSAVE64:
+		case X86_XSAVEOPT:
+		case X86_XSAVEOPT64:
+		case X86_XRSTOR:
+		case X86_XRSTOR64:
+#ifndef CAPSTONE_X86_REDUCE
+		case X86_LFENCE:
+		case X86_MFENCE:
+		case X86_SFENCE:
+		case X86_FXSAVE:
+		case X86_FXSAVE64:
+		case X86_FXRSTOR:
+		case X86_FXRSTOR64:
+		case X86_LDMXCSR:
+		case X86_STMXCSR:
+#endif
+			return true;
+		default:
+			break;
+		}
+	}
+
 	// LOCK prefix
-	if (insn->hasLockPrefix) {
+	if (insn->sawLockPrefix) {
 		switch(insn->instructionID) {
 			default:
-				// invalid LOCK
+				/* A repeat prefix cannot make an illegal LOCK valid. */
 				return true;
 
-			// nop dword [rax]
-			case X86_NOOPL:
+			case X86_CMPXCHG16B:
+				/* LOCK applies in either order. CMPXCHG16B does not
+				 * support XACQUIRE or XRELEASE. */
+				insn->prefix0 = 0xf0;
+				insn->hasLockPrefix = true;
+				insn->repeatPrefix = 0;
+				insn->xAcquireRelease = 0;
+				return false;
 
 			// DEC
 			case X86_DEC16m:
@@ -2113,10 +2265,6 @@ static bool checkPrefix(struct InternalInstruction *insn)
 			case X86_ADC8mi:
 			case X86_ADC8mi8:
 			case X86_ADC8mr:
-			case X86_ADC8rm:
-			case X86_ADC16rm:
-			case X86_ADC32rm:
-			case X86_ADC64rm:
 
 			// ADD
 			case X86_ADD16mi:
@@ -2131,10 +2279,6 @@ static bool checkPrefix(struct InternalInstruction *insn)
 			case X86_ADD8mi:
 			case X86_ADD8mi8:
 			case X86_ADD8mr:
-			case X86_ADD8rm:
-			case X86_ADD16rm:
-			case X86_ADD32rm:
-			case X86_ADD64rm:
 
 			// AND
 			case X86_AND16mi:
@@ -2149,10 +2293,6 @@ static bool checkPrefix(struct InternalInstruction *insn)
 			case X86_AND8mi:
 			case X86_AND8mi8:
 			case X86_AND8mr:
-			case X86_AND8rm:
-			case X86_AND16rm:
-			case X86_AND32rm:
-			case X86_AND64rm:
 
 			// BTC
 			case X86_BTC16mi8:
@@ -2179,7 +2319,6 @@ static bool checkPrefix(struct InternalInstruction *insn)
 			case X86_BTS64mr:
 
 			// CMPXCHG
-			case X86_CMPXCHG16B:
 			case X86_CMPXCHG16rm:
 			case X86_CMPXCHG32rm:
 			case X86_CMPXCHG64rm:
@@ -2217,10 +2356,6 @@ static bool checkPrefix(struct InternalInstruction *insn)
 			case X86_OR8mi8:
 			case X86_OR8mi:
 			case X86_OR8mr:
-			case X86_OR8rm:
-			case X86_OR16rm:
-			case X86_OR32rm:
-			case X86_OR64rm:
 
 			// SBB
 			case X86_SBB16mi:
@@ -2249,10 +2384,6 @@ static bool checkPrefix(struct InternalInstruction *insn)
 			case X86_SUB8mi8:
 			case X86_SUB8mi:
 			case X86_SUB8mr:
-			case X86_SUB8rm:
-			case X86_SUB16rm:
-			case X86_SUB32rm:
-			case X86_SUB64rm:
 
 			// XADD
 			case X86_XADD16rm:
@@ -2279,12 +2410,15 @@ static bool checkPrefix(struct InternalInstruction *insn)
 			case X86_XOR8mi8:
 			case X86_XOR8mi:
 			case X86_XOR8mr:
-			case X86_XOR8rm:
-			case X86_XOR16rm:
-			case X86_XOR32rm:
-			case X86_XOR64rm:
 
-				// this instruction can be used with LOCK prefix
+				/* These forms update memory and accept an HLE hint.
+				 * Preserve the lock when the hint follows F0. */
+				if (!insn->hasLockPrefix) {
+					insn->xAcquireRelease = insn->repeatPrefix;
+					insn->repeatPrefix = 0;
+					insn->hasLockPrefix = true;
+					insn->prefix0 = 0xf0;
+				}
 				return false;
 		}
 	}

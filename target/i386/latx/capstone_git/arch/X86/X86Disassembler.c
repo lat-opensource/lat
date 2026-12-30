@@ -497,15 +497,18 @@ static void translateImmediate(MCInst *mcInst, uint64_t immediate,
 #endif
 	}
 
+	/* /is4 encodes a vector register in the high nibble. Outside long
+	 * mode only three of those bits select a register. */
+	unsigned vector_index = (immediate >> 4) & (insn->mode == MODE_64BIT ? 15 : 7);
 	switch (type) {
 		case TYPE_XMM:
-			MCOperand_CreateReg0(mcInst, X86_XMM0 + ((uint32_t)immediate >> 4));
+			MCOperand_CreateReg0(mcInst, X86_XMM0 + vector_index);
 			return;
 		case TYPE_YMM:
-			MCOperand_CreateReg0(mcInst, X86_YMM0 + ((uint32_t)immediate >> 4));
+			MCOperand_CreateReg0(mcInst, X86_YMM0 + vector_index);
 			return;
 		case TYPE_ZMM:
-			MCOperand_CreateReg0(mcInst, X86_ZMM0 + ((uint32_t)immediate >> 4));
+			MCOperand_CreateReg0(mcInst, X86_ZMM0 + vector_index);
 			return;
 		default:
 			// operand is 64 bits wide.  Do nothing.
