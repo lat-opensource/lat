@@ -618,6 +618,53 @@ static void check_rex_operand_size(void)
     g_assert_cmphex(full->x86.operands[0].imm, ==, UINT64_C(0xffffffff9090a55a));
 }
 
+static void check_fence_encodings(void)
+{
+    const unsigned ids[] = { dt_X86_INS_LFENCE, dt_X86_INS_MFENCE, dt_X86_INS_SFENCE };
+    uint8_t code[] = { 0x0f, 0xae, 0xe8 };
+    for (int mode = 0; mode <= 1; mode++) {
+        for (int i = 0; i < 24; i++) {
+            struct la_dt_insn decoded = {0}, *full = NULL;
+            code[2] = 0xe8 + i;
+            g_assert_cmpint(gitcapstone_get(code, sizeof(code), 0, 1, &full,
+                                            0, &decoded, mode), ==, 1);
+            g_assert_cmpuint(full->id, ==, ids[i / 8]);
+            g_assert_cmpuint(full->x86.modrm, ==, code[2]);
+        }
+    }
+}
+
+static void check_ae_prefixes(void)
+{
+    static const uint8_t bad[][5] = {
+        {0x66, 0x48, 0x0f, 0xae, 0xe9}, /* LFENCE alias */
+        {0x66, 0x48, 0x0f, 0xae, 0xf8}, /* SFENCE */
+        {0x66, 0x0f, 0xae, 0x00},       /* FXSAVE */
+        {0xf2, 0x48, 0x0f, 0xae, 0xe8}, /* LFENCE */
+        {0xf2, 0x48, 0x0f, 0xae, 0xf8}, /* SFENCE */
+        {0x66, 0x48, 0x0f, 0xae, 0x20}, /* XSAVE */
+        {0xf2, 0x48, 0x0f, 0xae, 0x28}, /* XRSTOR */
+        {0xf2, 0x48, 0x0f, 0xae, 0x30}, /* XSAVEOPT */
+        {0xf2, 0x48, 0x0f, 0xae, 0x38}, /* CLFLUSH */
+    };
+    struct la_dt_insn decoded = {0}, *full = NULL;
+    for (size_t i = 0; i < G_N_ELEMENTS(bad); i++) {
+        g_assert_cmpint(gitcapstone_get(bad[i], sizeof(bad[i]), 0, 1,
+                                        &full, 0, &decoded, 1), ==, 0);
+    }
+    const uint8_t mfence[] = {0x67, 0x48, 0x0f, 0xae, 0xf0};
+    cs_insn *fence;
+    g_assert_cmpuint(cs_disasm(handle[1], mfence, sizeof(mfence), 0, 1, &fence), ==, 1);
+    g_assert_cmpuint(fence->id, ==, X86_INS_MFENCE);
+    cs_free(fence, 1);
+    const uint8_t flush[] = {0x67, 0x48, 0x0f, 0xae, 0x38};
+    cs_insn *line;
+    g_assert_cmpuint(cs_disasm(handle[1], flush, sizeof(flush), 0, 1, &line), ==, 1);
+    g_assert_cmpuint(line->id, ==, X86_INS_CLFLUSH);
+    g_assert_cmpuint(line->detail->x86.addr_size, ==, 4);
+    cs_free(line, 1);
+}
+
 int main(void)
 {
     gitcapstone_init(64);
@@ -669,6 +716,8 @@ int main(void)
     test_collision();
     test_modes();
     test_threads();
+    check_fence_encodings();
+    check_ae_prefixes();
     check_rex_operand_size();
     check_hle_lock();
     check_lock_destination();

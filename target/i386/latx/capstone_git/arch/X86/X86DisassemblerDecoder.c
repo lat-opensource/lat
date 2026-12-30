@@ -921,6 +921,19 @@ static int getIDWithAttrMask(uint16_t *instructionID,
 				instructionClass,
 				insn->opcode,
 				insn->modRM);
+#ifndef CAPSTONE_X86_REDUCE
+		/* The register form of each legacy fence ignores ModR/M.r/m.
+		 * Check the canonical entry in the same prefix context so that
+		 * other 0F AE instructions retain their own operand rules. */
+		if (!*instructionID && insn->opcodeType == TWOBYTE &&
+				insn->opcode == 0xae && insn->modRM >= 0xe8 &&
+				insn->vectorExtensionType == TYPE_NO_VEX_XOP) {
+			uint16_t fence = decode(TWOBYTE, instructionClass, 0xae,
+					insn->modRM & 0xf8);
+			if (fence == X86_LFENCE || fence == X86_MFENCE || fence == X86_SFENCE)
+				*instructionID = fence;
+		}
+#endif
 	} else {
 		*instructionID = decode(insn->opcodeType,
 				instructionClass,
@@ -1214,6 +1227,18 @@ static int getID(struct InternalInstruction *insn)
 
 		if (insn->hasOpSize)
 			attrMask |= ATTR_OPSIZE;
+
+		/* A register fence has no address operand. ADSIZE combined
+		 * with REX.W must not select a timed-pause table entry. */
+		if (insn->opcodeType == TWOBYTE && insn->opcode == 0xae &&
+				insn->vectorExtensionType == TYPE_NO_VEX_XOP &&
+				!insn->repeatPrefix && !insn->hasOpSize) {
+			if (readModRM(insn))
+				return -1;
+			attrMask &= ~ATTR_ADSIZE;
+			if (insn->modRM >= 0xe8)
+				attrMask &= ~ATTR_REXW;
+		}
 
 		/* In 16-bit, invert the attributes. */
 		if (insn->mode == MODE_16BIT) {
@@ -2151,6 +2176,36 @@ static int readOperands(struct InternalInstruction* insn)
 // This also check & fix the isPrefixNN when a prefix is irrelevant.
 static bool checkPrefix(struct InternalInstruction *insn)
 {
+	/* The legacy state-image, MXCSR and fence forms require NP.
+	 * REX.W does not make an otherwise forbidden prefix valid. */
+	if (insn->hasOpSize || insn->repeatPrefix) {
+		switch (insn->instructionID) {
+#ifndef CAPSTONE_X86_REDUCE
+		case X86_CLFLUSH:
+#endif
+		case X86_XSAVE:
+		case X86_XSAVE64:
+		case X86_XSAVEOPT:
+		case X86_XSAVEOPT64:
+		case X86_XRSTOR:
+		case X86_XRSTOR64:
+#ifndef CAPSTONE_X86_REDUCE
+		case X86_LFENCE:
+		case X86_MFENCE:
+		case X86_SFENCE:
+		case X86_FXSAVE:
+		case X86_FXSAVE64:
+		case X86_FXRSTOR:
+		case X86_FXRSTOR64:
+		case X86_LDMXCSR:
+		case X86_STMXCSR:
+#endif
+			return true;
+		default:
+			break;
+		}
+	}
+
 	// LOCK prefix
 	if (insn->sawLockPrefix) {
 		switch(insn->instructionID) {
