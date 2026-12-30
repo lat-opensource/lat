@@ -208,7 +208,8 @@ if 'x86_64-linux-user' in target_dirs
       'runner': find_program('../../test-avx-regressions.py'),
       'args': [emulators['latx-x86_64'],
                files('../../base-displacement.asm')],
-      'env': {'LATX_IMM_REG': cache_option, 'LATX_SOFTFPU': '0'},
+      'env': {'LATX_IMM_REG': cache_option, 'LATX_SOFTFPU': '0',
+              'LATX_SSE_YMMH': '1'},
       'timeout': 120,
     }]
     test(

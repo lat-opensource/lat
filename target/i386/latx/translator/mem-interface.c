@@ -383,7 +383,7 @@ static IR2_OPND convert_mem_helper(IR1_OPND *opnd1, IR2_OPND *arg_dest_op,
             *host_off = 0;
 #ifdef TARGET_X86_64
             bool split_offset = CODEIS64 && addr_size == 64 &&
-                                has_base && !has_index && !has_seg &&
+                                has_base && !has_seg &&
                                 ir1_opnd_size(opnd1) != 80;
 #ifdef CONFIG_LATX_IMM_REG
             split_offset = split_offset &&
