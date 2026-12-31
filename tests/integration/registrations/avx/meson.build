@@ -36,6 +36,14 @@ if 'CONFIG_LATX_AVX_OPT' in config_host
           }]
         endforeach
       endforeach
+      latx_integration_tests += [{
+        'name': 'test-ymmh-x87-conditional-' + guest[0],
+        'runner': find_program('../../test-avx-regressions.py'),
+        'args': [emulators['latx-' + guest[0]], '--guest-bits', guest[1],
+                 '--jit-only', files('../../ymmh-x87-conditional.asm')],
+        'env': {'LATX_SOFTFPU': '2', 'LATX_SOFTFPU_FAST': '0x600000'},
+        'timeout': 120,
+      }]
     endif
   endforeach
 endif
