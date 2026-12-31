@@ -23,6 +23,14 @@ int segment_get_aot_file_name(const seg_info *seg, char *name,
     char *path_hash;
     const char *base;
     const char *profile_suffix = "";
+    /* These modes can emit different code for the same guest image. */
+    static const char *const tags[3][2] = {
+        { "ymmh4-off-", "ymmh4-off-z-" },
+        { "ymmh4-save-", "ymmh4-save-z-" },
+        { "ymmh4-split-", "ymmh4-split-z-" },
+    };
+    int mode = option_sse_ymmh ? 1 + option_sse_ymmh_opt : 0;
+    const char *ymmh_tag = tags[mode][option_avx_zero_opt];
     int len;
 
     if (!seg || !seg->file_name || !name || !name_size) {
@@ -39,13 +47,13 @@ int segment_get_aot_file_name(const seg_info *seg, char *name,
         profile_suffix = aot_process_profile;
     }
     if (seg->aot_file_type & (PE_AOT_FILE | CACHE_AOT_FILE)) {
-        len = snprintf(name, name_size, "v2-%02x-%s-%" PRIx64 "%s%s",
-                       seg->aot_file_type, path_hash,
+        len = snprintf(name, name_size, "v2-%02x-%s%s-%" PRIx64 "%s%s",
+                       seg->aot_file_type, ymmh_tag, path_hash,
                        (uint64_t)seg->seg_begin,
                        profile_suffix[0] ? "-" : "", profile_suffix);
     } else {
-        len = snprintf(name, name_size, "v2-%02x-%s",
-                       seg->aot_file_type, path_hash);
+        len = snprintf(name, name_size, "v2-%02x-%s%s",
+                       seg->aot_file_type, ymmh_tag, path_hash);
     }
     g_free(path_hash);
     if (len < 0 || (size_t)len >= name_size) {

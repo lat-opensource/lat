@@ -650,6 +650,9 @@ struct TranslationBlock {
 #define AOT_STATS_COUNTED 0x8000
     uint16_t bool_flags;
     uint8_t  eflag_use;
+    uint8_t ymmh_guard;
+#define YMMH_COLD_ENTRY 0x80
+#define YMMH_COLD_SIZE (3 * sizeof(uint32_t))
 #ifdef CONFIG_LATX_INSTS_PATTERN
     /*
      * [0] : not taken

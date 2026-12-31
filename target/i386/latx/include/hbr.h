@@ -50,4 +50,13 @@ bool can_ghbr_opt(IR1_INST *ir1);
 #define GHBR_ON(_ir1) (0)
 #endif
 
+/* Scalar paths that replace the XMM writeback with a direct FP write. */
+static inline bool shbr_uses_direct_xmm_write(IR1_INST *ir1, bool is_double)
+{
+    if (is_double) {
+        return SHBR_ON_64(ir1) || SHBR_RESTORE_64(ir1);
+    }
+    return SHBR_ON_32(ir1);
+}
+
 #endif

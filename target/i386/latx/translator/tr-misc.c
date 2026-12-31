@@ -1871,7 +1871,7 @@ bool translate_fnsave(IR1_INST *pir1)
     }
 
     /* check current mode(mmx/fpu) */
-    la_ld_wu(mode_fpu, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
+    la_ld_bu(mode_fpu, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
     la_beq(mode_fpu, zero_ir2_opnd, label_mmx);
 
     /* store fpu data registers stack */
@@ -1962,7 +1962,7 @@ bool translate_frstor(IR1_INST *pir1)
     ra_free_temp(value);
 
     /* check current mode(mmx/fpu) */
-    la_ld_wu(mode_fpu, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
+    la_ld_bu(mode_fpu, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
     la_beq(mode_fpu, zero_ir2_opnd, label_mmx);
     int i;
     for (i = 0; i <= 7; i++) {

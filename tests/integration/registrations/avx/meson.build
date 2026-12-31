@@ -1,6 +1,33 @@
 if 'CONFIG_LATX_AVX_OPT' in config_host
   foreach guest : [['x86_64', '64'], ['i386', '32']]
     if guest[0] + '-linux-user' in target_dirs
+      foreach mode : ['auto', '1']
+        latx_integration_tests += [{
+          'name': 'test-sse-ymmh-preserve-' + guest[0] + '-' + mode,
+          'runner': find_program('../../test-avx-regressions.py'),
+          'args': [emulators['latx-' + guest[0]], '--guest-bits', guest[1],
+                   files('../../sse-ymmh-preserve.asm')],
+          'env': {'LATX_SSE_YMMH': mode, 'LATX_SOFTFPU': '0',
+                  'LATX_AVX_CPUID': mode == 'auto' ? '0' : '1',
+                  'LATX_SOFTFPU_FAST': '0', 'LATX_VPAES': mode == '1' ? '1' : '0'},
+          'timeout': 120,
+        }]
+      endforeach
+      foreach zero : ['0', '1']
+        foreach mode : ['off', 'save', 'split']
+          source = mode == 'off' ? 'avx-zero-cross-block.asm' : 'sse-ymmh-preserve.asm'
+          latx_integration_tests += [{
+            'name': 'test-ymmh-' + guest[0] + '-' + mode + '-zero-' + zero,
+            'runner': find_program('../../test-avx-regressions.py'),
+            'args': [emulators['latx-' + guest[0]], '--guest-bits', guest[1],
+                     files('../../' + source)],
+            'env': {'LATX_SSE_YMMH': mode == 'off' ? '0' : '1',
+                    'LATX_SSE_YMMH_OPT': mode == 'save' ? '0' : '1',
+                    'LATX_AVX_ZERO_OPT': zero, 'LATX_SOFTFPU': '0'},
+            'timeout': 120,
+          }]
+        endforeach
+      endforeach
       foreach group : ['mask', 'gather']
         foreach lsx : [false, true]
           latx_integration_tests += [{
@@ -86,6 +113,7 @@ if 'x86_64-linux-user' in target_dirs
   }]
   latx_integration_tests += [{
     'name': 'test-sse41-ymmh-preserve',
+    'env': {'LATX_SSE_YMMH': '1'},
     'runner': find_program('../../test-avx-regressions.py'),
     'args': [emulators['latx-x86_64'], files('../../sse41-ymmh-preserve.asm')],
     'timeout': 120,
@@ -122,6 +150,7 @@ if 'x86_64-linux-user' in target_dirs
   }]
   latx_integration_tests += [{
     'name': 'test-ymmh-tb-fallthrough',
+    'env': {'LATX_SSE_YMMH': '1'},
     'runner': find_program('../../test-avx-regressions.py'),
     'args': [emulators['latx-x86_64'], files('../../ymmh-tb-fallthrough.S')],
     'timeout': 120,
@@ -179,7 +208,8 @@ if 'x86_64-linux-user' in target_dirs
       'runner': find_program('../../test-avx-regressions.py'),
       'args': [emulators['latx-x86_64'],
                files('../../base-displacement.asm')],
-      'env': {'LATX_IMM_REG': cache_option, 'LATX_SOFTFPU': '0'},
+      'env': {'LATX_IMM_REG': cache_option, 'LATX_SOFTFPU': '0',
+              'LATX_SSE_YMMH': '1'},
       'timeout': 120,
     }]
     test(

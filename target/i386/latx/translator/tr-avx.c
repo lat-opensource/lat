@@ -1379,8 +1379,27 @@ bool translate_vextractf128(IR1_INST * pir1) {
         ir1_opnd_is_mem(ir1_get_opnd(pir1, 0)));
     lsassert(ir1_opnd_is_ymm(ir1_get_opnd(pir1, 1)) &&
         ir1_opnd_is_imm(ir1_get_opnd(pir1, 2)));
-    IR2_OPND src = load_freg256_from_ir1(ir1_get_opnd(pir1, 1));
     uint8 imm = ir1_opnd_uimm(ir1_get_opnd(pir1, 2)) & 0x1;
+    IR1_OPND *input = ir1_get_opnd(pir1, 1);
+    IR2_OPND src = imm ? load_freg256_from_ir1(input) :
+                         ra_alloc_xmm(ir1_opnd_base_reg_num(input));
+    if (imm && option_sse_ymmh && lsenv->tr_data->ymmh_mode == YMMH_ENV) {
+        IR1_OPND *out = ir1_get_opnd(pir1, 0);
+        int index = ir1_opnd_base_reg_num(ir1_get_opnd(pir1, 1));
+        IR2_OPND base = ra_alloc_itemp();
+        IR2_OPND high = ir1_opnd_is_mem(out) ? ra_alloc_ftemp() :
+                        ra_alloc_xmm(ir1_opnd_base_reg_num(out));
+        la_addi_d(base, env_ir2_opnd, 0x7f0);
+        la_vld(high, base, lsenv_offset_of_xmm(lsenv, index) + 16 - 0x7f0);
+        ra_free_temp(base);
+        if (ir1_opnd_is_mem(out)) {
+            store_freg128_to_ir1_mem(high, out);
+            ra_free_temp(high);
+        } else {
+            set_high128_xreg_to_zero(high);
+        }
+        return true;
+    }
     if (ir1_opnd_is_xmm(ir1_get_opnd(pir1, 0))) {
         IR2_OPND dest = load_freg128_from_ir1(ir1_get_opnd(pir1, 0));
         if (!imm) {
@@ -3608,15 +3627,19 @@ bool translate_vzeroupper(IR1_INST *pir1)
         return translate_vzeroupper_lsx(pir1);
     }
 
-    int reg_xmm = 8;
-#ifdef TARGET_X86_64
-    reg_xmm = 16;
-#endif
-
-    for (int i = 0; i < reg_xmm; ++i) {
-        IR2_OPND dest = ra_alloc_xmm(i);
-        set_high128_xreg_to_zero(dest);
+    /* A standalone clear can establish ownership without spilling old lanes. */
+    if (option_avx_zero_opt && latx_split_ymmh() &&
+        lsenv->tr_data->ymmh_mode == YMMH_UNKNOWN) {
+        IR2_OPND flag = ra_alloc_itemp();
+        la_addi_d(flag, zero_ir2_opnd, 1);
+        la_st_b(flag, env_ir2_opnd, offsetof(CPUX86State, ymmh_in_env));
+        ra_free_temp(flag);
+        lsenv->tr_data->ymmh_mode = YMMH_ENV;
     }
+
+    /* All architectural registers are cleared together. In immediate
+     * mode ir1_translate flushes this mask before the next instruction. */
+    lsenv->tr_data->ymmh_zero_pending = (1u << CPU_NB_REGS) - 1;
     return true;
 }
 #if 0
@@ -6743,9 +6766,7 @@ bool translate_vpbroadcastb(IR1_INST *pir1)
         lsassert(0);
     }
 
-    if (ir1_opnd_is_xmm(opnd0)) {
-        la_xvreplve0_b(dest, src);
-    } else if (ir1_opnd_is_ymm(opnd0)) {
+    if (ir1_opnd_is_xmm(opnd0) || ir1_opnd_is_ymm(opnd0)) {
         la_xvreplve0_b(dest, src);
     } else {
         lsassert(0);

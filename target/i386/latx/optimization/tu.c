@@ -706,7 +706,8 @@ int tu_relocat_target_branch(TranslationBlock * tb)
 
     uintptr_t fix_addr = (uintptr_t)tb->tc.ptr + tb->tu_jmp[TU_TB_INDEX_TARGET];
     uint fix_insn = *(uint *)fix_addr;
-    long offset = (uintptr_t)target_tb->tc.ptr - fix_addr;
+    uintptr_t entry = latx_link_entry(tb, target_tb);
+    long offset = entry - fix_addr;
     lsassert(target_tb->tc.ptr);
     offset >>= 2;
     switch (fix_insn & BCC_OPCODE) {
@@ -739,7 +740,7 @@ int tu_relocat_target_branch(TranslationBlock * tb)
             fix_insn |= (offset & BITS16_MASK) << 10;
             lsassert(fix_b_addr <= (uintptr_t)tb->tc.ptr + tb->tc.size - 4);
             tb_target_set_jmp_target((uintptr_t)tb->tc.ptr,
-                fix_b_addr, fix_b_addr, (uintptr_t)target_tb->tc.ptr);
+                fix_b_addr, fix_b_addr, entry);
         }
         fix_insn &= OFF16_MASK;
         fix_insn |= (offset & BITS16_MASK) << OFF16_SHIFT;
@@ -750,7 +751,7 @@ int tu_relocat_target_branch(TranslationBlock * tb)
         tb_target_set_jmp_target((uintptr_t)tb->tc.ptr,
                                  fix_addr,
                                  fix_addr,
-                                 (uintptr_t)target_tb->tc.ptr);
+                                 entry);
         break;
     /* BCNEZ_OPCODE is same as BCEQZ_OPCODE*/
     case BCEQZ_OPCODE:
@@ -778,7 +779,7 @@ int tu_relocat_target_branch(TranslationBlock * tb)
             fix_insn |= (offset & BITS16_MASK) << 10;
             lsassert(fix_b_addr < (uintptr_t)tb->tc.ptr + tb->tc.size - 4);
             tb_target_set_jmp_target((uintptr_t)tb->tc.ptr,
-                fix_b_addr, fix_b_addr, (uintptr_t)target_tb->tc.ptr);
+                fix_b_addr, fix_b_addr, entry);
         }
         fix_insn &= OFF20_MASK;
         fix_insn |= (offset & BITS16_MASK) << OFF16_SHIFT;
@@ -802,7 +803,7 @@ void tu_relocat_next_branch(TranslationBlock * tb)
 
     if ((fix_insn & BCC_OPCODE) == B_OPCODE) {/*b*/
         tb_target_set_jmp_target((uintptr_t)tb->tc.ptr,
-            fix_addr, fix_addr, (uintptr_t)tb_next->tc.ptr);
+            fix_addr, fix_addr, latx_link_entry(tb, tb_next));
     } else {
         lsassert(0);
     }
@@ -1013,6 +1014,7 @@ void translate_tu(uint32 tb_num_in_tu, TranslationBlock **tb_list)
     }
     int gen_code_size;
     uint32_t search_size = 0;
+    uintptr_t compact;
     TranslationBlock *tb;
     bcc_jmp_fail = false;
 
@@ -1029,6 +1031,7 @@ void translate_tu(uint32 tb_num_in_tu, TranslationBlock **tb_list)
 #endif
 
 retry:
+    compact = (uintptr_t)tcg_ctx->code_gen_ptr;
     for (uint32_t i = 0; i < tb_num_in_tu; i++) {
         tb = tb_list[i];
         if (tb->bool_flags & IS_CODE64) {
@@ -1037,6 +1040,24 @@ retry:
             CODEIS64 = 0;
         }
         gen_code_size = translate_tb_in_tu(tb);
+        compact += use_tu_jmp(tb) ? tb->tu_unlink.stub_offset : gen_code_size;
+        /* Account for unlink stubs moving to the end of the TU. Keep a
+         * short backward compare/branch in one 32-byte fetch window.
+         * Only pad after a fixed exit, never after a cold YMM switch. */
+        if (i + 1 < tb_num_in_tu && !use_tu_jmp(tb) &&
+            !(tb->ymmh_guard & YMMH_COLD_ENTRY) &&
+            tb->s_data->last_ir1_type == IR1_TYPE_BRANCH &&
+            (compact & 31) >= 24) {
+            TranslationBlock *next = tb_list[i + 1];
+            if (next->icount <= 3 && next->s_data->last_ir1_type == IR1_TYPE_BRANCH &&
+                next->s_data->target_pc < next->pc) {
+                while (compact & 31) {
+                    *(uint32_t *)(tcg_ctx->code_gen_ptr + gen_code_size) = TU_NOP;
+                    gen_code_size += 4;
+                    compact += 4;
+                }
+            }
+        }
         uintptr_t gen_code_buf = (uintptr_t)tcg_ctx->code_gen_ptr + gen_code_size;
         qatomic_set(&tcg_ctx->code_gen_ptr, (void *)gen_code_buf);
         tb->tc.size = gen_code_size;

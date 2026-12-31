@@ -2373,11 +2373,58 @@ bool translate_phaddsw(IR1_INST *pir1)
 }
 
 
-/* Merge a legacy SSE result without clobbering YMMH. Without LASX,
- * callers generate the result directly in dest and need no writeback. */
+/* Split mode protects YMMH in memory.
+ * Only a live physical high half requires a temporary and a merge. */
+static bool sse_needs_ymmh_merge(void)
+{
+    return option_enable_lasx && lsenv->tr_data->ymmh_mode != YMMH_ENV;
+}
+
+/* SHBR proves normal-path liveness. In LASX split mode, also require
+ * a register-only overwrite before any possible memory fault. A scalar
+ * result may first be copied to a GPR. Never look across a TB boundary. */
+static bool round_can_discard_xmm_high(IR1_INST *ir1)
+{
+    if (!option_enable_lasx) {
+        return true;
+    }
+    if (sse_needs_ymmh_merge()) {
+        return false;
+    }
+    IR1_INST *last = tb_ir1_inst_last(lsenv->tr_data->curr_tb);
+    IR1_OPND *dest = ir1_get_opnd(ir1, 0);
+    if (ir1 == last) {
+        return false;
+    }
+    IR1_INST *next = ir1 + 1;
+    if ((ir1_opcode(next) == dt_X86_INS_MOVD ||
+         ir1_opcode(next) == dt_X86_INS_MOVQ) &&
+        ir1_opnd_is_gpr(ir1_get_opnd(next, 0)) &&
+        ir1_opnd_is_xmm(ir1_get_opnd(next, 1))) {
+        if (next == last) {
+            return false;
+        }
+        ++next;
+    }
+    switch (ir1_opcode(next)) {
+    case dt_X86_INS_MOVAPS:
+    case dt_X86_INS_MOVAPD:
+    case dt_X86_INS_MOVUPS:
+    case dt_X86_INS_MOVUPD:
+    case dt_X86_INS_MOVDQA:
+    case dt_X86_INS_MOVDQU:
+        return ir1_opnd_is_xmm(ir1_get_opnd(next, 0)) &&
+               ir1_opnd_is_same_reg(dest, ir1_get_opnd(next, 0)) &&
+               ir1_opnd_is_xmm(ir1_get_opnd(next, 1)) &&
+               !ir1_opnd_is_same_reg(dest, ir1_get_opnd(next, 1));
+    default:
+        return false;
+    }
+}
+
 static void store_sse_result128(IR2_OPND dest, IR2_OPND result)
 {
-    if (option_enable_lasx) {
+    if (sse_needs_ymmh_merge()) {
         la_xvpermi_q(dest, result, XVPERMI_Q_4_0(3, 0));
     }
     /* An earlier AVX upper-zero request remains valid across legacy writes. */
@@ -2395,7 +2442,7 @@ bool translate_dpps(IR1_INST *pir1)
     prepare_sse_rounding_mode();
     IR2_OPND temp1 = ra_alloc_ftemp();
     IR2_OPND temp2 = ra_alloc_ftemp();
-    IR2_OPND result = option_enable_lasx ? ra_alloc_ftemp() : dest;
+    IR2_OPND result = sse_needs_ymmh_merge() ? ra_alloc_ftemp() : dest;
     uint8_t imm = ir1_opnd_uimm(opnd2);
     la_vxor_v(temp1, temp1, temp1);
     la_vxor_v(temp2, temp2, temp2);
@@ -2451,7 +2498,7 @@ bool translate_dppd(IR1_INST *pir1)
     prepare_sse_rounding_mode();
     IR2_OPND temp1 = ra_alloc_ftemp();
     IR2_OPND temp2 = ra_alloc_ftemp();
-    IR2_OPND result = option_enable_lasx ? ra_alloc_ftemp() : dest;
+    IR2_OPND result = sse_needs_ymmh_merge() ? ra_alloc_ftemp() : dest;
     uint8_t imm = ir1_opnd_uimm(opnd2);
 
     if (option_enable_lasx) {
@@ -2569,7 +2616,7 @@ bool translate_roundps(IR1_INST *pir1)
     lsassert(ir1_opnd_is_xmm(opnd0));
     IR2_OPND dest = load_freg128_from_ir1(opnd0);
     IR2_OPND src = load_freg128_from_ir1(opnd1);
-    IR2_OPND result = option_enable_lasx ? ra_alloc_ftemp() : dest;
+    IR2_OPND result = sse_needs_ymmh_merge() ? ra_alloc_ftemp() : dest;
     uint8_t imm = ir1_opnd_uimm(opnd2);
 
     IR2_OPND temp = ra_alloc_ftemp();
@@ -2636,8 +2683,8 @@ bool translate_roundss(IR1_INST *pir1)
     IR2_OPND dest = load_freg128_from_ir1(opnd0);
     IR2_OPND src1 = load_freg128_from_ir1(opnd1);
     uint8_t imm = ir1_opnd_uimm(opnd2);
-    /* SHBR proves only XMM lanes dead, not the physical YMM upper half. */
-    bool dead_high = SHBR_ON_32(pir1) && !option_enable_lasx;
+    /* SHBR covers the XMM lanes. The owner covers the YMM high half. */
+    bool dead_high = SHBR_ON_32(pir1) && round_can_discard_xmm_high(pir1);
 
     IR2_OPND temp = ra_alloc_ftemp();
     IR2_OPND temp_dest = dead_high ? dest : ra_alloc_ftemp();
@@ -2722,7 +2769,7 @@ bool translate_roundpd(IR1_INST *pir1)
     lsassert(ir1_opnd_is_xmm(opnd0));
     IR2_OPND dest = load_freg128_from_ir1(opnd0);
     IR2_OPND src = load_freg128_from_ir1(opnd1);
-    IR2_OPND result = option_enable_lasx ? ra_alloc_ftemp() : dest;
+    IR2_OPND result = sse_needs_ymmh_merge() ? ra_alloc_ftemp() : dest;
     uint8_t imm = ir1_opnd_uimm(opnd2);
 
     IR2_OPND temp = ra_alloc_ftemp();
@@ -2789,8 +2836,8 @@ bool translate_roundsd(IR1_INST *pir1)
     IR2_OPND dest = load_freg128_from_ir1(opnd0);
     IR2_OPND src1 = load_freg128_from_ir1(opnd1);
     uint8_t imm = ir1_opnd_uimm(opnd2);
-    /* SHBR proves only XMM lanes dead, not the physical YMM upper half. */
-    bool dead_high = SHBR_ON_64(pir1) && !option_enable_lasx;
+    /* SHBR covers the XMM lanes. The owner covers the YMM high half. */
+    bool dead_high = SHBR_ON_64(pir1) && round_can_discard_xmm_high(pir1);
 
     IR2_OPND temp = ra_alloc_ftemp();
     IR2_OPND temp_dest = dead_high ? dest : ra_alloc_ftemp();
@@ -2954,7 +3001,7 @@ bool translate_phminposuw(IR1_INST *pir1)
     IR1_OPND * opnd1 = ir1_get_opnd(pir1, 1);
 
     IR2_OPND dest = load_freg128_from_ir1(opnd0);
-    IR2_OPND result = option_enable_lasx ? ra_alloc_ftemp() : dest;
+    IR2_OPND result = sse_needs_ymmh_merge() ? ra_alloc_ftemp() : dest;
     IR2_OPND src = load_freg128_from_ir1(opnd1);
     IR2_OPND temp = ra_alloc_ftemp();
     IR2_OPND temp1 = ra_alloc_ftemp();
@@ -3273,7 +3320,7 @@ bool translate_pinsrd(IR1_INST *pir1)
 
     IR2_OPND dest = load_freg128_from_ir1(opnd0);
     IR2_OPND src = load_ireg_from_ir1(opnd1, UNKNOWN_EXTENSION, false);
-    uint8_t imm = ir1_opnd_uimm(opnd2);
+    uint8_t imm = ir1_opnd_uimm(opnd2) & 3;
 
     la_vinsgr2vr_w(dest, src, imm);
 
@@ -3288,7 +3335,7 @@ bool translate_pinsrq(IR1_INST *pir1)
 
     IR2_OPND dest = load_freg128_from_ir1(opnd0);
     IR2_OPND src = load_ireg_from_ir1(opnd1, UNKNOWN_EXTENSION, false);
-    uint8_t imm = ir1_opnd_uimm(opnd2);
+    uint8_t imm = ir1_opnd_uimm(opnd2) & 1;
 
     la_vinsgr2vr_d(dest, src, imm);
 

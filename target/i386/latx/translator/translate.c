@@ -6,6 +6,7 @@
 
 #include "lsenv.h"
 #include "qemu/error-report.h"
+#include "hbr.h"
 #include "reg-alloc.h"
 #include "flag-lbt.h"
 #include <string.h>
@@ -109,6 +110,11 @@ void tr_init(void *tb)
     t->curr_tb = tb;
     t->curr_ir1_inst = NULL;
     t->ymmh_zero_pending = 0;
+    t->ymmh_synced = 0;
+    t->ymmh_mode = YMMH_UNKNOWN;
+    if (tb) {
+        ((TranslationBlock *)tb)->ymmh_guard = 0;
+    }
 
     /* Each TB must establish its own native SSE rounding mode. */
     t->sse_rounding_prepared = false;
@@ -679,37 +685,261 @@ bool tr_opt_uimm12(IR1_INST *ir1)
 #endif
 }
 
-bool ir1_need_reserve_h128(IR1_INST *ir1)
+/* The legacy switch starts with LD.BU t0, followed by BNE t0,zero,restore.
+ * A known save skips both. For a restore, t0 still holds the nonzero
+ * helper address, so entering at BNE skips the flag load. */
+enum { YMMH_RESTORE_ENTRY = 1, YMMH_SAVE_ENTRY = 2 };
+
+/* Keep upper halves in CPU state during SSE execution, and in host
+ * registers during AVX execution. Only a change of owner moves data. */
+static void switch_ymmh(bool split)
 {
-    if (ir1_get_opnd_num(ir1) == 0)
-        return false;
-    IR1_OPND *dest = ir1_get_opnd(ir1, 0);
-    if (ir1_opnd_is_xmm(dest) && ir1->info->x86.opcode[0] != 0xc4
-        && ir1->info->x86.opcode[0] != 0xc5) {
-        return true;
+    TRANSLATION_DATA *t = lsenv->tr_data;
+    int mode = split ? YMMH_ENV : YMMH_HOST;
+    if (t->ymmh_mode == mode) {
+        return;
     }
-    return false;
+    if (t->ymmh_mode != YMMH_UNKNOWN) {
+        TranslationBlock *tb = t->curr_tb;
+        tb->ymmh_guard = 0;
+    }
+    if (t->ymmh_zero_pending) {
+        /* No old upper half survives a full deferred clear. SSE can keep
+         * the zeros pending; wide host operations need them immediately. */
+        if (unlikely(t->ymmh_zero_pending == (1u << CPU_NB_REGS) - 1) &&
+            t->ymmh_mode != YMMH_UNKNOWN) {
+            t->ymmh_mode = mode;
+            t->ymmh_synced = 0;
+            if (split) {
+                la_addi_d(t0_ir2_opnd, zero_ir2_opnd, 1);
+            } else {
+                emit_ymmh_zeros();
+                t->ymmh_zero_pending = 0;
+            }
+            la_st_b(split ? t0_ir2_opnd : zero_ir2_opnd, env_ir2_opnd,
+                    offsetof(CPUX86State, ymmh_in_env));
+            return;
+        }
+        emit_ymmh_zeros();
+        t->ymmh_zero_pending = 0;
+    }
+    IR2_OPND base = t0_ir2_opnd;
+    IR2_OPND done = ra_alloc_label();
+    int offset = offsetof(CPUX86State, ymmh_in_env);
+    if (t->ymmh_mode == YMMH_UNKNOWN) {
+        la_ld_bu(base, env_ir2_opnd, offset);
+        if (split) {
+            la_bne(base, zero_ir2_opnd, done);
+        } else {
+            la_beq(base, zero_ir2_opnd, done);
+        }
+    }
+    la_ld_d(base, env_ir2_opnd, offsetof(CPUX86State, ymmh_switch));
+    la_jirl(t1_ir2_opnd, base, split ? YMMH_SAVE_ENTRY : YMMH_RESTORE_ENTRY);
+    la_label(done);
+    t->ymmh_mode = mode;
 }
 
-IR2_OPND save_h128_of_ymm(IR1_INST *ir1)
+/* Prefer CPU state unless another instruction needs full host registers. */
+enum { YMMH_EITHER = YMMH_ENV + 1 };
+
+/* A full-width write updates the saved half immediately so a later
+ * fault can observe it. Reads may reuse the matching host register. */
+static void sync_split_reg(int index, bool write)
 {
-    lsassert(ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0)));
-
-    IR1_OPND *dest = ir1_get_opnd(ir1, 0);
-    IR2_OPND temp = ra_alloc_ftemp();
-
-    la_xvori_b(temp, ra_alloc_xmm(ir1_opnd_base_reg_num(dest)), 0);
-    return temp;
+    uint16_t bit = UINT16_C(1) << index;
+    if (!write && (lsenv->tr_data->ymmh_synced & bit)) {
+        return;
+    }
+    IR2_OPND reg = ra_alloc_xmm(index);
+    IR2_OPND base = env_ir2_opnd;
+    int offset = lsenv_offset_of_xmm(lsenv, index) + (write ? 0 : 16);
+    bool need_base = offset > 0x7ff;
+    if (need_base) {
+        base = ra_alloc_itemp();
+        la_addi_d(base, env_ir2_opnd, 0x7f0);
+        offset -= 0x7f0;
+    }
+    if (write) {
+        /* Both halves are current immediately after a full-width write. */
+        la_xvst(reg, base, offset);
+    } else {
+        IR2_OPND high = ra_alloc_ftemp();
+        if (lsenv->tr_data->ymmh_zero_pending & bit) {
+            /* Use the zero directly instead of reloading the fresh store. */
+            la_vxor_v(high, high, high);
+            la_vst(high, base, offset);
+            lsenv->tr_data->ymmh_zero_pending &= ~bit;
+        } else {
+            la_vld(high, base, offset);
+        }
+        la_xvpermi_q(reg, high, XVPERMI_Q_4_0(0, 2));
+        ra_free_temp(high);
+    }
+    lsenv->tr_data->ymmh_synced |= bit;
+    if (need_base) {
+        ra_free_temp(base);
+    }
 }
 
-void restore_h128_of_ymm(IR1_INST *ir1, IR2_OPND temp)
+static int vector_mode(IR1_INST *ir1, TranslationBlock *entry_tb)
 {
-    lsassert(ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0)));
-    lsassert(temp._type != IR2_OPND_NONE);
-
-    IR2_OPND opnd2 = ra_alloc_xmm(ir1_opnd_base_reg_num(ir1_get_opnd(ir1, 0)));
-
-    la_xvpermi_q(opnd2, temp, 0x12);
+    int opcode = ir1->info->x86.opcode[0];
+    switch (ir1_opcode(ir1)) {
+    /* The normal scalar writeback inserts one lane and keeps YMMH.
+     * SHBR can instead write directly into the destination register. */
+    case dt_X86_INS_ADDSD:
+    case dt_X86_INS_SUBSD:
+    case dt_X86_INS_MULSD:
+    case dt_X86_INS_DIVSD:
+    case dt_X86_INS_SQRTSD:
+    case dt_X86_INS_MINSD:
+    case dt_X86_INS_MAXSD:
+        return shbr_uses_direct_xmm_write(ir1, true) ? YMMH_ENV : YMMH_UNKNOWN;
+    case dt_X86_INS_ADDSS:
+    case dt_X86_INS_SUBSS:
+    case dt_X86_INS_MULSS:
+    case dt_X86_INS_DIVSS:
+    case dt_X86_INS_SQRTSS:
+    case dt_X86_INS_MINSS:
+    case dt_X86_INS_MAXSS:
+        return shbr_uses_direct_xmm_write(ir1, false) ? YMMH_ENV : YMMH_UNKNOWN;
+    case dt_X86_INS_MOVSD:
+        /* A direct SHBR load cannot merge the old upper half. */
+        if (ir1_get_opnd_num(ir1) == 2 &&
+            ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0)) &&
+            ir1_opnd_is_mem(ir1_get_opnd(ir1, 1))) {
+            return shbr_uses_direct_xmm_write(ir1, true) ? YMMH_ENV : YMMH_EITHER;
+        }
+        return YMMH_UNKNOWN;
+    case dt_X86_INS_MOVAPS:
+    case dt_X86_INS_MOVUPS:
+    case dt_X86_INS_MOVAPD:
+    case dt_X86_INS_MOVUPD:
+    case dt_X86_INS_MOVDQA:
+    case dt_X86_INS_MOVDQU:
+        /* Register copies can preserve the upper half in one instruction. */
+        if (ir1_get_opnd_num(ir1) == 2 &&
+            ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0)) &&
+            ir1_opnd_is_xmm(ir1_get_opnd(ir1, 1))) {
+            return YMMH_UNKNOWN;
+        }
+        break;
+    case dt_X86_INS_MOVSS:
+        /* A self-loop can skip the guard on each back edge instead of
+         * merging the high half on every scalar load. */
+        if (entry_tb && ir1_opnd_is_mem(ir1_get_opnd(ir1, 1))) {
+            IR1_INST *last = tb_ir1_inst(entry_tb, entry_tb->icount - 1);
+            if (ir1_is_branch(last) && ir1_target_addr(last) == entry_tb->pc) {
+                return YMMH_EITHER;
+            }
+        }
+        return YMMH_UNKNOWN;
+    case dt_X86_INS_COMISD:
+    case dt_X86_INS_COMISS:
+    case dt_X86_INS_UCOMISD:
+    case dt_X86_INS_UCOMISS:
+    case dt_X86_INS_PTEST:
+        return YMMH_UNKNOWN;
+    case dt_X86_INS_VPTEST:
+    case dt_X86_INS_VTESTPS:
+    case dt_X86_INS_VTESTPD:
+        /* These only set flags, but wide forms read both upper halves. */
+        return ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0)) ? YMMH_UNKNOWN : YMMH_HOST;
+    default:
+        break;
+    }
+    if (opcode == 0xc4 || opcode == 0xc5) {
+        /* VEX encoding alone does not imply an upper-half access. */
+        switch (ir1_opcode(ir1)) {
+        case dt_X86_INS_VSTMXCSR:
+        case dt_X86_INS_VLDMXCSR:
+        case dt_X86_INS_VCOMISD:
+        case dt_X86_INS_VCOMISS:
+        case dt_X86_INS_VUCOMISD:
+        case dt_X86_INS_VUCOMISS:
+        case dt_X86_INS_VCVTSD2SI:
+        case dt_X86_INS_VCVTSS2SI:
+        case dt_X86_INS_VCVTTSD2SI:
+        case dt_X86_INS_VCVTTSS2SI:
+            return YMMH_UNKNOWN;
+        case dt_X86_INS_VZEROUPPER:
+            return option_avx_zero_opt ? YMMH_UNKNOWN : YMMH_EITHER;
+        case dt_X86_INS_VPBROADCASTB:
+        case dt_X86_INS_VCVTSI2SD:
+        case dt_X86_INS_VCVTSI2SS:
+        case dt_X86_INS_VCVTSD2SS:
+        case dt_X86_INS_VCVTSS2SD:
+        case dt_X86_INS_VEXTRACTF128:
+        case dt_X86_INS_VEXTRACTI128:
+            return YMMH_EITHER;
+        case dt_X86_INS_VMOVDQU:
+            if (ir1_opnd_is_mem(ir1_get_opnd(ir1, 0)) ||
+                ir1_opnd_is_mem(ir1_get_opnd(ir1, 1))) {
+                return YMMH_EITHER;
+            }
+            break;
+        case dt_X86_INS_VPCMPEQB:
+        case dt_X86_INS_VPCMPEQW:
+        case dt_X86_INS_VPCMPEQD:
+        case dt_X86_INS_VPCMPEQQ:
+        case dt_X86_INS_VPOR:
+        case dt_X86_INS_VPMOVMSKB:
+            return ir1_opnd_is_ymm(ir1_get_opnd(ir1, 1)) ?
+                   YMMH_EITHER : YMMH_HOST;
+        case dt_X86_INS_VMOVD:
+        case dt_X86_INS_VMOVQ:
+        case dt_X86_INS_VMOVSS:
+        case dt_X86_INS_VMOVSD:
+            if (!ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0))) {
+                return YMMH_UNKNOWN;
+            }
+            return YMMH_EITHER;
+        case dt_X86_INS_VCMPSS ... dt_X86_INS_VCMPTRUE_USSS:
+        case dt_X86_INS_VCMPSD ... dt_X86_INS_VCMPTRUE_USSD:
+        case dt_X86_INS_VCMPPS ... dt_X86_INS_VCMPTRUE_USPS:
+        case dt_X86_INS_VCMPPD ... dt_X86_INS_VCMPTRUE_USPD:
+        case dt_X86_INS_VBLENDVPD:
+        case dt_X86_INS_VBLENDVPS:
+        case dt_X86_INS_VADDPD ... dt_X86_INS_VADDSUBPS:
+        case dt_X86_INS_VANDNPD ... dt_X86_INS_VANDPS:
+        case dt_X86_INS_VDIVPD ... dt_X86_INS_VDIVSS:
+        case dt_X86_INS_VFMADD132PD ... dt_X86_INS_VFNMSUB231SS:
+        case dt_X86_INS_VORPD ... dt_X86_INS_VXORPS:
+        case dt_X86_INS_VMAXPD ... dt_X86_INS_VMAXSS:
+        case dt_X86_INS_VMINPD ... dt_X86_INS_VMINSS:
+        case dt_X86_INS_VMULPD ... dt_X86_INS_VMULSS:
+        case dt_X86_INS_VSQRTPD ... dt_X86_INS_VSQRTSS:
+        case dt_X86_INS_VSUBPD ... dt_X86_INS_VSUBSS:
+        case dt_X86_INS_VUNPCKHPD:
+        case dt_X86_INS_VUNPCKHPS:
+        case dt_X86_INS_VUNPCKLPD:
+        case dt_X86_INS_VUNPCKLPS:
+        case dt_X86_INS_VMOVAPS:
+        case dt_X86_INS_VMOVUPS:
+        case dt_X86_INS_VMOVAPD:
+        case dt_X86_INS_VMOVUPD:
+        case dt_X86_INS_VMOVDQA:
+        case dt_X86_INS_VPXOR:
+            break;
+        default:
+            return YMMH_HOST;
+        }
+        /* Only same-width forms with a single vector result qualify. */
+        for (int i = 0; i < ir1_get_opnd_num(ir1); ++i) {
+            IR1_OPND *opnd = ir1_get_opnd(ir1, i);
+            if (ir1_opnd_is_ymm(opnd)) {
+                return YMMH_HOST;
+            }
+        }
+        return YMMH_EITHER;
+    } else if ((ir1_get_opnd_num(ir1) &&
+                ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0))) ||
+               ir1_opcode(ir1) == dt_X86_INS_PCMPISTRM ||
+               ir1_opcode(ir1) == dt_X86_INS_PCMPESTRM) {
+        return YMMH_ENV;
+    }
+    return YMMH_UNKNOWN;
 }
 
 static bool (*translate_functions[])(IR1_INST *) = {
@@ -1921,8 +2151,49 @@ static bool is_vex_vector_instruction(IR1_INST *insn)
 }
 #endif
 
-bool ir1_translate(IR1_INST *ir1)
+static bool needs_legacy_xmm_upper_save(IR1_INST *ir1)
 {
+    if (ir1_get_opnd_num(ir1) == 0 ||
+        !ir1_opnd_is_xmm(ir1_get_opnd(ir1, 0))) {
+        return false;
+    }
+
+    /* Helpers already save and reload all 256 bits of the guest registers;
+     * their C writeback touches only XMM. Do not keep an ftemp across a call.
+     * In particular, PCMPxSTRM writes the implicit XMM0 in the saved state.
+     */
+    switch (ir1_opcode(ir1)) {
+    case dt_X86_INS_PCMPESTRI:
+    case dt_X86_INS_PCMPESTRM:
+    case dt_X86_INS_PCMPISTRI:
+    case dt_X86_INS_PCMPISTRM:
+    case dt_X86_INS_SHA1MSG1:
+    case dt_X86_INS_SHA1MSG2:
+    case dt_X86_INS_SHA1NEXTE:
+    case dt_X86_INS_SHA1RNDS4:
+    case dt_X86_INS_SHA256MSG1:
+    case dt_X86_INS_SHA256MSG2:
+    case dt_X86_INS_SHA256RNDS2:
+        return false;
+    case dt_X86_INS_AESDEC:
+    case dt_X86_INS_AESDECLAST:
+    case dt_X86_INS_AESIMC:
+    case dt_X86_INS_AESKEYGENASSIST:
+        return option_vpaes;
+    default:
+        return true;
+    }
+}
+
+bool ir1_translate(IR1_INST *ir1, bool check_ymmh)
+{
+    bool split_read = false;
+    /* Legacy instructions have no YMM operands or vector indices. Keep
+     * VEX, EVEX and XOP on the full operand path. */
+    unsigned int prefix = ir1->info->x86.opcode[0];
+    bool check_wide = option_enable_lasx &&
+                      (prefix == 0xc4 || prefix == 0xc5 ||
+                       prefix == 0x62 || prefix == 0x8f);
     /* Pattern translators also overwrite the cached table's temporary GPR. */
     reset_aes_table_cache_for_non_aes(ir1);
 
@@ -1947,14 +2218,31 @@ bool ir1_translate(IR1_INST *ir1)
         lsenv->tr_data->ymmh_zero_pending = 0;
     }
 
-    if (option_enable_lasx && !instptn_skips_instruction) {
+    /* Legacy SSE can require ENV, but never a switch back to HOST. */
+    if (option_enable_lasx && !instptn_skips_instruction && check_ymmh &&
+        (check_wide || lsenv->tr_data->ymmh_mode != YMMH_ENV)) {
+        int mode = vector_mode(ir1, NULL);
+        if (mode == YMMH_EITHER) {
+            mode = lsenv->tr_data->ymmh_mode == YMMH_HOST ?
+                   YMMH_HOST : YMMH_ENV;
+        }
+        if (mode != YMMH_UNKNOWN) {
+            switch_ymmh(mode == YMMH_ENV);
+        }
+    }
+    if (check_wide && !instptn_skips_instruction) {
         int opnd_num = ir1_get_opnd_num(ir1);
-
+        bool low_extract = (ir1_opcode(ir1) == dt_X86_INS_VEXTRACTF128 ||
+                            ir1_opcode(ir1) == dt_X86_INS_VEXTRACTI128) &&
+                           !(ir1_opnd_uimm(ir1_get_opnd(ir1, 2)) & 1);
         /* Materialize only YMM registers that this instruction reads. */
         for (int i = 1; i < opnd_num; ++i) {
             IR1_OPND *opnd = ir1_get_opnd(ir1, i);
 
             if (ir1_opnd_is_ymm(opnd)) {
+                if (low_extract) {
+                    continue;
+                }
                 /* A high insert reads only src1's low 128 bits. */
                 if (i == 1 &&
                     (ir1_opcode(ir1) == dt_X86_INS_VINSERTF128 ||
@@ -1962,8 +2250,16 @@ bool ir1_translate(IR1_INST *ir1)
                     (ir1_opnd_uimm(ir1_get_opnd(ir1, 3)) & 1)) {
                     continue;
                 }
-                flush_pending_ymmh_zero(
-                    ra_alloc_xmm(ir1_opnd_base_reg_num(opnd)));
+                /* Extract already reads the saved half directly. */
+                if (lsenv->tr_data->ymmh_mode == YMMH_ENV &&
+                    ir1_opcode(ir1) != dt_X86_INS_VEXTRACTF128 &&
+                    ir1_opcode(ir1) != dt_X86_INS_VEXTRACTI128) {
+                    split_read = true;
+                    sync_split_reg(ir1_opnd_base_reg_num(opnd), false);
+                } else {
+                    flush_pending_ymmh_zero(
+                        ra_alloc_xmm(ir1_opnd_base_reg_num(opnd)));
+                }
             } else if (ir1_opnd_is_mem(opnd) &&
                        ir1_opnd_has_index(opnd) &&
                        ir1_index_reg_is_ymm(opnd)) {
@@ -1974,6 +2270,11 @@ bool ir1_translate(IR1_INST *ir1)
         }
     }
 
+    if (!split_read && lsenv->tr_data->ymmh_synced &&
+        (ir1_opcode(ir1) != dt_X86_INS_VMOVDQU ||
+         !ir1_opnd_is_ymm(ir1_get_opnd(ir1, 0)))) {
+        lsenv->tr_data->ymmh_synced = 0;
+    }
 #ifdef CONFIG_LATX_INSTS_PATTERN
     if (try_translate_instptn(ir1)) {
         ra_free_all();
@@ -2018,11 +2319,16 @@ bool ir1_translate(IR1_INST *ir1)
         }
     }
 
-    /*sse instructions need to reserve h128 bit of ymm\
-        if support avx instructions*/
-    IR2_OPND temp = ir2_opnd_new_none();
-    if (option_lative && option_enable_lasx && ir1_need_reserve_h128(ir1)) {
-        temp = save_h128_of_ymm(ir1);
+    /* Reference mode keeps the high half in a temporary for one write.
+     * A pending clear takes precedence over the old physical bits. */
+    IR2_OPND saved = ir2_opnd_new_none();
+    IR2_OPND dest = ir2_opnd_new_none();
+    if (option_sse_ymmh && !option_sse_ymmh_opt && !check_wide &&
+        needs_legacy_xmm_upper_save(ir1)) {
+        dest = ra_alloc_xmm(ir1_opnd_base_reg_num(ir1_get_opnd(ir1, 0)));
+        flush_pending_ymmh_zero(dest);
+        saved = ra_alloc_ftemp();
+        la_xvori_b(saved, dest, 0);
     }
 
     // MOVSD means movsd(movs) or movsd(sse2) , diff opcode
@@ -2069,9 +2375,9 @@ bool ir1_translate(IR1_INST *ir1)
         }
     }
 
-    /*restore h128 bit of ymm after translating sse instructions*/
-    if (option_lative && option_enable_lasx && temp._type != IR2_OPND_NONE) {
-        restore_h128_of_ymm(ir1, temp);
+    if (saved._type != IR2_OPND_NONE) {
+        la_xvpermi_q(dest, saved, XVPERMI_Q_4_0(1, 2));
+        ra_free_temp(saved);
     }
 
     /*
@@ -2079,10 +2385,13 @@ bool ir1_translate(IR1_INST *ir1)
      * were materialized before translation; a narrowing instruction may now
      * have created a new clear for an XMM destination aliasing that source.
      */
-    if (option_enable_lasx && ir1_get_opnd_num(ir1) > 0 &&
+    if (check_wide && ir1_get_opnd_num(ir1) > 0 &&
         ir1_opnd_is_ymm(ir1_get_opnd(ir1, 0))) {
-        cancel_pending_ymmh_zero(
-            ra_alloc_xmm(ir1_opnd_base_reg_num(ir1_get_opnd(ir1, 0))));
+        int index = ir1_opnd_base_reg_num(ir1_get_opnd(ir1, 0));
+        if (lsenv->tr_data->ymmh_mode == YMMH_ENV) {
+            sync_split_reg(index, true);
+        }
+        lsenv->tr_data->ymmh_zero_pending &= ~(UINT16_C(1) << index);
     }
 
 #ifdef CONFIG_LATX_DEBUG
@@ -2117,6 +2426,12 @@ bool ir1_translate(IR1_INST *ir1)
 #ifdef DEBUG_LATX_PER_INSN_DBAR
     la_dbar(0);
 #endif
+    /* Group writes within one instruction (e.g. VZEROUPPER), but never
+     * carry a pending clear to the next instruction in immediate mode. */
+    if (!option_avx_zero_opt && lsenv->tr_data->ymmh_zero_pending) {
+        emit_ymmh_zeros();
+        lsenv->tr_data->ymmh_zero_pending = 0;
+    }
     /* 3. postprocess */
     ra_free_all();
     /* For now the line number of first member of struct translate_functions is 476, remember to
@@ -2439,6 +2754,50 @@ int tr_ir2_generate(struct TranslationBlock *tb)
 
     IR1_INST *pir1 = tb_ir1_inst(tb, 0);
 
+    IR2_OPND cold, body;
+    bool cold_guard = false;
+    /* The entry guard covers every instruction up to and including the
+     * first fixed owner. Only the remaining instructions need rechecking. */
+    int ymmh_checked = latx_split_ymmh() ? 0 : ir1_nr;
+    if (latx_split_ymmh() && !lsenv->tr_data->first_ir2) {
+        int entry_mode = YMMH_UNKNOWN;
+        for (int j = 0; j < ir1_nr; ++j) {
+            int mode = vector_mode(pir1 + j, tb);
+            ymmh_checked = j + 1;
+            if (mode == YMMH_EITHER) {
+                entry_mode = YMMH_ENV;
+            } else if (mode != YMMH_UNKNOWN) {
+                entry_mode = mode;
+                break;
+            }
+        }
+        if (entry_mode != YMMH_UNKNOWN) {
+            /* TU sets use_tu_jmp only when translating the branch. Both
+             * successors must be present for it to relocate the exit stub. */
+            IR1_INST *last = pir1 + ir1_nr - 1;
+            bool movable = false;
+#ifdef CONFIG_LATX_TU
+            movable = in_pre_translate && tb->s_data->next_tb[TU_TB_INDEX_NEXT] &&
+                      tb->s_data->next_tb[TU_TB_INDEX_TARGET];
+#endif
+            if (entry_mode == YMMH_ENV &&
+                ((ir1_is_branch(last) && !movable) ||
+                 (in_pre_translate && ir1_is_return(last)))) {
+                cold_guard = true;
+                cold = ra_alloc_label();
+                body = ra_alloc_label();
+                la_ld_bu(t0_ir2_opnd, env_ir2_opnd,
+                         offsetof(CPUX86State, ymmh_in_env));
+                la_beqz(t0_ir2_opnd, cold);
+                la_label(body);
+                lsenv->tr_data->ymmh_mode = entry_mode;
+            } else {
+                switch_ymmh(entry_mode == YMMH_ENV);
+            }
+            tb->ymmh_guard = entry_mode;
+        }
+    }
+
     bool reduce_proepo = false;
     int softfpu_region_end = -1;
 
@@ -2563,7 +2922,7 @@ int tr_ir2_generate(struct TranslationBlock *tb)
             gen_softfpu_helper_prologue(pir1);
         }
 
-        bool translation_success = ir1_translate(pir1);
+        bool translation_success = ir1_translate(pir1, i >= ymmh_checked);
         if (!translation_success) {
 #ifdef CONFIG_LATX_TU
             tb->s_data->tu_tb_mode = BAD_TB;
@@ -2597,6 +2956,16 @@ int tr_ir2_generate(struct TranslationBlock *tb)
      */
     emit_ymmh_zeros();
     lsenv->tr_data->ymmh_zero_pending = 0;
+    if (cold_guard) {
+        tb->ymmh_guard |= YMMH_COLD_ENTRY;
+        IR2_OPND end = ra_alloc_label();
+        la_b(end);
+        la_label(cold);
+        la_ld_d(t0_ir2_opnd, env_ir2_opnd, offsetof(CPUX86State, ymmh_switch));
+        la_jirl(t1_ir2_opnd, t0_ir2_opnd, YMMH_SAVE_ENTRY);
+        la_b(body);
+        la_label(end);
+    }
 #ifdef CONFIG_LATX_DEBUG
     if (option_dump_ir1) {
         pir1 = tb_ir1_inst(tb, 0);
@@ -3242,8 +3611,40 @@ void generate_context_switch_bt_to_native(void *code_buf)
 #endif
     jrra_context_switch_bt_to_native();
 
+    if (latx_split_ymmh()) {
+        /* The shared switch follows this PCADDI, store and jump. */
+        la_pcaddi(t0_ir2_opnd, 3);
+        la_st_d(t0_ir2_opnd, env_ir2_opnd, offsetof(CPUX86State, ymmh_switch));
+    }
     /* jump to native code address (saved in t9) */
     la_jirl(zero_ir2_opnd, native_addr_opnd, 0);
+    if (latx_split_ymmh()) {
+        IR2_OPND restore = ra_alloc_label();
+        IR2_OPND tmp = ra_alloc_ftemp();
+        int flag = offsetof(CPUX86State, ymmh_in_env);
+        /* Keep these two instructions in sync with YMMH_*_ENTRY.
+         * Offset zero remains valid for callers that need dispatch. */
+        la_ld_bu(t0_ir2_opnd, env_ir2_opnd, flag);
+        la_bne(t0_ir2_opnd, zero_ir2_opnd, restore);
+        la_addi_d(t0_ir2_opnd, env_ir2_opnd, 0x7f0);
+        for (int i = 0; i < CPU_NB_REGS; ++i) {
+            la_xvst(ra_alloc_xmm(i), t0_ir2_opnd,
+                    lsenv_offset_of_xmm(lsenv, i) - 0x7f0);
+        }
+        la_addi_d(t0_ir2_opnd, zero_ir2_opnd, 1);
+        la_st_b(t0_ir2_opnd, env_ir2_opnd, flag);
+        la_jirl(zero_ir2_opnd, t1_ir2_opnd, 0);
+        la_label(restore);
+        la_addi_d(t0_ir2_opnd, env_ir2_opnd, 0x7f0);
+        for (int i = 0; i < CPU_NB_REGS; ++i) {
+            IR2_OPND reg = ra_alloc_xmm(i);
+            la_vld(tmp, t0_ir2_opnd, lsenv_offset_of_xmm(lsenv, i) + 16 - 0x7f0);
+            la_xvpermi_q(reg, tmp, XVPERMI_Q_4_0(0, 2));
+        }
+        la_st_b(zero_ir2_opnd, env_ir2_opnd, flag);
+        la_jirl(zero_ir2_opnd, t1_ir2_opnd, 0);
+        ra_free_temp(tmp);
+    }
 }
 
 void generate_context_switch_native_to_bt(void)
@@ -3631,12 +4032,35 @@ static void eflags_eliminate_debugger(TranslationBlock *tb, int n,
 }
 #endif
 
-/* check fpu rotate and patch the native jump address */
+uintptr_t latx_link_entry(TranslationBlock *from, TranslationBlock *to)
+{
+    uintptr_t entry = (uintptr_t)to->tc.ptr;
+    const uint32_t *code = (const uint32_t *)entry;
+    /* Both blocks must keep the same owner throughout. Check the actual
+     * prefix too: instrumentation can insert code before the guard. */
+    int mode = from->ymmh_guard & ~YMMH_COLD_ENTRY;
+    if (latx_split_ymmh() && mode != YMMH_UNKNOWN &&
+        mode == (to->ymmh_guard & ~YMMH_COLD_ENTRY) &&
+        to->tc.size > 4 * sizeof(*code) &&
+        la_decode(code[0]) == LISA_LD_BU) {
+        if (to->ymmh_guard & YMMH_COLD_ENTRY) {
+            if (la_decode(code[1]) == LISA_BEQZ) {
+                entry += 2 * sizeof(*code);
+            }
+        } else if (la_decode(code[1]) == (mode == YMMH_ENV ? LISA_BNE : LISA_BEQ) &&
+                   la_decode(code[2]) == LISA_LD_D && la_decode(code[3]) == LISA_JIRL) {
+            entry += 4 * sizeof(*code);
+        }
+    }
+    return entry;
+}
+
 void latx_tb_set_jmp_target(TranslationBlock *tb, int n,
                                    TranslationBlock *next_tb)
 {
     assert(!use_tu_jmp(tb));
-    tb_set_jmp_target(tb, n, (uintptr_t)next_tb->tc.ptr);
+    uintptr_t entry = latx_link_entry(tb, next_tb);
+    tb_set_jmp_target(tb, n, entry);
 #ifdef CONFIG_LATX_LAZYLINK
     if (tb->lazylink[n] != 2) {
         return;
@@ -3658,8 +4082,9 @@ void latx_tb_set_jmp_target(TranslationBlock *tb, int n,
 #ifdef CONFIG_LATX_XCOMISX_OPT
     /* stub select */
     if (!next_tb->eflag_use &&
-        tb->jmp_stub_reset_offset[n] != TB_JMP_RESET_OFFSET_INVALID)
-        tb_stub_bypass(tb, n, (uintptr_t)next_tb->tc.ptr);
+        tb->jmp_stub_reset_offset[n] != TB_JMP_RESET_OFFSET_INVALID) {
+        tb_stub_bypass(tb, n, entry);
+    }
 #ifdef CONFIG_LATX_DEBUG
     eflags_eliminate_debugger(tb, n, next_tb);
 #endif
@@ -3918,39 +4343,56 @@ void tr_load_gpr_from_env(uint8 gpr_to_load)
     }
 }
 
+static void save_xmm_group(uint8 mask, int first)
+{
+    if (!mask) {
+        return;
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (mask & (1u << i)) {
+            flush_pending_ymmh_zero(ra_alloc_xmm(first + i));
+        }
+    }
+    IR2_OPND base = ra_alloc_itemp();
+    bool split = latx_split_ymmh();
+    IR2_OPND low = ir2_opnd_new_none(), done = ir2_opnd_new_none();
+    if (split) {
+        low = ra_alloc_label();
+        done = ra_alloc_label();
+        la_ld_bu(base, env_ir2_opnd, offsetof(CPUX86State, ymmh_in_env));
+        la_bne(base, zero_ir2_opnd, low);
+    }
+    if (option_enable_lasx) {
+        la_addi_d(base, env_ir2_opnd, 0x7f0);
+        for (int i = 0; i < 8; ++i) {
+            if (mask & (1u << i)) {
+                la_xvst(ra_alloc_xmm(first + i), base,
+                        lsenv_offset_of_xmm(lsenv, first + i) - 0x7f0);
+            }
+        }
+    }
+    if (split) {
+        la_b(done);
+        la_label(low);
+    }
+    if (!option_enable_lasx || split) {
+        la_addi_d(base, env_ir2_opnd, 0x7f0);
+        for (int i = 0; i < 8; ++i) {
+            if (mask & (1u << i)) {
+                la_vst(ra_alloc_xmm(first + i), base,
+                       lsenv_offset_of_xmm(lsenv, first + i) - 0x7f0);
+            }
+        }
+    }
+    if (split) {
+        la_label(done);
+    }
+    ra_free_temp(base);
+}
+
 void tr_save_xmm_to_env(uint8 xmm_to_save)
 {
-#ifndef TARGET_X86_64
-    for (int i = 0; i < 8; i++) {
-        if (BITS_ARE_SET(xmm_to_save, 1 << i)) {
-            flush_pending_ymmh_zero(ra_alloc_xmm(i));
-            if (option_enable_lasx) {
-                la_xvst(ra_alloc_xmm(i),
-                                     env_ir2_opnd, lsenv_offset_of_xmm(lsenv, i));
-            } else {
-                la_vst(ra_alloc_xmm(i),
-                                     env_ir2_opnd, lsenv_offset_of_xmm(lsenv, i));
-
-            }
-        }
-    }
-#else
-    IR2_OPND tmp_env_opnd = ra_alloc_itemp();
-    la_addi_d(tmp_env_opnd, env_ir2_opnd, 0x7f0);
-    for (int i = 0; i < 8; i++) {
-        if (BITS_ARE_SET(xmm_to_save, 1 << i)) {
-            flush_pending_ymmh_zero(ra_alloc_xmm(i));
-            if (option_enable_lasx) {
-                la_xvst(ra_alloc_xmm(i),
-                                     tmp_env_opnd, lsenv_offset_of_xmm(lsenv, i) - 0x7f0);
-            } else {
-                la_vst(ra_alloc_xmm(i),
-                                     tmp_env_opnd, lsenv_offset_of_xmm(lsenv, i) - 0x7f0);
-            }
-        }
-    }
-    ra_free_temp(tmp_env_opnd);
-#endif
+    save_xmm_group(xmm_to_save, 0);
 }
 
 void tr_load_xmm_from_env(uint8 xmm_to_load)
@@ -3986,22 +4428,7 @@ void tr_load_xmm_from_env(uint8 xmm_to_load)
 #ifdef TARGET_X86_64
 void tr_save_xmm64_to_env(uint8 xmm_to_save)
 {
-    if (!xmm_to_save) return;
-    IR2_OPND tmp_env_opnd = ra_alloc_itemp();
-    la_addi_d(tmp_env_opnd, env_ir2_opnd, 0x7f0);
-    for (int i = 0; i < 8; i++) {
-        if (BITS_ARE_SET(xmm_to_save, 1 << i)) {
-            flush_pending_ymmh_zero(ra_alloc_xmm(i + 8));
-            if (option_enable_lasx) {
-                la_xvst(ra_alloc_xmm(i + 8), tmp_env_opnd,
-                    lsenv_offset_of_xmm(lsenv, i + 8) - 0x7f0);
-            } else {
-                la_vst(ra_alloc_xmm(i + 8), tmp_env_opnd,
-                    lsenv_offset_of_xmm(lsenv, i + 8) - 0x7f0);
-            }
-        }
-    }
-    ra_free_temp(tmp_env_opnd);
+    save_xmm_group(xmm_to_save, 8);
 }
 
 void tr_load_xmm64_from_env(uint8 xmm_to_load)
@@ -4133,7 +4560,7 @@ void tr_save_registers_to_env(uint8 gpr_to_save, uint8 fpr_to_save,
 
     /* check current mode(mmx/fpu) */
     if (option_softfpu == 2) {
-        la_ld_wu(mode_fpu, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
+        la_ld_bu(mode_fpu, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
         la_bne(mode_fpu, zero_ir2_opnd, label_fpu);
     }
 

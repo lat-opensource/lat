@@ -1435,6 +1435,8 @@ typedef struct CPUX86State {
  #endif
     uint8_t mode_fpu;
     bool fpu_clobber;
+    bool ymmh_in_env;
+    uintptr_t ymmh_switch;
 #endif
     /* standard registers */
     uint64_t regs[CPU_NB_REGS];

@@ -952,7 +952,7 @@ static void load_freg_from_ir1_mem(IR2_OPND opnd2, IR1_OPND *opnd1,
 /* Clear lsenv->mode_trans_mmx_fpu to transfer to MMX mode */
 void transfer_to_mmx_mode(void)
 {
-    la_st_d(zero_ir2_opnd, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
+    la_st_b(zero_ir2_opnd, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
 }
 
 /* Set lsenv->mode_trans_mmx_fpu to transfer to FPU mode */
@@ -960,7 +960,7 @@ void transfer_to_fpu_mode(void)
 {
     IR2_OPND temp = ra_alloc_itemp();
     li_wu(temp, 0x1ULL);
-    la_st_d(temp, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
+    la_st_b(temp, env_ir2_opnd, lsenv_offset_of_mode_fpu(lsenv));
     ra_free_temp(temp);
 }
 
@@ -1314,12 +1314,37 @@ void set_fpu_rounding_mode(IR2_OPND rm)
     la_movgr2fcsr(fcsr3_ir2_opnd, rm);
 }
 
+static bool try_indexed_vector_mem(IR2_OPND reg, IR1_OPND *mem, bool store)
+{
+#if TARGET_ABI_BITS == 64
+    /* A native indexed access cannot truncate the effective address or
+     * supply a separate address for page checks. */
+    if (ir1_opnd_has_index(mem) && ir1_opnd_has_base(mem) &&
+        ir1_opnd_scale(mem) == 1 && !ir1_opnd_simm(mem) &&
+        !ir1_opnd_has_seg(mem) && !option_mem_test && CODEIS64 &&
+        ir1_addr_size(lsenv->tr_data->curr_ir1_inst) == 64) {
+        IR2_OPND base = ra_alloc_gpr(ir1_opnd_base_reg_num(mem));
+        IR2_OPND index = ra_alloc_gpr(ir1_opnd_index_reg_num(mem));
+        if (store) {
+            la_vstx(reg, base, index);
+        } else {
+            la_vldx(reg, base, index);
+        }
+        return true;
+    }
+#endif
+    return false;
+}
+
 void load_freg128_from_ir1_mem(IR2_OPND opnd2, IR1_OPND *opnd1){
     int little_disp;
 
     lsassert(ir1_opnd_is_mem(opnd1));
     lsassert(ir2_opnd_is_freg(&opnd2));
 
+    if (try_indexed_vector_mem(opnd2, opnd1, false)) {
+        return;
+    }
     IR2_OPND mem_opnd = convert_mem(opnd1, &little_disp);
     gen_test_page_flag(mem_opnd, little_disp, PAGE_READ, 16);
     la_vld(opnd2, mem_opnd, little_disp);
@@ -1333,6 +1358,9 @@ void store_freg128_to_ir1_mem(IR2_OPND opnd2, IR1_OPND *opnd1){
     lsassert(ir1_opnd_is_mem(opnd1));
     lsassert(ir2_opnd_is_freg(&opnd2));
 
+    if (try_indexed_vector_mem(opnd2, opnd1, true)) {
+        return;
+    }
     IR2_OPND mem_opnd = convert_mem(opnd1, &little_disp);
     gen_test_page_flag(mem_opnd, little_disp, PAGE_WRITE | PAGE_WRITE_ORG,
                        16);
@@ -1624,6 +1652,28 @@ static void emit_high128_clear(IR2_OPND opnd)
     ra_free_temp(zero);
 }
 
+static void clear_env_ymmh(uint16_t pending)
+{
+    int last = 31 - clz32(pending);
+    int bias = lsenv_offset_of_xmm(lsenv, last) + 16 > 0x7ff ? 0x7f0 : 0;
+    IR2_OPND base = env_ir2_opnd;
+    IR2_OPND zero = ra_alloc_ftemp();
+    if (bias) {
+        base = ra_alloc_itemp();
+        la_addi_d(base, env_ir2_opnd, bias);
+    }
+    la_vxor_v(zero, zero, zero);
+    while (pending) {
+        int i = ctz32(pending);
+        la_vst(zero, base, lsenv_offset_of_xmm(lsenv, i) + 16 - bias);
+        pending &= pending - 1;
+    }
+    ra_free_temp(zero);
+    if (bias) {
+        ra_free_temp(base);
+    }
+}
+
 void flush_pending_ymmh_zero(IR2_OPND opnd)
 {
     int index;
@@ -1638,7 +1688,11 @@ void flush_pending_ymmh_zero(IR2_OPND opnd)
     }
     mask = UINT16_C(1) << index;
     if (lsenv->tr_data->ymmh_zero_pending & mask) {
-        emit_high128_clear(opnd);
+        if (lsenv->tr_data->ymmh_mode == YMMH_ENV) {
+            clear_env_ymmh(mask);
+        } else {
+            emit_high128_clear(opnd);
+        }
         lsenv->tr_data->ymmh_zero_pending &= ~mask;
     }
 }
@@ -1677,6 +1731,11 @@ void cancel_pending_ymmh_zero(IR2_OPND opnd)
     }
     index = mapped_ymm_index(opnd);
     if (index >= 0) {
+        /* A physical zero from a scalar VEX move does not clear memory. */
+        if (lsenv->tr_data->ymmh_mode == YMMH_ENV) {
+            lsenv->tr_data->ymmh_zero_pending |= UINT16_C(1) << index;
+            return;
+        }
         lsenv->tr_data->ymmh_zero_pending &=
             ~(UINT16_C(1) << index);
     }
@@ -1688,6 +1747,10 @@ void emit_ymmh_zeros(void)
 
     /* Keep pending state for independently generated conditional exits. */
     if (!option_enable_lasx || !pending) {
+        return;
+    }
+    if (lsenv->tr_data->ymmh_mode == YMMH_ENV) {
+        clear_env_ymmh(pending);
         return;
     }
 

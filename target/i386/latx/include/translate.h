@@ -1718,6 +1718,7 @@ void submit_sse_flags_to_mxcsr(IR2_OPND mxcsr_opnd);
 void clear_sse_fcsr_flags(void);
 
 int generate_native_rotate_fpu_by(void *code_buf);
+uintptr_t latx_link_entry(TranslationBlock *from, TranslationBlock *to);
 void generate_context_switch_bt_to_native(void *code_buf);
 void generate_context_switch_native_to_bt(void);
 
@@ -1766,9 +1767,6 @@ void gen_softfpu_helper_epilogue(IR1_INST *pir1);
 void update_fcsr_rm_from_mxcsr(void);
 void update_fcsr_rm(IR2_OPND control_word, IR2_OPND fcsr);
 
-bool ir1_need_reserve_h128(IR1_INST *ir1);
-IR2_OPND save_h128_of_ymm(IR1_INST *ir1);
-void restore_h128_of_ymm(IR1_INST *ir1, IR2_OPND temp);
 void gen_test_page_flag(IR2_OPND mem_opnd, int mem_imm, uint32_t flag,
                         unsigned int mem_size);
 

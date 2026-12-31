@@ -6,6 +6,9 @@
 
 int qemu_loglevel;
 int option_aot_pe_profile;
+bool option_sse_ymmh;
+bool option_sse_ymmh_opt;
+bool option_avx_zero_opt;
 const char *aot_process_profile = "browser";
 
 int qemu_log(const char *fmt G_GNUC_UNUSED, ...)
@@ -58,6 +61,31 @@ int main(void)
     g_assert(g_str_has_prefix(first_name, "v2-02-"));
     g_assert(g_str_has_suffix(first_name, "-140000000"));
     g_assert(strcmp(first_name, colliding_cache_name) != 0);
+
+    /* All six effective policies must produce distinct translations.
+     * The SSE optimization alone has no effect with preservation off. */
+    g_autoptr(GHashTable) names = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                       g_free, NULL);
+    for (int zero = 0; zero < 2; ++zero) {
+        option_avx_zero_opt = zero;
+        for (int mode = 0; mode < 3; ++mode) {
+            option_sse_ymmh = mode != 0;
+            option_sse_ymmh_opt = mode == 2;
+            get_cache_name(&elf_seg, second_name);
+            g_assert(g_hash_table_add(names, g_strdup(second_name)));
+        }
+    }
+    option_avx_zero_opt = false;
+    option_sse_ymmh = false;
+    get_cache_name(&elf_seg, second_name);
+    g_assert_cmpstr(elf_cache_name, ==, second_name);
+
+    option_sse_ymmh = true;
+    get_cache_name(&elf_seg, second_name);
+    g_assert(strcmp(elf_cache_name, second_name) != 0);
+    get_cache_name(&pe_seg, second_name);
+    g_assert(strcmp(first_name, second_name) != 0);
+    option_sse_ymmh = false;
 
     same_page_pe_seg.seg_begin += 0x80;
     get_cache_name(&same_page_pe_seg, second_name);

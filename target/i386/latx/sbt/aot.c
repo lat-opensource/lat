@@ -437,6 +437,7 @@ static inline int create_aot_tb(aot_tb *curr_aot_tb, TranslationBlock *tb,
     curr_aot_tb->bool_flags =
         (tb->bool_flags & ~AOT_STATS_COUNTED) | IS_AOT_TB;
     curr_aot_tb->eflag_use = tb->eflag_use;
+    curr_aot_tb->ymmh_guard = tb->ymmh_guard;
     #ifdef CONFIG_LATX_INSTS_PATTERN
     curr_aot_tb->eflags_target_arg[0] = tb->eflags_target_arg[0];
     curr_aot_tb->eflags_target_arg[1] = tb->eflags_target_arg[1];
